@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Fullscreen, no title bar, space-black until the first frame. -->
+    <style name="TwangTheme" parent="@android:style/Theme.NoTitleBar.Fullscreen">
+        <item name="android:windowBackground">@color/space_black</item>
+        <item name="android:colorBackground">@color/space_black</item>
+    </style>
+</resources>

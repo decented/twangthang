@@ -1,0 +1,12 @@
+target/
+*.apk
+*.keystore
+*.jks
+/build/
+node_modules/
+.env
+.env.*
+*.p12
+*.pfx
+release-key.hex
+*.bundle

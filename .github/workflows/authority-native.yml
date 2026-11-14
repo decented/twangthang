@@ -1,0 +1,126 @@
+name: Native authority baseline
+on:
+  push:
+    branches: ['k5/**']
+  workflow_dispatch:
+    inputs:
+      full_workspace:
+        description: Run the full workspace including Climb balance checks
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.99.1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: sources/TwangThang
+          persist-credentials: false
+      - name: Install native build libraries and the pinned compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends pkg-config libudev-dev libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev
+          rustup toolchain install 1.99.1 --profile minimal --component clippy
+          mkdir -p "$RUNNER_TEMP/native-records" "$RUNNER_TEMP/native-tmp"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/native-target" >> "$GITHUB_ENV"
+          echo "TMPDIR=$RUNNER_TEMP/native-tmp" >> "$GITHUB_ENV"
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        id: native_cache
+        with:
+          path: ${{ runner.temp }}/native-target
+          key: native-authority-${{ runner.os }}-1.99.1-${{ hashFiles('sources/TwangThang/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: native-authority-${{ runner.os }}-1.99.1-${{ hashFiles('sources/TwangThang/Cargo.lock') }}-
+      - name: Record the exact native sources
+        working-directory: sources/TwangThang
+        run: |
+          git diff --exit-code
+          git rev-parse HEAD > "$RUNNER_TEMP/native-records/twang-revision.txt"
+          # Fray is a pinned git dependency; record the revision Cargo.toml names.
+          grep -o 'forgesworn/fray", rev = "[0-9a-f]\{40\}"' app/Cargo.toml | head -n 1 | grep -o '[0-9a-f]\{40\}' > "$RUNNER_TEMP/native-records/fray-revision.txt"
+          rustc --version > "$RUNNER_TEMP/native-records/compiler.txt"
+      - name: Record the native authority fixture
+        working-directory: sources/TwangThang
+        shell: bash
+        run: |
+          set -o pipefail
+          nice -n 10 cargo run --locked -p twang-session --example authority_baseline > "$RUNNER_TEMP/native-records/authority-trace.jsonl" 2> "$RUNNER_TEMP/native-records/authority-trace.log"
+          sha256sum "$RUNNER_TEMP/native-records/authority-trace.jsonl" > "$RUNNER_TEMP/native-records/authority-trace.sha256"
+      - name: Compare the native authority and restored continuations
+        working-directory: sources/TwangThang
+        shell: bash
+        run: |
+          set -o pipefail
+          nice -n 10 cargo test --locked -p twang-session --lib authority:: -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-records/adapter-native.log"
+          nice -n 10 cargo test --locked -p twang-session --test authority 2>&1 | tee "$RUNNER_TEMP/native-records/adapter-tests.log"
+      - name: Check the native session crate
+        working-directory: sources/TwangThang
+        shell: bash
+        run: |
+          set -o pipefail
+          nice -n 10 cargo clippy --locked -p twang-session --lib -- -D warnings 2>&1 | tee "$RUNNER_TEMP/native-records/clippy.log"
+      - name: Run the unchanged native session suite
+        working-directory: sources/TwangThang
+        shell: bash
+        run: |
+          set -o pipefail
+          nice -n 10 cargo test --locked -p twang-session -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-records/session.log"
+      - name: Run unchanged native assertions serially
+        if: github.event_name == 'workflow_dispatch' && inputs.full_workspace
+        working-directory: sources/TwangThang
+        shell: bash
+        run: |
+          set -o pipefail
+          nice -n 10 cargo test --locked --workspace --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-records/workspace.log"
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        if: always()
+        with:
+          name: native-authority-records
+          path: ${{ runner.temp }}/native-records
+          retention-days: 14
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        if: always() && steps.native_cache.outcome == 'success' && steps.native_cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/native-target
+          key: ${{ steps.native_cache.outputs.cache-primary-key }}
+  pure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.99.1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: sources/TwangThang
+          persist-credentials: false
+      - name: Install the pinned compiler
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component clippy --target wasm32-unknown-unknown
+          mkdir -p "$RUNNER_TEMP/pure-records" "$RUNNER_TEMP/native-tmp"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/native-target" >> "$GITHUB_ENV"
+          echo "TMPDIR=$RUNNER_TEMP/native-tmp" >> "$GITHUB_ENV"
+      - name: Check the import-free authority dependency graph and wasm build
+        working-directory: sources/TwangThang
+        shell: bash
+        run: |
+          set -o pipefail
+          git rev-parse HEAD > "$RUNNER_TEMP/pure-records/twang-revision.txt"
+          nice -n 10 cargo tree --locked -p twang-session --no-default-features --features authority -e normal,build > "$RUNNER_TEMP/pure-records/guest-tree.log"
+          if rg 'fray-net|fray-keep|decented-signet|getrandom|tokio|quinn|rand_chacha' "$RUNNER_TEMP/pure-records/guest-tree.log"; then exit 1; fi
+          nice -n 10 cargo check --locked -p twang-session --no-default-features --features authority --target wasm32-unknown-unknown 2>&1 | tee "$RUNNER_TEMP/pure-records/wasm.log"
+          nice -n 10 cargo test --locked -p twang-session --no-default-features --features authority --test authority 2>&1 | tee "$RUNNER_TEMP/pure-records/tests.log"
+          nice -n 10 cargo clippy --locked -p twang-session --no-default-features --features authority --lib -- -D warnings 2>&1 | tee "$RUNNER_TEMP/pure-records/clippy.log"
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        if: always()
+        with:
+          name: pure-authority-records
+          path: ${{ runner.temp }}/pure-records
+          retention-days: 14

@@ -1,0 +1,165 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Twang Thang Android manifest. Built by tools/build-apk.sh
+  with aapt2 and d8: no Gradle.
+
+  hasCode="true"           Small Java (app/android/java): .TwangActivity extends
+                           NativeActivity to keep onNewIntent's intent and to
+                           forward permission answers; BtBridge + Framing own the
+                           Bluetooth sockets and threads. The game is still libtwang_thang.so,
+                           loaded by NativeActivity, which calls `android_main`.
+                           Every OS service is a JNI call from Rust
+                           (app/src/platform/android.rs).
+  android.app.lib_name     MUST match [lib] name in app/Cargo.toml.
+  launchMode="singleTask"  Exactly one activity instance: the My Signet
+                           sign-in callback (twangthang://signin), a Keep invite
+                           (twangthang://keep/HOST/SECRET) and invite App
+                           Links bring the running game forward instead of
+                           starting a second copy of the engine. The link
+                           arrives in TwangActivity.onNewIntent, which stores it
+                           with setIntent; the game reads it over JNI.
+  screenOrientation        Portrait-locked.
+  configChanges            Swallow every config change instead of recreating the
+                           activity: a recreation means a new android_main, and
+                           winit allows one EventLoop per process, so the game
+                           ends its process when its activity is destroyed
+                           (app/src/platform/lifecycle.rs). A font size, language,
+                           SIM/network (mcc/mnc) or dark-mode change must not
+                           close the game.
+  enableOnBackInvokedCallback="false"
+                           Keep KEYCODE_BACK delivered to the game (system Back
+                           = the screen's Back button) instead of predictive back.
+  targetSdkVersion 35      Below 36 so predictive back stays opt-in.
+  Theme                    res/values*/styles.xml: fullscreen, no title, the
+                           space-black window background (no white flash) and,
+                           on API 28+, drawing under the camera cutout (the
+                           game reads the cutout insets over JNI).
+  allowBackup="false"      Identity and runtime keys never leave the device.
+
+  Permissions: INTERNET (relays, QUIC), ACCESS_NETWORK_STATE, ACCESS_WIFI_STATE
+  and CHANGE_WIFI_MULTICAST_STATE (LAN beacon + MulticastLock), VIBRATE
+  (haptics), WAKE_LOCK (keep the screen on during a match), REQUEST_INSTALL_PACKAGES
+  (in-app updates, below).
+
+  In-app updates and More games (nostr-release-kit's Updater + UpdateReceiver,
+  compiled in by tools/build-apk.sh; the kit's Rust half and app/src/games.rs decide
+  what to install from a signed nostr release event): REQUEST_INSTALL_PACKAGES
+  lets the app ask Android's installer to replace itself or to install a catalog
+  game. Android keeps its own "Install unknown apps" switch for this app (off by
+  default) and always shows its own confirm prompt, so an install is never silent.
+  UpdateReceiver (not exported) gets the installer's status through the
+  PendingIntent the kit's Updater commits with; it must be in the manifest because
+  the install replaces the process.
+
+  Bluetooth games (off-grid; BtBridge.java + app/src/platform/ble_android.rs):
+  API 31+: BLUETOOTH_SCAN (neverForLocation: we never derive location),
+  BLUETOOTH_ADVERTISE and BLUETOOTH_CONNECT, asked at runtime. API <= 30: the
+  legacy BLUETOOTH and BLUETOOTH_ADMIN (install-time) plus ACCESS_FINE_LOCATION
+  (runtime; BLE scans need it there). bluetooth_le is optional: phones without
+  it still install and play everything else.
+
+  App Links: https://decented.org/twang/join#CODE (accepted, not emitted) needs
+  https://decented.org/.well-known/assetlinks.json (see README, App Link verification) before
+  Android verifies the autoVerify filter. The custom scheme has its own filter
+  (mixing it into the autoVerify filter would break verification).
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.decented.twangthang">
+
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="35" />
+
+    <!-- Package visibility (Android 11+) for the games catalog (app/src/games.rs):
+         the installed version and the launcher intent of each listed game can only
+         be read for packages named here. One entry per CATALOG_ENTRIES package. -->
+    <queries>
+        <package android:name="org.decented.stampede" />
+        <package android:name="org.decented.gameflock" />
+        <package android:name="com.axenstax.game" />
+        <!-- My Signet: its links open the app directly (platform/android.rs app_for_link),
+             even where Android hasn't verified mysignet.app for it. -->
+        <package android:name="app.mysignet" />
+    </queries>
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+
+    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+    <uses-feature android:name="android.hardware.touchscreen.multitouch.distinct" android:required="false" />
+    <uses-feature android:name="android.hardware.wifi" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+
+    <application
+        android:allowBackup="false"
+        android:label="Twang Thang"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:appCategory="game"
+        android:hasCode="true"
+        android:enableOnBackInvokedCallback="false"
+        android:extractNativeLibs="true"
+        android:theme="@style/TwangTheme">
+
+        <activity
+            android:name=".TwangActivity"
+            android:exported="true"
+            android:label="Twang Thang"
+            android:launchMode="singleTask"
+            android:screenOrientation="portrait"
+            android:theme="@style/TwangTheme"
+            android:configChanges="orientation|keyboardHidden|keyboard|navigation|screenSize|screenLayout|density|smallestScreenSize|uiMode|locale|layoutDirection|fontScale|fontWeightAdjustment|colorMode|touchscreen|mcc|mnc|grammaticalGender">
+
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="twang_thang" />
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- My Signet sign-in callback: twangthang://signin -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="twangthang" />
+            </intent-filter>
+
+            <!-- Keep invite: twangthang://keep/<host key>/<secret>. The filter above already
+                 matches every twangthang: URL; this one names the Keep links so they stay
+                 claimed if that one is ever narrowed to the sign-in host. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="twangthang" android:host="keep" />
+            </intent-filter>
+
+            <!-- Invite App Link: https://decented.org/twang/join#CODE (accepted; the app emits twangthang://join#CODE until the website exists) -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+                <data android:host="decented.org" />
+                <data android:pathPrefix="/twang/join" />
+            </intent-filter>
+        </activity>
+
+        <!-- PackageInstaller session status for in-app updates and installs (the release kit's Updater). -->
+        <receiver
+            android:name="dev.forgesworn.release.UpdateReceiver"
+            android:exported="false" />
+    </application>
+</manifest>

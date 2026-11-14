@@ -1,0 +1,12 @@
+{
+  "channel": "twangthang-android-apk",
+  "package": "org.decented.twangthang",
+  "expected_cert_sha256": "ad02f430148557fb6501c97b16a9ef60681d12d533f7579035e6d62a83dec640",
+  "release_pubkey": "2cc65a54774d9c1d6fde7e98255dbe1064940facb10dbc3e49f63300a27178c7",
+  "key_file_env": "TWANG_RELEASE_KEY_FILE",
+  "key_file": "~/.twang-release/release-key.hex",
+  "relays": ["wss://relay.damus.io", "wss://relay.ditto.pub", "wss://relay.primal.net"],
+  "mirrors": ["https://nostr.download"],
+  "version_source": "semver",
+  "blossom_note": "Twang Thang release artifact upload"
+}

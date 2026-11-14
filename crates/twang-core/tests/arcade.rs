@@ -1,0 +1,345 @@
+//! Arcade games, driven by a scripted mid-skill bot. Also writes the difficulty table
+//! to an untracked notes file for whoever judges the tuning.
+use std::fmt::Write as _;
+use glam::Vec2;
+use twang_core::*;
+
+const DT: f32 = 1.0 / 60.0;
+const MAX_SECS: f32 = 120.0;
+const SEEDS: std::ops::RangeInclusive<u64> = 1..=5;
+/// "Mid" skill. The Normal bot (0.5) misses about one slow ball in ten, so most runs ended in
+/// a few returns; 0.7 is a competent player: it returns a slow ball
+/// reliably and loses to speed, wells and crowds.
+const MID: f32 = 0.7;
+
+#[derive(Clone, Debug, PartialEq)]
+struct Run {
+    score: u32,
+    returns: u32,
+    finished: bool,
+    secs: f32,
+    max_balls: usize,
+    min_ceiling: f32,
+    fixtures_added: u32,
+    two_ball_emissions: u32,
+    pops: u32,
+    /// Sum of every `Scored` event's points (must equal `score`).
+    scored_sum: u32,
+    /// Points from `Scored` events at a peg pop's position (the pops and the clear bonuses).
+    peg_points: u32,
+    ring_jumps: u32,
+    redrops: u32,
+    boards: u32,
+    wells: usize,
+    ring: Option<RingPath>,
+}
+
+/// The bot at `skill` that only ever bounces. The stock bot also catches and then fires
+/// power shots at the top edge, which in a closed field come straight back at 2.6/s;
+/// a person playing Arcade just returns the ball.
+fn bouncer(skill: f32) -> BotTuning {
+    BotTuning {
+        catch_chance: 0.0,
+        ..BotTuning::at_skill(skill)
+    }
+}
+
+fn play(kind: ArcadeKind, seed: u64, skill: f32) -> Run {
+    let mut game = kind.create(seed);
+    let mut bot = BotController::with_tuning(bouncer(skill), seed);
+    let mut run = Run {
+        score: 0,
+        returns: 0,
+        finished: false,
+        secs: 0.0,
+        max_balls: 0,
+        min_ceiling: 2.0,
+        fixtures_added: 0,
+        two_ball_emissions: 0,
+        pops: 0,
+        scored_sum: 0,
+        peg_points: 0,
+        ring_jumps: 0,
+        redrops: 0,
+        boards: 0,
+        wells: 0,
+        ring: None,
+    };
+    while !game.finished() && game.elapsed() < MAX_SECS {
+        let touches = bot.update(game.sim(), DT);
+        game.set_touches(&touches);
+        game.step(DT);
+        run.max_balls = run.max_balls.max(game.sim().balls().len());
+        run.min_ceiling = run
+            .min_ceiling
+            .min(game.sim().extras().ceiling.unwrap_or(2.0));
+        let popped: Vec<Vec2> = game
+            .events()
+            .iter()
+            .filter_map(|e| match e {
+                ArcadeEvent::Popped { pos } => Some(*pos),
+                _ => None,
+            })
+            .collect();
+        for e in game.events() {
+            match e {
+                ArcadeEvent::Scored { points, pos, .. } => {
+                    run.scored_sum += points;
+                    if popped.contains(pos) {
+                        run.peg_points += points;
+                    }
+                }
+                ArcadeEvent::Added { .. } => run.fixtures_added += 1,
+                ArcadeEvent::PortalOut { balls: 2, .. } => run.two_ball_emissions += 1,
+                ArcadeEvent::Popped { .. } => run.pops += 1,
+                ArcadeEvent::RingMoved { .. } => run.ring_jumps += 1,
+                ArcadeEvent::Redropped { .. } => run.redrops += 1,
+                ArcadeEvent::BoardCleared => run.boards += 1,
+                _ => {}
+            }
+        }
+    }
+    run.wells = game.sim().extras().wells.len();
+    run.ring = game.sim().extras().rings.first().map(|r| r.path);
+    run.score = game.score();
+    run.returns = game.returns();
+    run.finished = game.finished();
+    run.secs = game.elapsed();
+    run
+}
+
+fn median(mut v: Vec<u32>) -> u32 {
+    v.sort_unstable();
+    v[v.len() / 2]
+}
+
+#[test]
+fn every_game_scores_for_a_mid_bot_and_most_end() {
+    for kind in ArcadeKind::ALL {
+        let runs: Vec<Run> = SEEDS.map(|s| play(kind, s, MID)).collect();
+        let ended = runs.iter().filter(|r| r.finished).count();
+        for (i, r) in runs.iter().enumerate() {
+            assert!(
+                r.score > 0,
+                "{}: seed {} scored {}",
+                kind.name(),
+                i + 1,
+                r.score
+            );
+            assert_eq!(r.scored_sum, r.score, "{}: seed {}", kind.name(), i + 1);
+            assert!(
+                r.max_balls <= MAX_BALLS,
+                "{}: {} balls",
+                kind.name(),
+                r.max_balls
+            );
+        }
+        if !matches!(kind, ArcadeKind::Juggler | ArcadeKind::Pegs) {
+            assert!(
+                ended >= 3,
+                "{}: only {ended} of 5 seeds ended: {runs:?}",
+                kind.name()
+            );
+        }
+    }
+}
+
+#[test]
+fn pile_up_piles_up_and_portals_send_two_balls() {
+    let runs: Vec<Run> = SEEDS.map(|s| play(ArcadeKind::PileUp, s, MID)).collect();
+    assert!(
+        runs.iter().any(|r| r.fixtures_added >= 3),
+        "never three fixtures: {runs:?}"
+    );
+    assert!(
+        runs.iter()
+            .all(|r| r.fixtures_added >= (r.returns / 2).saturating_sub(1)),
+        "fixtures fell behind the returns: {runs:?}"
+    );
+    assert!(
+        runs.iter().any(|r| r.two_ball_emissions >= 1),
+        "no portal ever sent two balls: {runs:?}"
+    );
+}
+
+#[test]
+fn squeeze_closes_in() {
+    for seed in SEEDS {
+        let r = play(ArcadeKind::Squeeze, seed, MID);
+        assert!(
+            r.min_ceiling < 1.5,
+            "seed {seed}: ceiling only reached {}",
+            r.min_ceiling
+        );
+        assert!(
+            r.min_ceiling >= 0.96 - 1e-4,
+            "seed {seed}: ceiling {}",
+            r.min_ceiling
+        );
+    }
+}
+
+#[test]
+fn pegs_pop_and_bullseye_jumps() {
+    let pegs: Vec<Run> = SEEDS.map(|s| play(ArcadeKind::Pegs, s, MID)).collect();
+    assert!(pegs.iter().all(|r| r.pops > 0), "{pegs:?}");
+    let bull: Vec<Run> = SEEDS.map(|s| play(ArcadeKind::Bullseye, s, MID)).collect();
+    assert!(bull.iter().any(|r| r.ring_jumps > 0), "{bull:?}");
+}
+
+#[test]
+fn the_other_games_do_what_their_rules_say() {
+    // Orbit: one well to start, another joins every 10 returns, up to 4.
+    for seed in SEEDS {
+        let r = play(ArcadeKind::Orbit, seed, 1.0);
+        assert_eq!(
+            r.wells,
+            (1 + r.returns as usize / 10).min(4),
+            "orbit seed {seed}: {r:?}"
+        );
+    }
+    // Juggler: a new ball every 6 returns.
+    let jug: Vec<Run> = SEEDS.map(|s| play(ArcadeKind::Juggler, s, MID)).collect();
+    assert!(jug.iter().any(|r| r.max_balls >= 2), "{jug:?}");
+    // Pegs: a cleared board is announced, and a clear is worth the bonus; every pop is
+    // worth at least a point (and more when the ball is fast), so at least `pops`.
+    let pegs: Vec<Run> = SEEDS.map(|s| play(ArcadeKind::Pegs, s, 1.0)).collect();
+    assert!(pegs.iter().any(|r| r.boards >= 1), "{pegs:?}");
+    for r in &pegs {
+        // (a clear's bonus is announced where the last peg was, so it is counted here too)
+        assert!(r.peg_points >= r.pops + 10 * r.boards, "{r:?}");
+        assert!(r.score >= r.peg_points, "{r:?}");
+    }
+    // Bullseye: still, then a line from the 5th hit, then a circle from the 10th.
+    let mut seen = [false; 3];
+    for seed in SEEDS {
+        for skill in [MID, 1.0] {
+            let r = play(ArcadeKind::Bullseye, seed, skill);
+            match r.ring {
+                Some(RingPath::Still) => assert!(r.ring_jumps < 5, "{r:?}"),
+                Some(RingPath::Line { .. }) => assert!((5..10).contains(&r.ring_jumps), "{r:?}"),
+                Some(RingPath::Circle { .. }) => assert!(r.ring_jumps >= 10, "{r:?}"),
+                None => panic!("no ring: {r:?}"),
+            }
+            if let Some(p) = r.ring {
+                seen[match p {
+                    RingPath::Still => 0,
+                    RingPath::Line { .. } => 1,
+                    RingPath::Circle { .. } => 2,
+                }] = true;
+            }
+        }
+    }
+    assert!(seen[1] && seen[2], "paths seen {seen:?}");
+}
+
+#[test]
+fn the_same_seed_and_inputs_give_the_same_run() {
+    for kind in ArcadeKind::ALL {
+        for seed in [1u64, 4] {
+            assert_eq!(
+                play(kind, seed, MID),
+                play(kind, seed, MID),
+                "{} seed {seed}",
+                kind.name()
+            );
+        }
+        // A different seed is a different run (somewhere).
+        assert!(
+            (1..=5u64).any(|s| play(kind, s, MID) != play(kind, s + 100, MID)),
+            "{}",
+            kind.name()
+        );
+    }
+}
+
+#[test]
+fn keys_are_unique_and_round_trip() {
+    for k in ArcadeKind::ALL {
+        assert_eq!(ArcadeKind::from_key(k.key()), Some(k));
+        assert!(!k.name().is_empty() && !k.rule().is_empty());
+        assert_eq!(k.create(1).kind(), k);
+    }
+    assert_eq!(ArcadeKind::from_key("nope"), None);
+    let mut keys: Vec<_> = ArcadeKind::ALL.iter().map(|k| k.key()).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(keys.len(), 8);
+}
+
+/// Writes the scores table. Not an assertion of difficulty: the session reads the file.
+#[test]
+fn write_the_bot_score_table() {
+    let mut out = String::new();
+    writeln!(
+        out,
+        "# Arcade bot scores (generated by `cargo test -p twang-core --test arcade`)\n"
+    )
+    .unwrap();
+    writeln!(out, "Scripted `BotController`, dt 1/60, up to {MAX_SECS} s of play. Mid skill = {MID} (see `MID` in tests/arcade.rs).").unwrap();
+    writeln!(out, "Points come from the ball's speed at the back wall; returns score nothing and are shown as a stat.").unwrap();
+    writeln!(out, "`ended` = a goal was conceded (the run is over); otherwise the bot survived the whole {MAX_SECS} s.\n").unwrap();
+    writeln!(out, "## Mid skill ({MID})\n").unwrap();
+    writeln!(
+        out,
+        "| game | seed | points | returns | time (s) | ended | notes |"
+    )
+    .unwrap();
+    writeln!(out, "|---|---|---|---|---|---|---|").unwrap();
+    for kind in ArcadeKind::ALL {
+        for seed in SEEDS {
+            let r = play(kind, seed, MID);
+            let note = match kind {
+                ArcadeKind::Squeeze => format!("lowest ceiling {:.2}", r.min_ceiling),
+                ArcadeKind::PileUp => format!(
+                    "{} fixtures, {} two-ball portal exits",
+                    r.fixtures_added, r.two_ball_emissions
+                ),
+                ArcadeKind::Juggler => format!("most balls {}", r.max_balls),
+                ArcadeKind::Pegs => format!("{} pegs popped", r.pops),
+                ArcadeKind::Bullseye => format!("{} ring jumps", r.ring_jumps),
+                _ => String::new(),
+            };
+            writeln!(
+                out,
+                "| {} | {} | {} | {} | {:.1} | {} | {} |",
+                kind.name(),
+                seed,
+                r.score,
+                r.returns,
+                r.secs,
+                if r.finished { "yes" } else { "no" },
+                note
+            )
+            .unwrap();
+        }
+    }
+    writeln!(out, "\n## Summary by skill (seeds 1-5)\n").unwrap();
+    writeln!(
+        out,
+        "| game | skill | median points | min | max | seeds ended |"
+    )
+    .unwrap();
+    writeln!(out, "|---|---|---|---|---|---|").unwrap();
+    for kind in ArcadeKind::ALL {
+        for skill in [0.0f32, MID, 1.0] {
+            let runs: Vec<Run> = SEEDS.map(|s| play(kind, s, skill)).collect();
+            let scores: Vec<u32> = runs.iter().map(|r| r.score).collect();
+            writeln!(
+                out,
+                "| {} | {} | {} | {} | {} | {}/5 |",
+                kind.name(),
+                skill,
+                median(scores.clone()),
+                scores.iter().min().unwrap(),
+                scores.iter().max().unwrap(),
+                runs.iter().filter(|r| r.finished).count()
+            )
+            .unwrap();
+        }
+    }
+    // Written to the build's scratch folder, never into the source tree.
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("arcade-bot-scores.md");
+    std::fs::write(&path, out).expect("write the scores table");
+    println!("arcade scores table: {}", path.display());
+}

@@ -1,0 +1,57 @@
+//! `twang-core`: the pure game simulation for Twang Thang (energy-band pong/pinball).
+//!
+//! No IO, no async, no platform code. Each player's phone runs one [`FieldSim`]
+//! at a fixed 1/120 s internal step; the session layer routes balls between fields
+//! using the [`FieldEvent`]s it emits.
+//!
+//! * [`Tunables`] holds every gameplay constant.
+//! * [`layout_for`] places the top-edge lanes (the field starts empty); [`wells_at`] and
+//!   [`hole_at`] give the gravity wells and the dimension hole of any field from the
+//!   match seed and the time.
+//! * [`FieldSim`] is the simulation: feed it [`FieldSim::set_touches`] and
+//!   [`FieldSim::step`]; read [`FieldSim::snapshot`] and [`FieldSim::band_view`].
+//! * [`BotController`] plays a field through the same `set_touches` input;
+//!   [`BotTuning::at_skill`] gives it a continuous skill.
+//! * [`Drill`] controllers ([`CatchDrill`], [`FireDrill`], [`SnapDrill`],
+//!   [`SplitDrill`], [`LanesDrill`], [`HandicapDrill`]) run the training exercises
+//!   on a [`FieldSim`].
+//!
+//! Coordinates: x in 0..1, y in 0..2, y points up, the goal line is y=0.
+
+#![deny(missing_docs)]
+
+mod arcade;
+mod bot;
+mod drills;
+mod layout;
+mod obstacles;
+mod sim;
+mod statics;
+mod tunables;
+
+pub use arcade::{
+    Arcade, ArcadeEvent, ArcadeKind, Fixture, Juggler, Orbit, Pegs, PileUp, Squeeze, Speedball, Bullseye, Fog,
+    MAX_BALLS, PORTAL_DELAY, SAFE_MAX_SPEED, ZONE_TOP,
+};
+pub use bot::{BotController, BotTuning, Difficulty, MAX_SKILL};
+pub use drills::{
+    fire_points, CatchDrill, Drill, DrillEvent, DrillKind, FireDrill, HandicapDrill, LanesDrill, Medal,
+    Medals, SnapDrill, SplitDrill, Target, CATCH_MEDALS, DRILL_SECS, FIRE_MEDALS, HANDICAP_SECS,
+    LANES_MEDALS, SNAP_MEDALS, SNAP_PENALTY, SPLIT_MEDALS, TARGETS_MOVE_AT,
+};
+pub use glam::Vec2;
+pub use layout::{
+    lane_index, lane_span, layout_for, layout_for_with, mirrored_arrival_x, split_id, split_id_n, split_id_owner,
+    BallEntry, BallId, FieldLayout, HoleArrival, Mode, Planet, Slot, HOLE_ID_BIT, SPLIT_ID_BIT, SPLIT_N_MAX,
+    hole_id, hole_id_n, is_hole_id,
+};
+pub use sim::{
+    Ball, BallSnap, BandSnap, BandState, BandView, Bumper, Exit, FieldEvent, FieldSim, SnapReason,
+    touches_for_ends, FieldSnapshot, clamp_handicap, Grip, GRIP_INSET_MAX, GRIP_LIFT_MAX, GRIP_LIFT_MIN, GRIP_STEP, PINCH_GAP_MIN, BAND_SAMPLES, HANDICAP_DEFAULT, HANDICAP_MAX, HANDICAP_MIN,
+};
+pub use statics::{FieldExtras, FixedWell, Portal, RingPath, StaticBumper, TargetRing, MAX_RINGS, PORTAL_RADIUS};
+pub use tunables::{Tunables, CATCH_MARGIN};
+pub use obstacles::{
+    hole_at, hole_window, hole_windows, well_windows, wells_at, Hole, HoleWindow, Well, WellWindow, MAX_WINDOWS,
+    PLACEMENT_TRIES,
+};
