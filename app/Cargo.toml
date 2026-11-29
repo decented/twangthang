@@ -18,9 +18,9 @@ path = "src/main.rs"
 [dependencies]
 twang-core = { path = "../crates/twang-core" }
 twang-session = { path = "../crates/twang-session" }
-decented-net = { package = "fray-net", git = "https://github.com/forgesworn/fray", rev = "23f40295a596f5d9e125b93c109ec69947afaea1" }
-fray-keep = { git = "https://github.com/forgesworn/fray", rev = "23f40295a596f5d9e125b93c109ec69947afaea1" }
-decented-relays = { package = "fray-relays", git = "https://github.com/forgesworn/fray", rev = "23f40295a596f5d9e125b93c109ec69947afaea1" }
+decented-net = { package = "fray-net", git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23" }
+fray-keep = { git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23" }
+decented-relays = { package = "fray-relays", git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23" }
 decented-signet = { git = "https://github.com/forgesworn/signet-play", rev = "7594a05450e3224aa8fc464a6fd69f36a642d52f" }
 # The release half: the pinned-key release event, the Updater and the More games Catalog,
 # the Android installer, and the Java it calls (tools/build-apk.sh compiles that in).
