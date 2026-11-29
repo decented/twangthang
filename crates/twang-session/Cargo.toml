@@ -11,10 +11,10 @@ native = ["dep:decented-net", "dep:fray-keep", "dep:getrandom", "dep:decented-si
 authority = []
 
 [dependencies]
-fray-session = { git = "https://github.com/forgesworn/fray", rev = "23f40295a596f5d9e125b93c109ec69947afaea1", default-features = false, features = ["authority"] }
+fray-session = { git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23", default-features = false, features = ["authority"] }
 twang-core = { path = "../twang-core" }
-decented-net = { package = "fray-net", git = "https://github.com/forgesworn/fray", rev = "23f40295a596f5d9e125b93c109ec69947afaea1", optional = true }
-fray-keep = { git = "https://github.com/forgesworn/fray", rev = "23f40295a596f5d9e125b93c109ec69947afaea1", optional = true }
+decented-net = { package = "fray-net", git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23", optional = true }
+fray-keep = { git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23", optional = true }
 bincode = "1.3"
 log = "0.4"
 rand = { version = "0.8", default-features = false, features = ["alloc"] }
