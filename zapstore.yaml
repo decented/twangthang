@@ -17,3 +17,4 @@ website: https://github.com/decented/twangthang
 tags: [game, party, multiplayer, bluetooth, nostr]
 
 icon: ./app/android/res/mipmap-xxxhdpi/ic_launcher.png
+metadata_sources: [github]
