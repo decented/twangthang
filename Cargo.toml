@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/twang-core", "crates/twang-session", "app"]
 
 [workspace.package]
-version = "0.8.22"
+version = "0.8.23"
 edition = "2021"
 license = "MIT"
 authors = ["decented"]
