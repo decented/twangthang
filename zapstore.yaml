@@ -1,0 +1,19 @@
+# Zapstore listing, read by `zsp publish`. zsp uploads the release-signed APK to the
+# Blossom server in BLOSSOM_URL (https://files.decented.org) and signs as the
+# "decented releases" identity. The in-app "More games" catalogue and updater use this
+# game's own release channel (tools/release/release.json), not Zapstore.
+repository: https://github.com/decented/twangthang
+release_source: /home/decented/.cache/twangthang-android/out/twangthang.apk
+
+name: Twang Thang
+summary: A neon energy-band party game
+description: |
+  Stretch a band of light between two thumbs to bounce, aim and charge shots.
+  Each player defends a lane, and a ball you sink drops onto everyone else's
+  screen. Play solo (Arcade, Climb, bots and lessons), nearby over Bluetooth or
+  the local network, or online with friends.
+license: MIT
+website: https://github.com/decented/twangthang
+tags: [game, party, multiplayer, bluetooth, nostr]
+
+icon: ./app/android/res/mipmap-xxxhdpi/ic_launcher.png
