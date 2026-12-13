@@ -1091,8 +1091,10 @@ mod tests {
                 continue;
             }
             if let Some((m, p)) = prev {
+                // A drop of exactly 12 points is allowed (48 of 400 seeds: match 9 to boss
+                // 10 is just that); the rates are f32, so their difference can round a hair over.
                 assert!(
-                    p - d <= 0.12,
+                    p - d <= 0.12 + 1e-4,
                     "the weak player finishes {:.0}% of match {m} but {:.0}% of match {n}: a drop of {:.0} points",
                     100.0 * p,
                     100.0 * d,

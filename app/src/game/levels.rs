@@ -852,7 +852,7 @@ pub const ROOM: [f32; 18] = [
 /// hard. It is tuned so that the share of runs that earn 3 stars (no ball lost, no wrong try,
 /// inside the par) follows the matches' for the reference pilot (`climb_eval::calibrate_v`).
 pub const V: [f32; 18] = [
-    0.36, -0.8, 0.16, 0.24, -0.33, -0.03, -0.59, 0.51, 0.51, 0.04, 0.79, 0.85, 0.91, -0.67, 0.01,
+    0.36, -0.8, 0.16, 0.24, -0.33, -0.03, -0.59, 0.51, 0.51, 0.04, 0.79, 0.85, 0.91, -0.67, -0.8,
     0.32, 0.16, 0.41,
 ];
 
@@ -861,7 +861,7 @@ pub const V: [f32; 18] = [
 /// slips on at a small count (rallies, splits, power shots), a few more to ask for, so that 3
 /// stars are as hard there as in the matches (`climb_eval::calibrate_v`).
 pub const DU: [f32; 18] = [
-    0.0, 0.0, 0.0, -0.1, -0.3, 0.0, -0.3, 0.0, 0.0, 0.0, -0.3, 0.1, 0.1, -0.3, -0.3, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, -0.1, -0.3, 0.0, -0.3, 0.0, 0.0, 0.0, -0.3, 0.1, 0.1, -0.3, 0.0, 0.0, 0.0, 0.0,
 ];
 
 /// The count of challenge `n` as an intensity: the `u` at which the level, with the other
@@ -884,7 +884,7 @@ pub(crate) fn trend_u(kind: ChallengeKind, sec: usize, n: usize, room: f32, want
 /// (`climb_eval::calibrate_u`; a test holds each to at least 10%). The 2-star par is
 /// [`PAR_STEP`] longer; the 1-star tier has none.
 pub const PAR: [f32; 18] = [
-    40.0, 9.0, 14.5, 10.5, 6.0, 0.0, 14.0, 10.5, 12.0, 0.0, 7.5, 14.0, 15.0, 81.0, 20.0, 21.0, 0.0,
+    40.0, 9.0, 14.5, 10.5, 6.0, 0.0, 14.0, 10.5, 12.0, 0.0, 7.5, 14.0, 15.0, 81.0, 25.0, 21.0, 0.0,
     13.0,
 ];
 
