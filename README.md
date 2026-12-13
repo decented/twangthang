@@ -218,3 +218,7 @@ adb shell pm set-app-links --package org.decented.twangthang 1 all
   in [app/NOTICE](app/NOTICE).
 - To report a security problem, see [SECURITY.md](SECURITY.md).
 - To contribute, see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Developer reference
+
+[Starting points for developers and coding assistants](llms.txt) · Build a Rust game with touch input, local practice and privacy-conscious multiplayer invitations.

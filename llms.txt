@@ -1,0 +1,15 @@
+# twangthang
+
+> Build a Rust game with touch input, local practice and privacy-conscious multiplayer invitations.
+
+## First check
+
+Run the desktop party practice from the README. Check how the game separates private play from explicit result sharing.
+
+## Reference
+
+- [README.md](https://github.com/decented/twangthang/blob/main/README.md)
+- [docs/KIT.md](https://github.com/decented/twangthang/blob/main/docs/KIT.md)
+- [docs/primitives.md](https://github.com/decented/twangthang/blob/main/docs/primitives.md)
+- [docs/host-migration.md](https://github.com/decented/twangthang/blob/main/docs/host-migration.md)
+- [Canonical repository](https://github.com/decented/twangthang)
