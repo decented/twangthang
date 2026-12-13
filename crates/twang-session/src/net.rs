@@ -13,6 +13,23 @@ use crate::transport::{
 /// Existing online-game namespace, also pinned by migration descriptors.
 pub const APP_TAG: &str = "twangthang";
 
+/// How many bytes of lossy messages (field snapshots) may wait in an end's send
+/// queue. A newer snapshot of a field supersedes a queued one, so when a link
+/// falls behind it is better to drop the oldest than to deliver them late.
+/// Room for two full-size messages ([`crate::proto::MAX_MSG`]) with Fray's
+/// accounting, and for more than two rounds of ordinary snapshots from a full
+/// room. Reliable traffic keeps its own budget.
+pub const LOSSY_SEND_QUEUE_BYTES: usize = 3072;
+
+const _: () = assert!(LOSSY_SEND_QUEUE_BYTES >= 2 * (crate::proto::MAX_MSG + 32));
+
+/// Network settings for Twang Thang with the data dir where the identity key lives.
+pub fn net_config(data_dir: impl AsRef<std::path::Path>) -> NetConfig {
+    let mut cfg = NetConfig::new(data_dir.as_ref(), APP_TAG);
+    cfg.lossy_send_queue_bytes = LOSSY_SEND_QUEUE_BYTES;
+    cfg
+}
+
 /// A room of a Keep: a room on a Fray [`Listener`] (one UDP port, many rooms),
 /// for a host with no seat. `cfg` is the room's net config; its
 /// `host_has_player` is cleared (every one of Fray's seats is a remote
@@ -792,6 +809,20 @@ impl ClientTransport for QuicClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The game's config bounds the lossy send queue, keeps the namespace and
+    /// leaves the reliable budget at Fray's default; nearby-only keeps the bound.
+    #[test]
+    fn the_game_config_bounds_only_the_lossy_send_queue() {
+        let dir = std::env::temp_dir();
+        let plain = NetConfig::new(&dir, APP_TAG);
+        let cfg = net_config(&dir);
+        assert_eq!(cfg.lossy_send_queue_bytes, LOSSY_SEND_QUEUE_BYTES);
+        assert!(cfg.lossy_send_queue_bytes < plain.lossy_send_queue_bytes);
+        assert_eq!(cfg.app_tag, APP_TAG);
+        assert_eq!(cfg.outbound_queue_bytes, plain.outbound_queue_bytes);
+        assert_eq!(cfg.lan_only().lossy_send_queue_bytes, LOSSY_SEND_QUEUE_BYTES);
+    }
 
     /// Only the switch's join retries a handshake-stage `RoomClosed` or
     /// `Network` (the pin racing it); an admission, identity or version

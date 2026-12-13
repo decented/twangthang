@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use decented_net::migration::{Error, PlayerQueue, SessionImage};
-use decented_net::{Identity, NetConfig, RoomInfo};
+use decented_net::{Identity, RoomInfo};
 use serde_json::json;
 use twang_core::Difficulty;
 use twang_session::migration::{
@@ -306,7 +306,7 @@ pub fn run(a: &MigrationArgs) -> Result<(), String> {
     let standby = Standby::parse(&a.standby).ok_or("Invalid --standby public key")?;
     let identity = host_identity(dir, a.test_identity)?;
     let own_key = identity.pubkey().to_bytes();
-    let mut cfg = NetConfig::new(dir.clone(), twang_session::net::APP_TAG).lan_only();
+    let mut cfg = twang_session::net::net_config(dir).lan_only();
     cfg.lan_port = beacon_port(a.lan_port)?;
     let setup_cap = Duration::from_secs(a.lobby_seconds);
     let admission = PersonaCheck::new(move |p| {
