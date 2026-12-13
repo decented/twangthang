@@ -933,7 +933,7 @@ impl Online {
     // ── Network ──
 
     pub fn net_config(&self) -> NetConfig {
-        let mut c = NetConfig::new(&self.data_dir, persona::APP_ID);
+        let mut c = twang_session::net::net_config(&self.data_dir);
         c.relays = self.relays.clone();
         // Peers get the top of the player's relay list to send invites to.
         c.inbox_relays = self.inbox_relays();

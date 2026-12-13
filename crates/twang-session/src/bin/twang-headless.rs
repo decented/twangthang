@@ -178,7 +178,7 @@ fn net_config(a: &Args) -> (NetConfig, Identity) {
         eprintln!("identity: {e}");
         std::process::exit(1);
     });
-    let mut cfg = NetConfig::new(dir, "twangthang");
+    let mut cfg = twang_session::net::net_config(dir);
     if a.lan {
         cfg = cfg.lan_only();
     }
@@ -233,7 +233,7 @@ fn run_host(a: &Args) -> i32 {
             let (joiner_end, host_end) = decented_net::virtual_pair(&format!("virtual {k}"), "host", 1024);
             links_tx.try_send(host_end).expect("the host takes the link");
             std::thread::spawn(move || {
-                let cfg = NetConfig::new(std::env::temp_dir(), "twangthang").lan_only();
+                let cfg = twang_session::net::net_config(std::env::temp_dir()).lan_only();
                 let id = Identity::ephemeral();
                 let handle = decented_net::join_virtual(&cfg, &id, joiner_end);
                 join_match(handle, &id, &format!("[joiner {k}] "), 1000 + k as u64)
