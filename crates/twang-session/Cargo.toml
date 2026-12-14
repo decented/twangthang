@@ -26,7 +26,7 @@ secp256k1 = { version = "0.29", default-features = false, features = ["std"] }
 sha2 = "0.10"
 # `twang-headless migration-host --test-identity` mints the host's attestation;
 # the tests mint and verify them.
-decented-signet = { git = "https://github.com/forgesworn/signet-play", rev = "7594a05450e3224aa8fc464a6fd69f36a642d52f", optional = true }
+decented-signet = { git = "https://github.com/forgesworn/signet-play", rev = "76e3ce3e299e13248166544cd35a111c64a1313a", optional = true }
 
 [[bin]]
 name = "twang-headless"
