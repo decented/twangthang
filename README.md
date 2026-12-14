@@ -180,9 +180,6 @@ The publisher refuses a key that is not the pinned one, and a signing certificat
 other than `expected_cert_sha256`. Extra relays and tools come from the kit's
 environment names `RELEASE_KIT_RELAYS`, `RELEASE_KIT_APKSIGNER` and `RELEASE_KIT_AAPT2`
 (they replace `TWANG_RELEASE_RELAYS`, `TWANG_APKSIGNER` and `TWANG_AAPT2`).
-If the publisher cannot read the certificate digest from a newer `apksigner`
-(build-tools 37 prints it differently), point `RELEASE_KIT_APKSIGNER` at the one
-from build-tools 35.
 
 The game is also listed on Zapstore; `zapstore.yaml` is the listing that
 Zapstore's `zsp` publisher reads.

@@ -2241,7 +2241,7 @@ dependencies = [
 [[package]]
 name = "nostr-release-kit"
 version = "0.1.0"
-source = "git+https://github.com/forgesworn/nostr-release-kit?rev=1c16b3e49433e635263b73e0efd600e8fbe647b3#1c16b3e49433e635263b73e0efd600e8fbe647b3"
+source = "git+https://github.com/forgesworn/nostr-release-kit?rev=abaa7156233f8a6951a7fe2a06f23956b5ee2050#abaa7156233f8a6951a7fe2a06f23956b5ee2050"
 dependencies = [
  "jni 0.21.1",
  "log",

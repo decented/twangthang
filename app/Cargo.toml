@@ -25,7 +25,7 @@ decented-signet = { git = "https://github.com/forgesworn/signet-play", rev = "76
 # The release half: the pinned-key release event, the Updater and the More games Catalog,
 # the Android installer, and the Java it calls (tools/build-apk.sh compiles that in).
 # Pinned by revision; build-apk.sh refuses a kit checkout at any other revision.
-nostr-release-kit = { git = "https://github.com/forgesworn/nostr-release-kit", rev = "1c16b3e49433e635263b73e0efd600e8fbe647b3" }
+nostr-release-kit = { git = "https://github.com/forgesworn/nostr-release-kit", rev = "abaa7156233f8a6951a7fe2a06f23956b5ee2050" }
 # Same pin as the transport / signet crates (types cross the boundary).
 nostr = { version = "=0.44.8", features = ["nip44"] }
 # QR codes are drawn as egui rects: no image backend.
@@ -51,14 +51,14 @@ rodio = { version = "0.20", default-features = false }
 [target.'cfg(not(target_os = "android"))'.dependencies]
 # Screenshots stage an offer with the kit's `testing` methods (`demo_offer` swaps the pinned release
 # key for a throwaway one): desktop only, never in the Android build (needs resolver 2).
-nostr-release-kit = { git = "https://github.com/forgesworn/nostr-release-kit", rev = "1c16b3e49433e635263b73e0efd600e8fbe647b3", features = ["testing"] }
+nostr-release-kit = { git = "https://github.com/forgesworn/nostr-release-kit", rev = "abaa7156233f8a6951a7fe2a06f23956b5ee2050", features = ["testing"] }
 # No clipboard backend: the game never shows an OS text field (in-game keypads only).
 egui-winit = { version = "0.34", default-features = false, features = ["x11", "wayland"] }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # The kit's Android installer (JNI into dev.forgesworn.release.Updater).
-nostr-release-kit = { git = "https://github.com/forgesworn/nostr-release-kit", rev = "1c16b3e49433e635263b73e0efd600e8fbe647b3", features = ["android"] }
+nostr-release-kit = { git = "https://github.com/forgesworn/nostr-release-kit", rev = "abaa7156233f8a6951a7fe2a06f23956b5ee2050", features = ["android"] }
 egui-winit = { version = "0.34", default-features = false, features = ["android-native-activity"] }
 winit = { version = "0.30", features = ["android-native-activity"] }
 android-activity = { version = "0.6", features = ["native-activity"] }
