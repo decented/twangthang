@@ -80,6 +80,10 @@ pub enum Kind {
     Survive,
     /// Climb challenge: a ring hit counts only after a well bent the ball or a bumper banked it.
     Curve,
+    /// Climb challenge: a ring hit counts only after the ball came off a side wall.
+    BankWall,
+    /// Climb challenge: a ring hit counts only after the ball came off a bumper.
+    BankBumper,
     /// Stop balls arriving from other players.
     Arrivals,
     /// Stop or bounce balls while the ghost's bumper is there.

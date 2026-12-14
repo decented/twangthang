@@ -379,8 +379,10 @@ pub fn params_text(l: &Level, slips: u8) -> String {
                     c.segments,
                     100.0 * (ring - 1.0)
                 ),
-                super::challenge::ChallengeKind::Curve => format!(
-                    "{} curved goals (r {:.3}, {} moving)",
+                super::challenge::ChallengeKind::Curve
+                | super::challenge::ChallengeKind::WallBank
+                | super::challenge::ChallengeKind::BumperBank => format!(
+                    "{} curved or banked goals (r {:.3}, {} moving)",
                     c.goal,
                     c.extras.rings.first().map_or(0.0, |r| r.radius * ring),
                     moving
@@ -833,6 +835,9 @@ fn level_kind(l: &Level) -> String {
 mod tests {
     use super::*;
     use crate::game::challenge::{ChallengeKind, ChallengeSpec};
+    use crate::game::PracticeMatch;
+    use twang_core::FieldEvent;
+    use twang_session::SessionEvent;
 
     /// Seconds the par adds to [`PAR_FACTOR`] times the scripted pilot's time: a hand that
     /// comes up a moment after the ball.
@@ -840,14 +845,72 @@ mod tests {
     /// The par is this many times the scripted pilot's time (which does nothing wrong and
     /// never hesitates) plus [`PAR_SLACK`] ...
     const PAR_FACTOR: f32 = 1.15;
-    /// ... except at level 23 (two curved goals past a bumper), where the reference pilot,
+    /// ... except at the bank shots (levels 23 and 28), where the reference pilot,
     /// who does hesitate there, takes about twice as long as the scripted one and 1.15 would
     /// make 3 stars a matter of the clock alone.
     fn par_factor(n: usize) -> f32 {
-        if n == 23 {
+        if matches!(n, 23 | 28) {
             1.5
         } else {
             PAR_FACTOR
+        }
+    }
+
+    /// A ball nobody has hit may bounce between the top edge and the bumpers, but not for long:
+    /// it is usually down in two or three seconds, whatever way it came in.
+    #[test]
+    fn a_ball_never_hangs_about_above_the_bumpers() {
+        use twang_core::{BallEntry, FieldLayout, FieldSim, Mode};
+        let with_bumpers = levels::levels().iter().filter_map(|l| l.as_match().map(|m| (l.n, m))).filter(|(_, m)| !m.bumpers.is_empty());
+        for (n, m) in with_bumpers {
+            let mut secs: Vec<f32> = Vec::new();
+            for i in 0..1500u32 {
+                let (x, a) = (0.04 + 0.92 * (i % 50) as f32 / 49.0, -50.0 + 100.0 * (i / 50) as f32 / 29.0);
+                let mut sim = FieldSim::new(FieldLayout::new(Mode::Duel, vec![1]), Tunables::default(), 0);
+                sim.set_extras(m.extras());
+                sim.spawn_ball(BallEntry::drop_in(i + 1, x, a.to_radians(), 0.8 * m.ball_speed));
+                let mut t = 0.0;
+                while t < 60.0 && sim.ball(i + 1).is_some_and(|b| b.pos.y > 0.6) {
+                    sim.step(1.0 / 60.0);
+                    t += 1.0 / 60.0;
+                }
+                secs.push(t);
+            }
+            secs.sort_by(f32::total_cmp);
+            let at = |q: f32| secs[((secs.len() - 1) as f32 * q) as usize];
+            assert!(at(0.5) < 4.0 && at(0.9) < 10.0 && at(1.0) < 30.0, "level {n}: median {:.1} s, 90% {:.1}, longest {:.1}", at(0.5), at(0.9), at(1.0));
+        }
+    }
+
+    /// The bumpers never play a match by themselves: on a field whose player does nothing, no
+    /// ball goes back out of the top (three bumpers in a row used to send back one in two, and
+    /// level 29 was won one time in four without a touch).
+    #[test]
+    fn no_ball_leaves_an_untouched_field_in_a_match_with_bumpers() {
+        let levels_: Vec<usize> = levels::levels().iter().filter(|l| l.as_match().is_some_and(|m| !m.bumpers.is_empty())).map(|l| l.n).collect();
+        assert!(levels_.len() > 20);
+        let rows = par_map(levels_, |_, n| {
+            let sp = levels::level(n).as_match().unwrap();
+            let (mut seen, mut left) = (0, 0);
+            for seed in 1..=6u64 {
+                let t = crate::ui::screens::solo_game::climb_tunables(&Tunables::default(), 3, sp.ball_speed);
+                let mut m = PracticeMatch::with_balls(sp.bots as usize, sp.skill, "Idle", 0, seed * 7919 + n as u64, t, (sp.balls > 0).then_some(sp.balls));
+                m.set_field_extras(&sp.extras());
+                m.start();
+                let mut on = 0;
+                for _ in 0..(30 * 60) {
+                    let evs = m.advance(1.0 / 30.0);
+                    left += evs.iter().filter(|e| matches!(e, SessionEvent::Field(FieldEvent::BallExited { .. }))).count();
+                    let now = m.me().sim().map_or(0, |s| s.balls().len());
+                    seen += now.saturating_sub(on);
+                    on = now;
+                }
+            }
+            (n, seen, left)
+        });
+        for (n, seen, left) in rows {
+            assert!(seen > 0, "level {n}: balls came in");
+            assert_eq!(left, 0, "level {n}: {left} balls left a field nobody touched");
         }
     }
 
@@ -896,10 +959,10 @@ mod tests {
                 levels::UNTIMED_ROOM
             };
             let sec = (n - 1) / 10;
-            let tu = levels::trend_u(kind, sec, n, room, levels::level(n).target);
+            let tu = levels::trend_u(kind, sec, room, levels::level(n).target);
             let tr = target_line(n);
             let build = |du: f32, v: f32| {
-                let mut sp = levels::make_challenge(kind, sec, tu + du, v, n, room);
+                let mut sp = levels::make_challenge(kind, sec, tu + du, v, room);
                 if kind != ChallengeKind::Survive {
                     let par = ((par_factor(n) * clean_time(&sp) + PAR_SLACK) * 2.0).ceil() / 2.0;
                     levels::set_par(&mut sp, par);

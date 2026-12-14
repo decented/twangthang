@@ -147,3 +147,25 @@ fn a_fixed_well_bends_a_ball_like_a_scheduled_one_and_is_always_there() {
     sim.set_extras(FieldExtras::default());
     assert!(sim.wells().is_empty() && sim.extras().is_empty());
 }
+
+/// `must_touch`: a ball a bumper sends straight back does not leave until the band has had it;
+/// without it (every other field) it goes out as ever.
+#[test]
+fn a_must_touch_field_keeps_a_ball_until_the_band_has_had_it() {
+    let field = |must_touch| {
+        let mut s = extras(FieldExtras { bumpers: vec![StaticBumper { pos: Vec2::new(0.5, 1.3), radius: 0.06 }], must_touch, ..FieldExtras::default() });
+        s.spawn_ball_at(1, Vec2::new(0.5, 1.8), Vec2::new(0.0, -0.9), None);
+        s
+    };
+    let exits = |ev: &[FieldEvent]| count(ev, |e| matches!(e, FieldEvent::BallExited { .. }));
+    assert_eq!(exits(&run_secs(&mut field(false), 10.0)), 1);
+    let mut s = field(true);
+    let ev = run_secs(&mut s, 20.0);
+    assert_eq!(exits(&ev), 0);
+    assert_eq!(count(&ev, |e| matches!(e, FieldEvent::GoalConceded { .. })), 1, "it finds its way past the bumper");
+    // Off the band it leaves as usual.
+    let mut s = extras(FieldExtras { must_touch: true, ..FieldExtras::default() });
+    s.set_touches(&touches_for_ends(Vec2::new(0.3, 0.4), Vec2::new(0.7, 0.4), &Tunables::default()));
+    s.spawn_ball_at(1, Vec2::new(0.5, 1.0), Vec2::new(0.0, -0.9), None);
+    assert_eq!(exits(&run_secs(&mut s, 4.0)), 1);
+}

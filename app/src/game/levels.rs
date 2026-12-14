@@ -26,9 +26,9 @@
 //!   (0) to its hard end (1): how many (rings, bounces, shots, seconds to survive), how little
 //!   time each one gets (Survive: how short the gap between drops), how fast the balls are,
 //!   and (rings and Precision's gap) how small the target is. Time, speed and size are
-//!   measured on a log scale, so that a slip's 5% or 10% is worth the same everywhere. Rally
-//!   and Curve end on misses, not on the clock: their clock is generous and not scored. The
-//!   load is 2 per bumper, 3 per fixed well and 3 for moving rings. The tables [`V`], [`DU`],
+//!   measured on a log scale, so that a slip's 5% or 10% is worth the same everywhere. Rally,
+//!   Curve and the bank shots end on misses, not on the clock: theirs is generous and not
+//!   scored. The load is 2 per bumper, 3 per fixed well and 3 for moving rings. The tables [`V`], [`DU`],
 //!   [`PAR`] and [`ROOM`] say how fine each challenge is, how much more it asks for than the
 //!   line alone, its par and its clock.
 //!
@@ -159,6 +159,8 @@ impl MatchSpec {
                 _ => Vec::new(),
             },
             no_schedule: self.wells != Wells::ComeAndGo,
+            // The bumpers may turn a ball back, but only a player sends it on.
+            must_touch: !self.bumpers.is_empty(),
             ..FieldExtras::default()
         }
     }
@@ -338,6 +340,18 @@ pub fn ranges(k: ChallengeKind) -> Ranges {
             speed: (0.85, 1.0),
             size: Some((0.1, 0.075)),
         },
+        ChallengeKind::WallBank => Ranges {
+            goal: (2.0, 4.0),
+            per,
+            speed: (0.8, 1.1),
+            size: Some((0.12, 0.08)),
+        },
+        ChallengeKind::BumperBank => Ranges {
+            goal: (1.0, 3.0),
+            per,
+            speed: (0.8, 1.0),
+            size: Some((0.13, 0.1)),
+        },
     }
 }
 
@@ -391,7 +405,7 @@ pub fn challenge_parts(c: &ChallengeSpec, slips: u8) -> Vec<f32> {
     };
     // Speed and size are scored on one scale for every kind, so that the same relative
     // change (a tier's 5% slower, 6% bigger) is worth the same everywhere.
-    // Rally and Curve end on misses: their clock is generous and not scored. Survive's "clock"
+    // Rally, Curve and the bank shots end on misses: their clock is generous and not scored. Survive's "clock"
     // is the gap between drops.
     let mut us = vec![unit(goal, r.goal), unit_log(speed, D_SPEED)];
     if is_timed(c.kind) || c.kind == ChallengeKind::Survive {
@@ -465,9 +479,10 @@ const SECTOR_KINDS: [[ChallengeKind; 3]; 6] = [
         ChallengeKind::Survive,
     ],
     [
-        ChallengeKind::Curve,
+        // Banking, the easy way first: off a side wall, then off a bumper.
+        ChallengeKind::WallBank,
         ChallengeKind::Split,
-        ChallengeKind::Targets,
+        ChallengeKind::BumperBank,
     ],
     [
         ChallengeKind::Survive,
@@ -656,7 +671,7 @@ fn match_new(n: usize) -> &'static str {
         10 => "A boss: a Party of two bots and two balls.",
         11 => "Gravity wells come and go. Ball paths bend near them.",
         17 => "A fixed well in a match: it stays where it is.",
-        21 => "Bumpers: solid rings that bounce any ball.",
+        21 => "Bumpers: solid rings that bounce any ball. A ball only leaves your field once you have hit it.",
         24 => "A second bumper.",
         29 => "A third bumper.",
         31 => "Two balls at once against a single bot, with a fixed well and a bumper.",
@@ -672,8 +687,10 @@ fn challenge_new(sec: usize, kind: ChallengeKind, first_of_kind: bool) -> &'stat
         (0, ChallengeKind::Rally) => "A challenge: no opponent, a clock, and a goal.",
         (4, ChallengeKind::Targets) => "Moving rings.",
         (_, ChallengeKind::Curve) if first_of_kind => {
-            "Curve: reach the ring by bending or banking."
+            "Curve: only a shot the well has bent counts."
         }
+        (_, ChallengeKind::WallBank) if first_of_kind => "Bank shots: off a side wall first, then the ring.",
+        (_, ChallengeKind::BumperBank) if first_of_kind => "Bank shots again, now off the big bumper.",
         (_, ChallengeKind::Survive) if first_of_kind => "Survive: balls rain in with three lives.",
         (_, ChallengeKind::Precision) if first_of_kind => {
             "Precision: only the lit gap counts. The first fixed gravity well sits off to the side."
@@ -701,7 +718,6 @@ pub(crate) fn make_challenge(
     sec: usize,
     u: f32,
     v: f32,
-    n: usize,
     room: f32,
 ) -> ChallengeSpec {
     let r = ranges(kind);
@@ -720,7 +736,7 @@ pub(crate) fn make_challenge(
         _ => (1, 1),
     };
     let mut extras = FieldExtras::default();
-    if kind != ChallengeKind::Curve && kind != ChallengeKind::Targets {
+    if !matches!(kind, ChallengeKind::Curve | ChallengeKind::WallBank | ChallengeKind::BumperBank | ChallengeKind::Targets) {
         if wells > 0 {
             extras.wells.push(FixedWell {
                 pos: Vec2::new(0.14, 1.5),
@@ -784,25 +800,11 @@ pub(crate) fn make_challenge(
         }
         ChallengeKind::Curve => {
             let rad = (lerp_log(r.size.unwrap_or((0.13, 0.045)), v) * 1000.0).round() / 1000.0;
-            let by_well = !(sec == 2 || (sec >= 3 && n.is_multiple_of(2)));
-            if by_well {
-                extras.wells.push(FixedWell {
-                    pos: Vec2::new(0.5, 1.15),
-                });
-                extras
-                    .rings
-                    .push(TargetRing::still(0, Vec2::new(0.22, 1.75), rad));
-                extras
-                    .rings
-                    .push(TargetRing::still(1, Vec2::new(0.78, 1.75), rad));
-            } else {
-                extras.bumpers.push(StaticBumper {
-                    pos: Vec2::new(0.3, 1.3),
-                    radius: 0.07,
-                });
-                extras
-                    .rings
-                    .push(TargetRing::still(0, Vec2::new(0.55, 1.75), rad));
+            extras.wells.push(FixedWell {
+                pos: Vec2::new(0.5, 1.15),
+            });
+            for (id, x) in [(0, 0.22), (1, 0.78)] {
+                extras.rings.push(TargetRing::still(id, Vec2::new(x, 1.75), rad));
             }
             if sec >= 4 {
                 for ring in &mut extras.rings {
@@ -812,6 +814,26 @@ pub(crate) fn make_challenge(
                         period: lerp((8.0, 6.0), v),
                     };
                 }
+            }
+        }
+        ChallengeKind::WallBank => {
+            let rad = (lerp_log(r.size.unwrap_or((0.12, 0.08)), v) * 1000.0).round() / 1000.0;
+            for (id, x) in [(0, 0.25), (1, 0.75)] {
+                extras.rings.push(TargetRing::still(id, Vec2::new(x, 1.6), rad));
+            }
+        }
+        ChallengeKind::BumperBank => {
+            // One big bumper in the middle and a ring each side of it: whichever side of the
+            // bumper the ball strikes, it comes off towards a ring.
+            // (A bumper half the size, off to one side of a single small ring, needs the shot
+            // to be within half a degree.)
+            let rad = (lerp_log(r.size.unwrap_or((0.13, 0.1)), v) * 1000.0).round() / 1000.0;
+            extras.bumpers.push(StaticBumper {
+                pos: Vec2::new(0.5, 1.3),
+                radius: 0.15,
+            });
+            for (id, x) in [(0, 0.2), (1, 0.8)] {
+                extras.rings.push(TargetRing::still(id, Vec2::new(x, 1.5), rad.min(0.15)));
             }
         }
         ChallengeKind::Power | ChallengeKind::Split => {}
@@ -832,6 +854,8 @@ pub fn pace(k: ChallengeKind) -> f32 {
         ChallengeKind::Survive => 1.2,
         ChallengeKind::Precision => 5.3,
         ChallengeKind::Curve => 5.5,
+        ChallengeKind::WallBank => 5.0,
+        ChallengeKind::BumperBank => 7.5,
     }
 }
 
@@ -852,7 +876,7 @@ pub const ROOM: [f32; 18] = [
 /// hard. It is tuned so that the share of runs that earn 3 stars (no ball lost, no wrong try,
 /// inside the par) follows the matches' for the reference pilot (`climb_eval::calibrate_v`).
 pub const V: [f32; 18] = [
-    0.36, -0.8, 0.16, 0.24, -0.33, -0.03, -0.59, 0.51, 0.51, 0.04, 0.79, 0.85, 0.91, -0.67, -0.8,
+    0.36, -0.8, 0.16, 0.24, -0.33, -0.03, 0.0, 0.51, 0.0, 0.04, 0.79, 0.85, 0.91, -0.67, -0.8,
     0.32, 0.16, 0.41,
 ];
 
@@ -861,16 +885,16 @@ pub const V: [f32; 18] = [
 /// slips on at a small count (rallies, splits, power shots), a few more to ask for, so that 3
 /// stars are as hard there as in the matches (`climb_eval::calibrate_v`).
 pub const DU: [f32; 18] = [
-    0.0, 0.0, 0.0, -0.1, -0.3, 0.0, -0.3, 0.0, 0.0, 0.0, -0.3, 0.1, 0.1, -0.3, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, -0.1, -0.3, 0.0, 0.0, 0.0, 0.0, 0.0, -0.3, 0.1, 0.1, -0.3, 0.0, 0.0, 0.0, 0.0,
 ];
 
 /// The count of challenge `n` as an intensity: the `u` at which the level, with the other
 /// numbers following it, scores `want` by the parameter formula ([`challenge_difficulty`]).
-pub(crate) fn trend_u(kind: ChallengeKind, sec: usize, n: usize, room: f32, want: f32) -> f32 {
+pub(crate) fn trend_u(kind: ChallengeKind, sec: usize, room: f32, want: f32) -> f32 {
     let (mut lo, mut hi) = (-0.5f32, 1.05f32);
     for _ in 0..40 {
         let mid = 0.5 * (lo + hi);
-        if challenge_difficulty(&make_challenge(kind, sec, mid, mid, n, room), 0) < want {
+        if challenge_difficulty(&make_challenge(kind, sec, mid, mid, room), 0) < want {
             lo = mid;
         } else {
             hi = mid;
@@ -884,7 +908,7 @@ pub(crate) fn trend_u(kind: ChallengeKind, sec: usize, n: usize, room: f32, want
 /// (`climb_eval::calibrate_u`; a test holds each to at least 10%). The 2-star par is
 /// [`PAR_STEP`] longer; the 1-star tier has none.
 pub const PAR: [f32; 18] = [
-    40.0, 9.0, 14.5, 10.5, 6.0, 0.0, 14.0, 10.5, 12.0, 0.0, 7.5, 14.0, 15.0, 81.0, 25.0, 21.0, 0.0,
+    40.0, 9.0, 14.5, 10.5, 6.0, 0.0, 19.5, 10.5, 13.0, 0.0, 7.5, 14.0, 15.0, 81.0, 25.0, 21.0, 0.0,
     13.0,
 ];
 
@@ -943,7 +967,7 @@ pub(crate) fn build_challenge(n: usize, want: f32, seen: &[ChallengeKind]) -> Le
     let slot = CHALLENGE_AT.iter().position(|&p| p == pos).unwrap_or(0);
     let kind = SECTOR_KINDS[sec][slot];
     let idx = sec * 3 + slot;
-    // Rally, Survive and Curve end on misses, not the clock: theirs is generous.
+    // Rally, Survive, Curve and the bank shots end on misses, not the clock: theirs is generous.
     let room = if is_timed(kind) {
         ROOM[idx]
     } else {
@@ -952,9 +976,8 @@ pub(crate) fn build_challenge(n: usize, want: f32, seen: &[ChallengeKind]) -> Le
     let mut spec = make_challenge(
         kind,
         sec,
-        trend_u(kind, sec, n, room, want) + DU[idx],
+        trend_u(kind, sec, room, want) + DU[idx],
         V[idx],
-        n,
         room,
     );
     set_par(&mut spec, PAR[idx]);

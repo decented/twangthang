@@ -300,6 +300,10 @@ pub struct Ball {
     /// Touched the band (bounce, split or fire) and has not separated from it yet:
     /// the band carries it instead of hitting it again.
     on_band: bool,
+    /// This field's band has touched the ball since it came in. Kept only on a field with
+    /// [`FieldExtras::must_touch`] (false elsewhere), and never serialised.
+    #[serde(skip)]
+    touched: bool,
 }
 
 impl Ball {
@@ -1351,6 +1355,7 @@ impl FieldSim {
             immune: None,
             portal_immune: None,
             on_band: false,
+            touched: false,
         });
     }
 
@@ -1494,12 +1499,14 @@ impl FieldSim {
                     let speed = 0.5 * (kept.vel.length() + gone.vel.length());
                     let (vel, pos) = (dir * speed, (kept.pos + gone.pos) * 0.5);
                     let (power, lh) = (kept.power || gone.power, fast.last_hitter);
+                    let touched = kept.touched || gone.touched;
                     let (kid, gid) = (kept.id, gone.id);
                     let k = &mut self.balls[lo];
                     k.pos = pos;
                     k.vel = vel;
                     k.power = power;
                     k.last_hitter = lh;
+                    k.touched = touched;
                     self.balls.remove(hi);
                     ev.push(FieldEvent::Fused { kept: kid, gone: gid, pos });
                     continue 'again;
@@ -1854,6 +1861,7 @@ impl FieldSim {
                 ball.vel = Vec2::ZERO;
                 ball.power = false;
                 ball.last_hitter = Some(self.owner);
+                ball.touched = self.extras.must_touch;
                 ev.push(FieldEvent::Caught { id: ball.id, sag, pos: hit.pos, speed_in: v_rel_speed });
                 return true;
             }
@@ -1923,6 +1931,7 @@ impl FieldSim {
                     immune: None,
                     portal_immune: None,
                     on_band: true,
+                    touched: self.extras.must_touch,
                 };
                 // Placed against the band where it is now; the parent still has the
                 // rest of this sub-step to move in the band's frame.
@@ -1930,6 +1939,7 @@ impl FieldSim {
                 ball.vel = v_parent;
                 ball.on_band = true;
                 ball.last_hitter = Some(self.owner);
+                ball.touched = self.extras.must_touch;
                 let family = ball.family;
                 self.spawned.push(child);
                 ev.push(FieldEvent::Split { parent: ball.id, child: child_id, family, pos: hit_pos });
@@ -1939,6 +1949,7 @@ impl FieldSim {
             ball.on_band = true;
             ball.power = false;
             ball.last_hitter = Some(self.owner);
+            ball.touched = self.extras.must_touch;
             ev.push(FieldEvent::BandBounce {
                 id: ball.id,
                 speed: ball.vel.length(),
@@ -2042,6 +2053,19 @@ impl FieldSim {
         } else if ball.pos.x > t.field_w - r {
             ball.pos.x = (t.field_w - r) - (ball.pos.x - (t.field_w - r));
             ball.vel.x = -ball.vel.x.abs();
+            wall = true;
+        }
+        // A ball the band has not touched yet does not leave again: it comes off the top edge.
+        if self.extras.must_touch && !ball.touched && ball.vel.y > 0.0 && ball.pos.y > self.top() - r {
+            ball.pos.y = self.top() - r;
+            // A ball going (nearly) straight up is turned a little, or it could hop between the
+            // edge and the bumper for ever.
+            let speed = ball.vel.length();
+            let mut x = ball.vel.x / ball.vel.length().max(LEN_EPS);
+            if x.abs() < 0.15 {
+                x = if ball.id % 2 == 0 { 0.15 } else { -0.15 };
+            }
+            ball.vel = Vec2::new(x, -(1.0 - x * x).max(0.0).sqrt()) * speed;
             wall = true;
         }
         // Top edge: a lane per opponent (a Duel has the one lane), or a wall when

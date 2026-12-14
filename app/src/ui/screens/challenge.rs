@@ -4,6 +4,7 @@
 //! to be had, the "How" hint), the countdown, the pause menu and the hand-over to the
 //! Climb result card.
 
+use super::briefing::Briefing;
 use super::climb::{ClimbMapScreen, ClimbResultScreen};
 use super::solo_game::ClimbRun;
 use super::{Ctx, Screen, ScreenKind, Transition};
@@ -54,6 +55,8 @@ pub struct ChallengeScreen {
     thumbs_field: Vec<Vec2>,
     t: f32,
     countdown: f32,
+    /// The card that says what to do, until Start is tapped.
+    brief: Option<Briefing>,
     paused: bool,
     over: Option<(Standing, f32)>,
     easier: f32,
@@ -88,6 +91,7 @@ impl ChallengeScreen {
             thumbs_field: Vec::new(),
             t: 0.0,
             countdown: COUNTDOWN,
+            brief: None,
             paused: false,
             over: None,
             easier: 0.0,
@@ -96,6 +100,18 @@ impl ChallengeScreen {
             name: name.to_string(),
             style,
         }
+    }
+
+    /// Hold everything behind a card that says what the level asks for, until Start is tapped
+    /// (not when a script plays).
+    pub fn briefed(mut self) -> ChallengeScreen {
+        self.brief = self.pilot.is_none().then(|| Briefing::of(self.level));
+        self
+    }
+
+    /// Is the card still up?
+    pub fn briefing(&self) -> bool {
+        self.brief.is_some()
     }
 
     /// The level number.
@@ -183,6 +199,11 @@ impl Screen for ChallengeScreen {
         if self.pilot.is_none() {
             self.run.sim_mut().set_grip(ctx.profile.grip());
         }
+        if self.brief.is_some() {
+            ctx.thumbs.take_taps();
+            self.view = Some(self.build_view());
+            return Transition::None;
+        }
         if self.paused {
             ctx.audio.set_hum(None);
             ctx.thumbs.take_taps();
@@ -222,7 +243,8 @@ impl Screen for ChallengeScreen {
             if out.counted {
                 ctx.haptics.pulse(Pulse::Catch);
             }
-            let survive = self.run.spec.kind == ChallengeKind::Survive;
+            // Once it is decided a ball that drops is nobody's loss.
+            let survive = self.run.spec.kind == ChallengeKind::Survive && self.run.standing() == Standing::Running;
             self.view = Some(self.build_view());
             for ev in &evs {
                 // Missing is a slip, not a disaster: only Survive (lives) makes a fuss.
@@ -231,7 +253,8 @@ impl Screen for ChallengeScreen {
                     self.scene.on_event(&SessionEvent::Field(ev.clone()), self.view.as_ref(), &self.roster, ctx.audio, ctx.haptics);
                 }
             }
-            if self.run.standing() != Standing::Running {
+            // The winning ball flies on out of the field before the banner comes up.
+            if self.run.settled() {
                 self.over = Some((self.run.standing(), 0.0));
                 ctx.audio.set_hum(None);
                 if self.run.standing() == Standing::Passed {
@@ -243,7 +266,9 @@ impl Screen for ChallengeScreen {
             }
         } else if let Some((_, held)) = self.over.as_mut() {
             *held += dt;
+            // The field goes on behind the banner.
             self.run.step(dt, &thumbs);
+            self.view = Some(self.build_view());
         }
         if self.view.is_none() || self.countdown > 0.0 {
             self.view = Some(self.build_view());
@@ -277,6 +302,14 @@ impl Screen for ChallengeScreen {
                 }
             }
         }
+        // Off the wall: the stretch of both side walls a bank shot comes off.
+        if self.run.spec.kind == ChallengeKind::WallBank {
+            for x in [0.0, 1.0] {
+                let (a, b) = (p(Vec2::new(x, 0.85)), p(Vec2::new(x, 1.45)));
+                canvas.glow_line(a, b, k * 0.06, accent.intensity(0.35 + 0.3 * pulse));
+                canvas.capsule(a, b, 3.0, accent.whiten(0.4).intensity(1.8), 1.0);
+            }
+        }
         // Precision: the lit gap along the top edge, and the marks between the segments.
         if let Some((lo, hi)) = self.run.run().lit_span() {
             let n = self.run.run().judge.lit_n();
@@ -293,6 +326,13 @@ impl Screen for ChallengeScreen {
     }
 
     fn ui(&mut self, egui: &egui::Context, ctx: &mut Ctx) -> Transition {
+        if let Some(b) = &self.brief {
+            if b.show(egui, ctx) {
+                ctx.audio.play(Sfx::UiTick);
+                self.brief = None;
+            }
+            return Transition::None;
+        }
         let vp = ctx.viewport;
         let w = vp.screen.x;
         let p = egui.layer_painter(egui::LayerId::background());
@@ -411,6 +451,9 @@ impl Screen for ChallengeScreen {
 
     /// System Back opens the pause menu; Back again resumes.
     fn back(&mut self, _ctx: &mut Ctx) -> Transition {
+        if self.brief.is_some() {
+            return Transition::To(Box::new(ClimbMapScreen::focused(self.level)));
+        }
         self.paused = !self.paused;
         Transition::None
     }
@@ -586,6 +629,27 @@ mod tests {
         assert_eq!(stars, 3 - s.run().slips.min(2));
         assert!(stars < 3);
         assert_eq!(SoloProgress::load_or_default(&h.data_dir).level_record(3).stars, stars, "the stars saved are the tier it finished on");
+        let _ = std::fs::remove_dir_all(&h.data_dir);
+    }
+
+    /// The card says what to do and holds the challenge until Start; Back leaves for the map. A
+    /// retry goes straight to the countdown, and so does a scripted run.
+    #[test]
+    fn the_briefing_holds_the_challenge_until_start() {
+        let mut h = harness(false);
+        let mut s = ChallengeScreen::new(23, "Me", 0, &h.opts.clone()).briefed();
+        assert!(s.briefing());
+        assert!(run(&mut s, &mut h, 10.0).is_none());
+        assert!(s.briefing() && s.counting_down() && s.countdown == COUNTDOWN, "nothing runs behind the card");
+        assert!(!s.paused());
+        let Transition::To(map) = s.back(&mut h.ctx(0.0, 0.0)) else { panic!("Back leaves") };
+        assert_eq!(map.kind(), ScreenKind::ClimbMap);
+        s.brief = None;
+        let _ = run(&mut s, &mut h, 1.0);
+        assert!(s.countdown < COUNTDOWN);
+        assert!(!s.restart(&h.opts).briefing());
+        let auto = harness(true);
+        assert!(!ChallengeScreen::new(23, "Me", 0, &auto.opts).briefed().briefing());
         let _ = std::fs::remove_dir_all(&h.data_dir);
     }
 }

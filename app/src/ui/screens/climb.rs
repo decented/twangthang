@@ -185,7 +185,7 @@ impl ClimbMapScreen {
                 if !self.prog().unlocked(n) {
                     return Transition::None;
                 }
-                Transition::To(climb_for(ctx, n))
+                Transition::To(climb_for(ctx, n, true))
             }
             ClimbAction::Back => Transition::To(Box::new(SoloScreen::new())),
         }
@@ -212,13 +212,16 @@ impl ClimbMapScreen {
     }
 }
 
-/// A Climb level, ready to play, for this player: a match, or a challenge.
-pub fn climb_for(ctx: &Ctx, n: usize) -> Box<dyn Screen> {
+/// A Climb level, ready to play, for this player: a match, or a challenge. `brief`: say what it
+/// asks for first (a retry does not need telling).
+pub fn climb_for(ctx: &Ctx, n: usize, brief: bool) -> Box<dyn Screen> {
     let name = ctx.online.play_name(&ctx.profile.name);
     if solo::level(n).is_challenge() {
-        Box::new(ChallengeScreen::new(n, &name, ctx.profile.style, ctx.opts))
+        let s = ChallengeScreen::new(n, &name, ctx.profile.style, ctx.opts);
+        Box::new(if brief { s.briefed() } else { s })
     } else {
-        Box::new(SoloGameScreen::climb(n, &name, ctx.profile.style, ctx.profile.handicap, ctx.online.dev.tunables.clone(), ctx.opts))
+        let s = SoloGameScreen::climb(n, &name, ctx.profile.style, ctx.profile.handicap, ctx.online.dev.tunables.clone(), ctx.opts);
+        Box::new(if brief { s.briefed() } else { s })
     }
 }
 
@@ -232,7 +235,7 @@ fn bots_text(n: usize) -> String {
 }
 
 /// What is on the field of a match, in a few words ("2 balls, fixed wells, 2 bumpers").
-fn field_text(n: usize) -> String {
+pub(super) fn field_text(n: usize) -> String {
     let Some(m) = solo::level(n).as_match() else { return String::new() };
     let mut v: Vec<String> = Vec::new();
     let balls = m.balls_in_play();
@@ -723,7 +726,7 @@ impl ClimbResultScreen {
 
     pub fn act(&mut self, a: ClimbResultAction, ctx: &mut Ctx) -> Transition {
         match a {
-            ClimbResultAction::Retry => Transition::To(climb_for(ctx, self.run.level)),
+            ClimbResultAction::Retry => Transition::To(climb_for(ctx, self.run.level, false)),
             ClimbResultAction::Next => {
                 if self.run.won && self.run.level < LEVEL_COUNT {
                     let next = self.run.level + 1;
@@ -731,7 +734,7 @@ impl ClimbResultScreen {
                     if Sector::of(next) != Sector::of(self.run.level) && !SoloProgress::load_or_default(ctx.data_dir).intro_was_seen(Sector::of(next)) {
                         return Transition::To(Box::new(ClimbMapScreen::focused(next)));
                     }
-                    Transition::To(climb_for(ctx, next))
+                    Transition::To(climb_for(ctx, next, true))
                 } else {
                     Transition::None
                 }
