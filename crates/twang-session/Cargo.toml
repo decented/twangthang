@@ -36,3 +36,6 @@ required-features = ["native"]
 [[example]]
 name = "authority_baseline"
 required-features = ["native"]
+
+[dev-dependencies]
+fray-netlab = { git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23" }

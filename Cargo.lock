@@ -1312,6 +1312,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fray-netlab"
+version = "0.1.0"
+source = "git+https://github.com/forgesworn/fray?rev=7943b249bebcb32c6e7d892dbd4f554a8715ca23#7943b249bebcb32c6e7d892dbd4f554a8715ca23"
+dependencies = [
+ "bytes",
+ "fray-net",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "fray-relay-client"
 version = "0.1.0"
 source = "git+https://github.com/forgesworn/fray-relay-client?rev=7b2243046a01814ad4ad8797ce563425dbcd9011#7b2243046a01814ad4ad8797ce563425dbcd9011"
@@ -3981,6 +3992,7 @@ dependencies = [
  "decented-signet",
  "fray-keep",
  "fray-net",
+ "fray-netlab",
  "fray-session",
  "getrandom 0.3.4",
  "log",
