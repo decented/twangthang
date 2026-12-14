@@ -50,13 +50,25 @@ More games logic, the publisher) are tested in nostr-release-kit; this
 repository's `cargo test` pins the values it gives that library
 (`app/src/release.rs`).
 
+A few slow measurements are marked `#[ignore]`, so the command above skips
+them. Run one by name with `-- --ignored --nocapture`:
+
+- `cargo test --locked -p twang-session --test queue -- --ignored --nocapture`
+  compares how stale a remote player's field snapshots get on a starved link at
+  different send queue sizes. The game keeps that queue small
+  (`LOSSY_SEND_QUEUE_BYTES` in `crates/twang-session/src/net.rs`); the figures
+  are in the header of `crates/twang-session/tests/queue.rs`.
+- `calibrate_v`, `flawless_curve` and `diag_challenge` in
+  `app/src/game/climb_eval.rs` measure the Climb's difficulty tables
+  (`app/src/game/levels.rs`).
+
 ## Source dependencies
 
 The desktop build needs no sibling checkouts. Four external repositories come in
 as git dependencies, each pinned to a full revision in the manifests:
 
 - Fray (https://github.com/forgesworn/fray): `fray-net`, `fray-relays`,
-  `fray-keep` and `fray-session`.
+  `fray-keep` and `fray-session`, plus `fray-netlab` for tests only.
 - friend-link-kit (https://github.com/forgesworn/friend-link-kit):
   `decented-invite`, used through signet-play.
 - signet-play (https://github.com/forgesworn/signet-play): `decented-signet`.
@@ -168,6 +180,12 @@ The publisher refuses a key that is not the pinned one, and a signing certificat
 other than `expected_cert_sha256`. Extra relays and tools come from the kit's
 environment names `RELEASE_KIT_RELAYS`, `RELEASE_KIT_APKSIGNER` and `RELEASE_KIT_AAPT2`
 (they replace `TWANG_RELEASE_RELAYS`, `TWANG_APKSIGNER` and `TWANG_AAPT2`).
+If the publisher cannot read the certificate digest from a newer `apksigner`
+(build-tools 37 prints it differently), point `RELEASE_KIT_APKSIGNER` at the one
+from build-tools 35.
+
+The game is also listed on Zapstore; `zapstore.yaml` is the listing that
+Zapstore's `zsp` publisher reads.
 
 ### App Link verification (not yet set up)
 
