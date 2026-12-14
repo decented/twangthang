@@ -9,7 +9,7 @@ compiles the Java of nostr-release-kit, so `tools/build-apk.sh` needs a checkout
 | https://github.com/forgesworn/fray | `fray-net`, `fray-relays`, `fray-keep`, `fray-session` | `1350014f3c95f5c48cb6290f4f9cddc97fa318c6` |
 | https://github.com/forgesworn/signet-play | `decented-signet` | `76e3ce3e299e13248166544cd35a111c64a1313a` |
 | https://github.com/forgesworn/friend-link-kit | `decented-invite` | `91e9e2a53713805a8d50e59b3746815dbb0045d6` |
-| https://github.com/forgesworn/nostr-release-kit | `nostr-release-kit` | `1c16b3e49433e635263b73e0efd600e8fbe647b3` |
+| https://github.com/forgesworn/nostr-release-kit | `nostr-release-kit` | `abaa7156233f8a6951a7fe2a06f23956b5ee2050` |
 
 signet-play itself depends on `fray-relays` from Fray 4943413 and on
 friend-link-kit at the revision above. It also brings in
