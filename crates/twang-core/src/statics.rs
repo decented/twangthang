@@ -143,13 +143,19 @@ pub struct FieldExtras {
     /// Arcade: portals.
     #[serde(default)]
     pub portals: Vec<Portal>,
+    /// A ball that comes in stays until this field's band has touched it: if a bumper sends
+    /// it back up first, it comes off the top edge instead of leaving. Without this a row of
+    /// bumpers plays the match on its own. Local levels only, and never serialised, so the
+    /// checkpoint format of a multiplayer field is the same with and without it.
+    #[serde(skip)]
+    pub must_touch: bool,
 }
 
 impl FieldExtras {
     /// True when there is nothing to add.
     pub fn is_empty(&self) -> bool {
         self.bumpers.is_empty() && self.rings.is_empty() && self.wells.is_empty() && !self.no_schedule
-            && self.ceiling.is_none() && self.portals.is_empty()
+            && self.ceiling.is_none() && self.portals.is_empty() && !self.must_touch
     }
 
     /// Radius inside which a fixed well bends a ball: the tunables' radius for this many wells.

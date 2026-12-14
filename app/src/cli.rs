@@ -171,6 +171,11 @@ pub enum ShotScene {
     ChallengeSurvive,
     ChallengePrecision,
     ChallengeCurve,
+    ChallengeWallBank,
+    ChallengeBumperBank,
+    /// The card in front of a Climb challenge, and of a match.
+    ClimbBriefing,
+    ClimbBriefingMatch,
     /// Climb level 7 won flawlessly: the stars counted in.
     ClimbResult,
     /// Endless mid-run: the "Lv N" pill and the score.
@@ -300,6 +305,10 @@ impl ShotScene {
             "challenge-survive" => ShotScene::ChallengeSurvive,
             "challenge-precision" => ShotScene::ChallengePrecision,
             "challenge-curve" => ShotScene::ChallengeCurve,
+            "challenge-wall-bank" => ShotScene::ChallengeWallBank,
+            "challenge-bumper-bank" => ShotScene::ChallengeBumperBank,
+            "climb-briefing" => ShotScene::ClimbBriefing,
+            "climb-briefing-match" => ShotScene::ClimbBriefingMatch,
             "climb-result" => ShotScene::ClimbResult,
             "endless" => ShotScene::Endless,
             "endless-result" => ShotScene::EndlessResult,

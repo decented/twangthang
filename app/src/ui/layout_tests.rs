@@ -130,6 +130,8 @@ const SCREENS: &[ShotScene] = &[
     ShotScene::ClimbIntro,
     ShotScene::ClimbCard,
     ShotScene::ClimbCardMatch,
+    ShotScene::ClimbBriefing,
+    ShotScene::ClimbBriefingMatch,
     ShotScene::ClimbResult,
     ShotScene::EndlessResult,
     ShotScene::Training,
@@ -145,7 +147,7 @@ const SCREENS: &[ShotScene] = &[
 ];
 
 /// Running screens: their HUD text must stay on screen and clear of itself.
-const RUNNING: &[ShotScene] = &[ShotScene::PracticeDuel, ShotScene::PracticeParty, ShotScene::Wells, ShotScene::Hole, ShotScene::HoleArrival, ShotScene::ClimbBoss, ShotScene::ClimbObstacles, ShotScene::ChallengeTargets, ShotScene::ChallengeRally, ShotScene::ChallengePower, ShotScene::ChallengeSplit, ShotScene::ChallengeSurvive, ShotScene::ChallengePrecision, ShotScene::ChallengeCurve, ShotScene::Endless, ShotScene::DrillCatch, ShotScene::DrillFire, ShotScene::DrillSnap, ShotScene::DrillSplit, ShotScene::DrillLanes, ShotScene::DrillHandicap, ShotScene::ArcadeRun(ArcadeKind::Squeeze), ShotScene::ArcadeRun(ArcadeKind::PileUp), ShotScene::ArcadeRun(ArcadeKind::Juggler), ShotScene::ArcadeRun(ArcadeKind::Speedball), ShotScene::ArcadeRun(ArcadeKind::Pegs), ShotScene::ArcadeRun(ArcadeKind::Bullseye), ShotScene::ArcadeRun(ArcadeKind::Fog), ShotScene::ArcadeRun(ArcadeKind::Orbit)];
+const RUNNING: &[ShotScene] = &[ShotScene::PracticeDuel, ShotScene::PracticeParty, ShotScene::Wells, ShotScene::Hole, ShotScene::HoleArrival, ShotScene::ClimbBoss, ShotScene::ClimbObstacles, ShotScene::ChallengeTargets, ShotScene::ChallengeRally, ShotScene::ChallengePower, ShotScene::ChallengeSplit, ShotScene::ChallengeSurvive, ShotScene::ChallengePrecision, ShotScene::ChallengeCurve, ShotScene::ChallengeWallBank, ShotScene::ChallengeBumperBank, ShotScene::Endless, ShotScene::DrillCatch, ShotScene::DrillFire, ShotScene::DrillSnap, ShotScene::DrillSplit, ShotScene::DrillLanes, ShotScene::DrillHandicap, ShotScene::ArcadeRun(ArcadeKind::Squeeze), ShotScene::ArcadeRun(ArcadeKind::PileUp), ShotScene::ArcadeRun(ArcadeKind::Juggler), ShotScene::ArcadeRun(ArcadeKind::Speedball), ShotScene::ArcadeRun(ArcadeKind::Pegs), ShotScene::ArcadeRun(ArcadeKind::Bullseye), ShotScene::ArcadeRun(ArcadeKind::Fog), ShotScene::ArcadeRun(ArcadeKind::Orbit)];
 
 /// Phones to check: (dp wide, dp high, pixels per point).
 const PHONES: &[(f32, f32, f32)] = &[(360.0, 800.0, 3.0), (412.0, 915.0, 2.625)];

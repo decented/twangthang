@@ -23,6 +23,7 @@
 pub mod academy;
 pub mod arcade;
 pub mod arcade_run;
+pub mod briefing;
 pub mod calibrate;
 pub mod challenge;
 pub mod climb;

@@ -101,6 +101,7 @@ pub enum Hint {
     BumperGone,
     Easier,
     CurveIt,
+    WallFirst,
 }
 
 impl Hint {
@@ -137,6 +138,7 @@ impl Hint {
             Hint::WrongLane { got, want } => format!("That went to {}. Aim for {}.", name(got), name(want)),
             Hint::BumperGone => "The bumper isn't there. Wait for the ghost's next one.".into(),
             Hint::Easier => "Let's make it a little easier.".into(),
+            Hint::WallFirst => "Bounce it off a side wall first.".into(),
             Hint::CurveIt => "Bend it round the well, or bank it off a bumper, first.".into(),
         }
     }
@@ -161,10 +163,12 @@ pub struct Memo {
     pub enter: Option<Vec2>,
     /// A bumper hit it since that touch.
     pub bumped: bool,
+    /// It came off a side wall since that touch (open tops only).
+    pub walled: bool,
 }
 
 impl Memo {
-    pub const NONE: Memo = Memo { touch: Touch::None, bent: false, enter: None, bumped: false };
+    pub const NONE: Memo = Memo { touch: Touch::None, bent: false, enter: None, bumped: false, walled: false };
 
     fn is_band_touch(&self) -> bool {
         !matches!(self.touch, Touch::None)
@@ -597,6 +601,15 @@ impl Judge {
                 let turned = memo.enter.map_or(0.0, |e| e.angle_to(*vel).abs().to_degrees());
                 return if memo.bumped || (memo.bent && turned >= CURVE_DEG) { self.counted() } else { Verdict::wrong(Hint::CurveIt) };
             }
+            (Kind::BankWall, Seen::Ring { memo, .. }) if memo.is_band_touch() => {
+                return if memo.walled { self.counted() } else { Verdict::wrong(Hint::WallFirst) };
+            }
+            (Kind::BankBumper, Seen::Ring { memo, .. }) if memo.is_band_touch() => {
+                return if memo.bumped { self.counted() } else { Verdict::wrong(Hint::BumperFirst) };
+            }
+            // A shot that went out without touching what it should bank off: say so, no slip.
+            (Kind::BankWall, Seen::Exited { memo, .. }) if memo.is_band_touch() && !memo.walled => return Verdict::note(Hint::WallFirst),
+            (Kind::BankBumper, Seen::Exited { memo, .. }) if memo.is_band_touch() && !memo.bumped => return Verdict::note(Hint::BumperFirst),
             // 32: stop or bounce while the ghost's bumper is there
             (Kind::GhostBumper, Seen::Bounce { bumper_live, .. } | Seen::Caught { bumper_live, .. }) => {
                 return if *bumper_live { self.counted() } else { Verdict::note(Hint::BumperGone) };
@@ -632,6 +645,27 @@ fn event_ball(ev: &FieldEvent) -> Option<BallId> {
         FieldEvent::Split { parent, .. } => Some(*parent),
         _ => None,
     }
+}
+
+/// Where on a circle (`centre`, `reach`) a ball from `from` must strike to be reflected to `to`:
+/// the point where the two make the same angle with the circle's normal.
+fn bank_point(from: Vec2, to: Vec2, centre: Vec2, reach: f32) -> Vec2 {
+    let at = |a: f32| centre + Vec2::new(a.cos(), a.sin()) * reach;
+    let start = (from - centre).to_angle();
+    // The short way round from facing `from` to facing `to`.
+    let span = (from - centre).angle_to(to - centre);
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        let (p, n) = (at(start + span * mid), Vec2::from_angle(start + span * mid));
+        let off = |q: Vec2| (q - p).angle_to(n).abs();
+        if off(from) < off(to) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    at(start + span * 0.5 * (lo + hi))
 }
 
 /// An incoming-ball warning that is running, and the ball it announces.
@@ -970,6 +1004,8 @@ impl LessonRun {
             Kind::TiltOut | Kind::FireLit => Some(Vec2::new((self.judge.lit as f32 + 0.5) / self.judge.lit_n().max(3) as f32, top)),
             Kind::Targets => self.next_ring_aim(),
             Kind::Curve => self.curve_aim(),
+            Kind::BankWall => self.wall_bank_aim(),
+            Kind::BankBumper => self.bumper_bank_aim(),
             Kind::SplitSide => Some(Vec2::new(0.25 + 0.5 * self.judge.lit as f32, top)),
             Kind::Wells | Kind::Field => {
                 // Pass beside the well on the side the band is on: its pull curves the shot.
@@ -1024,6 +1060,35 @@ impl LessonRun {
         let w = self.sim.extras().wells.first()?;
         let side = if self.band_x() < w.pos.x { -1.0 } else { 1.0 };
         Some(w.pos + Vec2::new(side * 0.1, 0.0))
+    }
+
+    /// Where the rings will be about a second from now.
+    fn rings_soon(&self) -> impl Iterator<Item = Vec2> + '_ {
+        let at = self.sim.time() + RING_LEAD;
+        self.sim.extras().rings.iter().map(move |r| r.pos_at(at))
+    }
+
+    /// Where a shot leaves the band from.
+    fn shot_from(&self) -> Vec2 {
+        let bv = self.sim.band_view();
+        Vec2::new(self.band_x(), if bv.points.is_empty() { self.lesson.skill.y } else { (bv.a.y + bv.b.y) * 0.5 })
+    }
+
+    /// Bank off a side wall: aim at a ring's mirror image in the wall (a point off the field),
+    /// the one that takes the least tilt.
+    fn wall_bank_aim(&self) -> Option<Vec2> {
+        let (r, from) = (self.sim.tunables().ball_radius, self.shot_from());
+        self.rings_soon()
+            .flat_map(|p| [Vec2::new(2.0 * r - p.x, p.y), Vec2::new(2.0 * (1.0 - r) - p.x, p.y)])
+            .min_by(|a, b| (a.x - from.x).abs().total_cmp(&(b.x - from.x).abs()))
+    }
+
+    /// Bank off a bumper: the point of it where a ball from the band is reflected into a ring.
+    fn bumper_bank_aim(&self) -> Option<Vec2> {
+        let from = self.shot_from();
+        let b = self.sim.extras().bumpers.first()?;
+        let ring = self.rings_soon().min_by(|a, b| (a.x - from.x).abs().total_cmp(&(b.x - from.x).abs()))?;
+        Some(bank_point(from, ring, b.pos, b.radius + self.sim.tunables().ball_radius))
     }
 
     /// Lesson 27's aim: the nearest live bumper's side, so the ball glances off it.
@@ -1222,7 +1287,13 @@ impl LessonRun {
                 self.flip = !self.flip;
                 let off = if self.flip { AIM_OFFSET } else { -AIM_OFFSET };
                 let tx = (mid_x + off).clamp(0.2, 0.8);
-                ((tx - off * 0.5).clamp(0.12, 0.88), tx, None, false)
+                let sx = if self.lesson.kind == Kind::BankBumper {
+                    // Down the side, clear of the bumper in the middle.
+                    if tx < 0.5 { 0.12 } else { 0.88 }
+                } else {
+                    (tx - off * 0.5).clamp(0.12, 0.88)
+                };
+                (sx, tx, None, false)
             }
         };
         let dir = (Vec2::new(tx, band_y) - Vec2::new(sx, top)).normalize_or_zero();
@@ -1493,8 +1564,14 @@ impl LessonRun {
                     }
                 }
             }
+            // An open top: the only walls are the sides.
+            FieldEvent::WallBounce { id, .. } => {
+                if let Some(m) = self.memo.get_mut(id) {
+                    m.walled |= m.is_band_touch();
+                }
+            }
             FieldEvent::BandBounce { id, width, swing, speed_in, .. } => {
-                self.memo.insert(*id, Memo { touch: Touch::Bounce { width: *width, swing: *swing, speed_in: *speed_in }, bent: false, enter: None, bumped: false });
+                self.memo.insert(*id, Memo { touch: Touch::Bounce { width: *width, swing: *swing, speed_in: *speed_in }, ..Memo::NONE });
                 verdicts.push(self.judge.observe(&Seen::Bounce { width: *width, swing: *swing, speed_in: *speed_in, bumper_live: bl }));
                 if self.lesson.kind == Kind::Rally && self.opts.rally_gain > 0.0 {
                     if let Some(b) = self.sim.ball(*id) {
@@ -1998,7 +2075,7 @@ mod judge_tests {
         assert_eq!(j.observe(&tick(3.1)).wrong, Some(Hint::BringInSoon));
         // 26, 27, 28: bent, banked, sunk.
         let mut j = judge(Kind::Wells, 2, 22.0, 0.0);
-        let bent = |deg: f32| Memo { touch: Touch::Fire, bent: true, enter: Some(Vec2::Y), bumped: false }.with_exit(deg);
+        let bent = |deg: f32| Memo { touch: Touch::Fire, bent: true, enter: Some(Vec2::Y), ..Memo::NONE }.with_exit(deg);
         assert_eq!(j.observe(&exit(1, 0.5, 1.0, bounced(0.38))).wrong, Some(Hint::Bend));
         let (m, vel) = bent(40.0);
         assert!(j.observe(&Seen::Exited { id: 1, lane: 1, x: 0.5, speed: 1.0, vel, memo: m }).counted);
@@ -2008,11 +2085,24 @@ mod judge_tests {
         // Wells and bumpers: either one counts; a plain return does not.
         let mut j = judge(Kind::Field, 2, 22.0, 0.0);
         assert_eq!(j.observe(&exit(1, 0.5, 1.0, bounced(0.38))).wrong, Some(Hint::CurveIt));
-        let (m, vel) = Memo { touch: Touch::Bounce { width: 0.38, swing: 0.0, speed_in: 1.0 }, bent: true, enter: Some(Vec2::Y), bumped: false }.with_exit(5.0);
+        let (m, vel) = Memo { touch: Touch::Bounce { width: 0.38, swing: 0.0, speed_in: 1.0 }, bent: true, enter: Some(Vec2::Y), ..Memo::NONE }.with_exit(5.0);
         assert_eq!(j.observe(&Seen::Exited { id: 1, lane: 1, x: 0.5, speed: 1.0, vel, memo: m }).wrong, Some(Hint::CurveIt), "a graze is not a bend");
         let (m, vel) = Memo { bent: true, enter: Some(Vec2::Y), ..bounced(0.38) }.with_exit(40.0);
         assert!(j.observe(&Seen::Exited { id: 1, lane: 1, x: 0.5, speed: 1.0, vel, memo: m }).counted);
         assert!(j.observe(&exit(1, 0.5, 1.0, Memo { bumped: true, ..bounced(0.38) })).counted);
+        // The Climb's bank shots: through the ring off the wall (or the bumper) counts, straight
+        // through is a wrong try, and a shot that just goes out is only told what to do.
+        let ring = |memo| Seen::Ring { id: 0, vel: Vec2::Y, memo };
+        let (walled, bumped) = (Memo { walled: true, ..bounced(0.38) }, Memo { bumped: true, ..bounced(0.38) });
+        for (kind, yes, no, hint) in [(Kind::BankWall, walled, bumped, Hint::WallFirst), (Kind::BankBumper, bumped, walled, Hint::BumperFirst)] {
+            let mut j = judge(kind, 3, 0.0, 0.0);
+            assert!(j.observe(&ring(yes)).counted);
+            assert_eq!(j.observe(&ring(no)).wrong, Some(hint));
+            assert_eq!(j.observe(&ring(bounced(0.38))).wrong, Some(hint));
+            let out = j.observe(&exit(1, 0.5, 1.0, bounced(0.38)));
+            assert_eq!((out.note, out.wrong, out.counted), (Some(hint), None, false));
+            assert_eq!(j.observe(&ring(Memo { walled: true, bumped: true, ..Memo::NONE })), Verdict::default(), "a ball nobody hit does not count");
+        }
         let mut j = judge(Kind::Hole, 1, 0.0, 0.0);
         assert_eq!(j.observe(&exit(1, 0.5, 1.0, bounced(0.38))).wrong, Some(Hint::AimHole));
         assert!(j.observe(&Seen::Sunk).counted);

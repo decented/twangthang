@@ -302,7 +302,7 @@ fn every_challenge_reads_in_one_line_and_names_its_skill() {
             }
         );
     }
-    assert_eq!(ChallengeKind::ALL.len(), 7);
+    assert_eq!(ChallengeKind::ALL.len(), 9);
 }
 
 /// A perfect player must be able to earn 3 stars: the par is at least 10% over the scripted
@@ -432,4 +432,48 @@ fn a_lost_ball_and_the_par_clock_add_up() {
         run.par_slips,
         run.misses
     );
+}
+
+/// A won challenge is not over until the ball that won it is gone: off the top, or in a rally at
+/// the back wall. The clock and the stars stay as they were when the last one counted.
+#[test]
+fn a_win_waits_for_the_last_ball_to_leave_the_field() {
+    for (l, c) in challenges() {
+        let mut run = ChallengeRun::frozen_at(c.clone(), 2);
+        let mut pilot = run.pilot();
+        play(&mut run, &mut pilot, cap(c) * 1.3 + 5.0, None);
+        assert_eq!(run.standing(), Standing::Passed, "level {}", l.n);
+        let (won_at, stars) = (run.elapsed, run.stars());
+        let flying: Vec<_> = run.run().sim().balls().iter().map(|b| b.id).collect();
+        match c.kind {
+            // The time is up, or the last ball has already gone out through the lit gap.
+            ChallengeKind::Survive => assert!(run.settled(), "level {}", l.n),
+            ChallengeKind::Precision => {}
+            _ => assert!(!run.settled() && !flying.is_empty(), "level {} ({:?}) ended with the ball on the field", l.n, c.kind),
+        }
+        let mut t = 0.0;
+        while !run.settled() && t < FOLLOW_MAX + 1.0 {
+            let th = pilot.touches(run.run().sim(), run.aim_point(), DT);
+            run.step(DT, &th);
+            t += DT;
+        }
+        assert!(run.settled(), "level {} ({:?}) never ends", l.n, c.kind);
+        // (A ball can come back off the level's own bumper: then the limit ends it.)
+        let limit = t >= FOLLOW_MAX - DT;
+        assert!(!limit || !c.extras.bumpers.is_empty(), "level {} ({:?}) ran to the limit", l.n, c.kind);
+        if !limit && !matches!(c.kind, ChallengeKind::Survive | ChallengeKind::Rally) {
+            assert!(flying.iter().all(|&id| run.run().sim().ball(id).is_none()), "level {} ({:?})", l.n, c.kind);
+        }
+        assert_eq!((run.standing(), run.elapsed, run.stars()), (Standing::Passed, won_at, stars), "level {}", l.n);
+    }
+}
+
+/// Running out of time (or lives) has nothing to wait for.
+#[test]
+fn a_loss_ends_at_once() {
+    for (l, c) in challenges() {
+        let mut run = ChallengeRun::new(c.clone());
+        play(&mut run, &mut AcademyPilot::new(Skill::idle()), cap(c) * 1.3 + 30.0, None);
+        assert!(run.standing() != Standing::Passed && run.settled(), "level {}", l.n);
+    }
 }

@@ -17,13 +17,19 @@
 //! tier 1, which has only the time limit. So 3 stars means no ball lost, no wrong try and
 //! done inside the tier-3 par.
 //!
+//! **Ending.** A challenge is won (and its clock and stars are settled) the moment the last one
+//! counts: the shot leaves the band, the ball splits, the ring is hit. The *field* plays on until
+//! the ball that did it has left the top, or in Rally reached the back wall
+//! ([`ChallengeRun::settled`]), and only then does the screen say so. Nothing that happens in
+//! that time can take the win away.
+//!
 //! **Failing.** A challenge fails when its time runs out (Survive: when the lives do);
 //! it never fails on a slip, which only costs stars.
 
 use super::academy::{Feed, Format, Kind, Lesson, Setup, Top};
 use super::academy_pilot::{AcademyPilot, Skill};
 use super::academy_run::{LessonRun, RunOpts};
-use twang_core::{FieldEvent, FieldExtras, Vec2};
+use twang_core::{BallId, FieldEvent, FieldExtras, Vec2};
 
 /// Balls get this much slower with every slip.
 pub const TIER_SPEED_STEP: f32 = 0.05;
@@ -33,6 +39,9 @@ pub const TIER_TIME_STEP: f32 = 0.10;
 pub const TIER_RING_STEP: f32 = 0.06;
 /// Each tier down makes the par this share longer than the tier-3 par.
 pub const PAR_STEP: f32 = 0.40;
+/// The longest the field plays on after the win, in seconds (a ball that is caught or sent round
+/// again does not hold the end up for ever).
+pub const FOLLOW_MAX: f32 = 4.0;
 /// Lives in Survive.
 pub const SURVIVE_LIVES: u8 = 3;
 
@@ -51,13 +60,17 @@ pub enum ChallengeKind {
     Survive,
     /// Fire into the lit segment of the top edge.
     Precision,
-    /// Score through a ring that only a bent or banked shot reaches.
+    /// Bend a shot round a well and through a ring.
     Curve,
+    /// Bounce a shot off a side wall and through a ring.
+    WallBank,
+    /// Bounce a shot off a bumper and through a ring.
+    BumperBank,
 }
 
 impl ChallengeKind {
     /// Every kind, in the order the objectives are listed.
-    pub const ALL: [ChallengeKind; 7] = [
+    pub const ALL: [ChallengeKind; 9] = [
         ChallengeKind::Targets,
         ChallengeKind::Rally,
         ChallengeKind::Power,
@@ -65,6 +78,8 @@ impl ChallengeKind {
         ChallengeKind::Survive,
         ChallengeKind::Precision,
         ChallengeKind::Curve,
+        ChallengeKind::WallBank,
+        ChallengeKind::BumperBank,
     ];
 
     /// The title on the level card.
@@ -77,6 +92,8 @@ impl ChallengeKind {
             ChallengeKind::Survive => "Survive",
             ChallengeKind::Precision => "Precision",
             ChallengeKind::Curve => "Curve",
+            ChallengeKind::WallBank => "Off the wall",
+            ChallengeKind::BumperBank => "Off the bumper",
         }
     }
 
@@ -89,14 +106,16 @@ impl ChallengeKind {
             ChallengeKind::Split => "Pinch your thumbs and hold, then hit the ball. Academy, Split.",
             ChallengeKind::Survive => "Stop every ball: bounce or catch it. Academy, Stop a ball.",
             ChallengeKind::Precision => "Catch, tilt to aim, then fire. Academy, Aim your shot.",
-            ChallengeKind::Curve => "Skim a well so it bends your shot, or bank off a bumper. Academy, The battlefield.",
+            ChallengeKind::Curve => "Send it close past the well: the pull bends your shot. Academy, The battlefield.",
+            ChallengeKind::WallBank => "Tilt the band to send the ball into a side wall, so it comes off towards a ring. Academy, Aim with tilt.",
+            ChallengeKind::BumperBank => "Hit the side of the bumper that faces the ring. Academy, The battlefield.",
         }
     }
 
     /// The scripted player who can do it (the pilot of the balance tests).
     pub fn skill(self) -> Skill {
         match self {
-            ChallengeKind::Targets | ChallengeKind::Curve => Skill::track(0.38, 0.5).aimed(),
+            ChallengeKind::Targets | ChallengeKind::Curve | ChallengeKind::WallBank | ChallengeKind::BumperBank => Skill::track(0.38, 0.5).aimed(),
             ChallengeKind::Rally | ChallengeKind::Survive => Skill::track(0.38, 0.5),
             ChallengeKind::Power => Skill::catcher(0.4).firing(1.6),
             ChallengeKind::Split => Skill::pinch(),
@@ -111,7 +130,7 @@ pub struct ChallengeSpec {
     /// What it asks for.
     pub kind: ChallengeKind,
     /// How many: rings (Targets, the number placed), bounces in a row (Rally), power shots,
-    /// splits, seconds to survive, lit-segment shots, curved goals.
+    /// splits, seconds to survive, lit-segment shots, curved or banked goals.
     pub goal: u8,
     /// Seconds allowed (Survive: how long it lasts is `goal`, this is unused).
     pub secs: f32,
@@ -158,6 +177,8 @@ impl ChallengeSpec {
             ChallengeKind::Survive => (Kind::Survive, Top::Open, Feed::Rain { first: self.rain.0, last: self.rain.1, over: self.goal as f32, speed: self.speed }),
             ChallengeKind::Precision => (Kind::FireLit, Top::Segments(self.segments.clamp(3, 9) | 1), Feed::Serve { speed: self.speed, warn: false }),
             ChallengeKind::Curve => (Kind::Curve, Top::Open, Feed::Serve { speed: self.speed, warn: false }),
+            ChallengeKind::WallBank => (Kind::BankWall, Top::Open, Feed::Serve { speed: self.speed, warn: false }),
+            ChallengeKind::BumperBank => (Kind::BankBumper, Top::Open, Feed::Serve { speed: self.speed, warn: false }),
         };
         let goal = if self.kind == ChallengeKind::Targets { self.extras.rings.len().min(255) as u8 } else { self.goal };
         Lesson {
@@ -183,6 +204,7 @@ impl ChallengeSpec {
     /// What there is to do, as one line with the numbers in it.
     pub fn goal_line(&self) -> String {
         let n = if self.kind == ChallengeKind::Targets { self.extras.rings.len() } else { self.goal as usize };
+        let times = if n == 1 { "once".to_string() } else { format!("{n} times") };
         let plural = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
         match self.kind {
             ChallengeKind::Targets => format!("Send a ball through {} in {:.0} s", plural(n, "ring", "rings"), self.secs),
@@ -190,8 +212,10 @@ impl ChallengeSpec {
             ChallengeKind::Power => format!("Fire {} in {:.0} s", plural(n, "power shot", "power shots"), self.secs),
             ChallengeKind::Split => format!("Split {} in {:.0} s", plural(n, "ball", "balls"), self.secs),
             ChallengeKind::Survive => format!("Survive {n} s as the balls rain in"),
-            ChallengeKind::Precision => format!("Fire into the lit gap {} in {:.0} s", if n == 1 { "once".to_string() } else { format!("{n} times") }, self.secs),
-            ChallengeKind::Curve => format!("Score through the ring {} in {:.0} s, bending or banking each shot", if n == 1 { "once".to_string() } else { format!("{n} times") }, self.secs),
+            ChallengeKind::Precision => format!("Fire into the lit gap {times} in {:.0} s", self.secs),
+            ChallengeKind::Curve => format!("Bend a shot round the well and through a ring {times} in {:.0} s", self.secs),
+            ChallengeKind::WallBank => format!("Bounce it off a side wall and into a ring {times} in {:.0} s", self.secs),
+            ChallengeKind::BumperBank => format!("Bounce it off the bumper and into a ring {times} in {:.0} s", self.secs),
         }
     }
 
@@ -252,6 +276,9 @@ pub struct ChallengeRun {
     secs_left: f32,
     lives: u8,
     standing: Standing,
+    /// Won: the balls still on their way out, and how long they have been followed.
+    follow: Vec<BallId>,
+    follow_t: f32,
     /// Measuring: the tier never changes (slips are still counted).
     frozen: bool,
 }
@@ -262,7 +289,7 @@ impl ChallengeRun {
         let opts = RunOpts { extras: spec.extras.clone(), no_ease: true, speed_scale: 1.0, rally_gain: spec.rally_gain, rally_cap: spec.rally_cap, gap_scale: 1.0, is_demo: false };
         let run = LessonRun::with_opts(spec.lesson(), 0, opts);
         let secs_left = spec.secs;
-        ChallengeRun { spec, run, slips: 0, misses: 0, elapsed: 0.0, par_slips: 0, secs_left, lives: SURVIVE_LIVES, standing: Standing::Running, frozen: false }
+        ChallengeRun { spec, run, slips: 0, misses: 0, elapsed: 0.0, par_slips: 0, secs_left, lives: SURVIVE_LIVES, standing: Standing::Running, follow: Vec::new(), follow_t: 0.0, frozen: false }
     }
 
     /// A run on the tier after `slips` slips that stays there however it goes (balance
@@ -289,6 +316,12 @@ impl ChallengeRun {
     /// How it stands.
     pub fn standing(&self) -> Standing {
         self.standing
+    }
+
+    /// It is over and the field has played out: a winning shot has left the top (or, in Rally,
+    /// reached the back wall). See the module doc, **Ending**.
+    pub fn settled(&self) -> bool {
+        self.standing != Standing::Running && (self.follow.is_empty() || self.follow_t >= FOLLOW_MAX)
     }
 
     /// The underlying field run (for drawing and the pilot).
@@ -344,6 +377,8 @@ impl ChallengeRun {
     pub fn step(&mut self, dt: f32, thumbs: &[Vec2]) -> ChallengeOut {
         if self.standing != Standing::Running {
             let out = self.run.step(dt, thumbs);
+            self.follow_t += dt;
+            self.follow_out(&out.events);
             return ChallengeOut { events: out.events, ..ChallengeOut::default() };
         }
         self.elapsed += dt;
@@ -358,6 +393,9 @@ impl ChallengeRun {
         }
         if self.run.passed() {
             self.standing = Standing::Passed;
+            if self.spec.kind != ChallengeKind::Survive {
+                self.follow = self.run.sim().balls().iter().map(|b| b.id).collect();
+            }
         } else {
             if self.par().is_some_and(|p| self.elapsed > p) && !self.frozen {
                 // The par clock ran out: a slip, once for each tier that has a par.
@@ -378,6 +416,16 @@ impl ChallengeRun {
             }
         }
         res
+    }
+
+    /// Drop the balls that are done from the ones being followed: off the field, or (Rally) at
+    /// the back wall.
+    fn follow_out(&mut self, events: &[FieldEvent]) {
+        let sim = self.run.sim();
+        let back = sim.tunables().field_h - 2.0 * sim.tunables().ball_radius;
+        let rally = self.spec.kind == ChallengeKind::Rally;
+        let at_back = |id: BallId| rally && events.iter().any(|e| matches!(e, FieldEvent::WallBounce { id: b, pos } if *b == id && pos.y >= back));
+        self.follow.retain(|&id| sim.ball(id).is_some() && !at_back(id));
     }
 
     fn slip(&mut self, lost_ball: bool) {

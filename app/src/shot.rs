@@ -86,12 +86,14 @@ fn challenge_level(scene: ShotScene) -> usize {
         ShotScene::ChallengeSplit => 38,
         ShotScene::ChallengeSurvive => 33,
         ShotScene::ChallengePrecision => 48,
+        ShotScene::ChallengeWallBank => 23,
+        ShotScene::ChallengeBumperBank => 28,
         _ => 53,
     }
 }
 
 fn is_challenge_scene(scene: ShotScene) -> bool {
-    matches!(scene, ShotScene::ChallengeTargets | ShotScene::ChallengeRally | ShotScene::ChallengePower | ShotScene::ChallengeSplit | ShotScene::ChallengeSurvive | ShotScene::ChallengePrecision | ShotScene::ChallengeCurve)
+    matches!(scene, ShotScene::ChallengeTargets | ShotScene::ChallengeRally | ShotScene::ChallengePower | ShotScene::ChallengeSplit | ShotScene::ChallengeSurvive | ShotScene::ChallengePrecision | ShotScene::ChallengeCurve | ShotScene::ChallengeWallBank | ShotScene::ChallengeBumperBank)
 }
 
 fn first_screen(opts: &Options, profile: &Profile, data_dir: &Path) -> Box<dyn Screen> {
@@ -187,10 +189,12 @@ fn first_screen(opts: &Options, profile: &Profile, data_dir: &Path) -> Box<dyn S
         ShotScene::ClimbCard => Box::new(ClimbMapScreen::new().with_selected(53)),
         ShotScene::ClimbCardMatch => Box::new(ClimbMapScreen::new().with_selected(54)),
         ShotScene::ClimbObstacles => Box::new(SoloGameScreen::climb(52, &profile.name, profile.style, profile.handicap, Tunables::default(), opts)),
-        ShotScene::ChallengeTargets | ShotScene::ChallengeRally | ShotScene::ChallengePower | ShotScene::ChallengeSplit | ShotScene::ChallengeSurvive | ShotScene::ChallengePrecision | ShotScene::ChallengeCurve => {
+        ShotScene::ChallengeTargets | ShotScene::ChallengeRally | ShotScene::ChallengePower | ShotScene::ChallengeSplit | ShotScene::ChallengeSurvive | ShotScene::ChallengePrecision | ShotScene::ChallengeCurve | ShotScene::ChallengeWallBank | ShotScene::ChallengeBumperBank => {
             let level = challenge_level(opts.scene);
             Box::new(ChallengeScreen::new(level, &profile.name, profile.color, opts))
         }
+        ShotScene::ClimbBriefing => Box::new(ChallengeScreen::new(28, &profile.name, profile.color, opts).briefed()),
+        ShotScene::ClimbBriefingMatch => Box::new(SoloGameScreen::climb(51, &profile.name, profile.style, profile.handicap, Tunables::default(), opts).briefed()),
         ShotScene::ClimbBoss => Box::new(SoloGameScreen::climb(10, &profile.name, profile.style, profile.handicap, Tunables::default(), opts)),
         ShotScene::ClimbResult => Box::new(ClimbResultScreen::new(ClimbRun::of_match(7, true, 0, 63_400), data_dir, opts)),
         // Part-way up the ramp: 7 goals and a minute and a half banked.

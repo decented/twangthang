@@ -19,6 +19,7 @@
 //! This duplicates the parts of `GameScreen` it needs (input, countdown, scene
 //! effects) rather than bending that screen, which also serves online matches.
 
+use super::briefing::{match_goal, Briefing};
 use super::climb::{ClimbMapScreen, ClimbResultScreen};
 use super::endless::EndlessResultScreen;
 use super::game::SceneStats;
@@ -111,6 +112,8 @@ pub struct SoloGameScreen {
     last_beat: Option<u64>,
     go_flash: f32,
     t: f32,
+    /// Climb: the card that says what to do, until Start is tapped.
+    brief: Option<Briefing>,
     paused: bool,
     stats: SceneStats,
     /// Goals the bots scored on me.
@@ -239,6 +242,7 @@ impl SoloGameScreen {
             last_beat: None,
             go_flash: 0.0,
             t: 0.0,
+            brief: None,
             paused: false,
             stats: SceneStats::default(),
             conceded: 0,
@@ -275,6 +279,20 @@ impl SoloGameScreen {
         self.m.set_bot_skill(skill);
         self.peak_level = endless_level(skill);
         self
+    }
+
+    /// Hold everything behind a card that says what the level asks for, until Start is tapped
+    /// (not when a script plays).
+    pub fn briefed(mut self) -> SoloGameScreen {
+        if let SoloMode::Climb(n) = self.mode {
+            self.brief = (self.pilot.is_none() && !self.autoplay).then(|| Briefing::of(n));
+        }
+        self
+    }
+
+    /// Is the card still up?
+    pub fn briefing(&self) -> bool {
+        self.brief.is_some()
     }
 
     pub fn mode(&self) -> SoloMode {
@@ -357,7 +375,6 @@ impl SoloGameScreen {
     fn opponent_cards(&self) -> Vec<OppCard> {
         let me = self.m.me();
         let mine = self.m.my_slot();
-        let now = self.m.now();
         let Some(info) = me.start_info() else { return Vec::new() };
         let st = me.match_state();
         // Lane order (`opponents()`), then whoever is out.
@@ -368,10 +385,9 @@ impl SoloGameScreen {
             .into_iter()
             .map(|s| {
                 let ps = st.and_then(|st| st.players.iter().find(|p| p.slot == s));
-                let view = me.snapshots().get(&s).and_then(|pair| {
-                    let layout = me.layout_of(s)?;
-                    Some(FieldView::from_snapshot(&pair.interpolated(now), layout, &info.tunables))
-                });
+                // The bot's own field, not its network snapshot: a snapshot does not carry the
+                // level's fixed bumpers and wells, and the ball would bounce off nothing.
+                let view = self.m.field_view(s);
                 let endless = self.mode == SoloMode::Endless;
                 OppCard {
                     slot: s,
@@ -675,6 +691,10 @@ impl Screen for SoloGameScreen {
     }
 
     fn update(&mut self, ctx: &mut Ctx) -> Transition {
+        if self.brief.is_some() {
+            ctx.thumbs.take_taps();
+            return Transition::None;
+        }
         let dt = ctx.dt.clamp(0.0, 0.1);
         self.t += dt;
         // My thumb offset runs on my field (a pilot or autopilot drives with the defaults).
@@ -789,6 +809,13 @@ impl Screen for SoloGameScreen {
     }
 
     fn ui(&mut self, egui: &egui::Context, ctx: &mut Ctx) -> Transition {
+        if let Some(b) = &self.brief {
+            if b.show(egui, ctx) {
+                ctx.audio.play(Sfx::UiTick);
+                self.brief = None;
+            }
+            return Transition::None;
+        }
         let vp = ctx.viewport;
         let p = egui.layer_painter(egui::LayerId::background());
         let data = self.hud_data();
@@ -851,6 +878,10 @@ impl Screen for SoloGameScreen {
                 SoloMode::Endless => "ENDLESS".to_string(),
             };
             p.text(Pos2::new(center.x, center.y + 50.0), Align2::CENTER_CENTER, sub, theme::ui_bold(16.0), theme::TEXT_DIM);
+            // What it takes, for a retry too (which has no card in front).
+            if let SoloMode::Climb(n) = self.mode {
+                widgets::centered_text(&p, center.x, center.y + 68.0, &match_goal(n), theme::ui_medium(14.0), theme::TEXT, (vp.screen.x - 64.0).min(320.0));
+            }
         } else if self.go_flash > 0.0 {
             let a = self.go_flash;
             widgets::shadow_text(&p, Pos2::new(center.x, center.y - 30.0), Align2::CENTER_CENTER, "GO!", theme::title(96.0 * (1.0 + (1.0 - a) * 0.3)), color::player_egui(2).gamma_multiply(a));
@@ -894,7 +925,10 @@ impl Screen for SoloGameScreen {
     }
 
     /// System Back opens the pause menu; Back again resumes.
-    fn back(&mut self, _ctx: &mut Ctx) -> Transition {
+    fn back(&mut self, ctx: &mut Ctx) -> Transition {
+        if self.brief.is_some() {
+            return self.leave(ctx);
+        }
         self.paused = !self.paused;
         Transition::None
     }
@@ -1225,7 +1259,8 @@ mod tests {
                 break;
             }
             if let Some(sim) = s.practice().me().sim() {
-                for b in sim.balls() {
+                // Fresh serves only: a ball the bot sent over has its own speed.
+                for b in sim.balls().iter().filter(|b| b.last_hitter.is_none()) {
                     if !first_seen.iter().any(|f| f.0 == b.id as u64) {
                         first_seen.push((b.id as u64, b.vel.length(), s.conceded));
                     }
@@ -1287,5 +1322,45 @@ mod tests {
         let again = s.restart(&h.opts);
         assert_eq!(again.mode(), SoloMode::Climb(3));
         assert_ne!(again.seed, s.seed, "a restart is a new match");
+    }
+
+    /// The small pictures of the bots' fields show the level's own bumpers and wells.
+    #[test]
+    fn the_opponents_small_fields_show_the_levels_fixtures() {
+        let mut seen = (0, 0);
+        for n in [17, 21, 29, 31, 60] {
+            let mut h = harness("minis", 5, false);
+            let m = crate::game::solo::level(n).as_match().unwrap();
+            let x = m.extras();
+            let mut s = SoloGameScreen::climb(n, "Me", 0, 10, Tunables::default(), &h.opts.clone());
+            let _ = run(&mut s, &mut h, 1.0);
+            let cards = s.opponent_cards();
+            assert_eq!(cards.len(), m.bots as usize, "level {n}");
+            for c in cards {
+                let v = c.view.expect("a bot's field");
+                assert_eq!(v.static_bumpers.len(), x.bumpers.len(), "level {n}");
+                assert!(v.wells.len() >= x.wells.len(), "level {n}");
+                seen = (seen.0 + v.static_bumpers.len(), seen.1 + x.wells.len());
+            }
+            let _ = std::fs::remove_dir_all(&h.data_dir);
+        }
+        assert!(seen.0 > 0 && seen.1 > 0);
+    }
+
+    /// The card holds the match until Start; Back leaves for the map.
+    #[test]
+    fn the_briefing_holds_the_match_until_start() {
+        let mut h = harness("brief", 5, false);
+        let mut s = SoloGameScreen::climb(29, "Me", 0, 10, Tunables::default(), &h.opts.clone()).briefed();
+        assert!(s.briefing());
+        let t0 = s.practice().now();
+        assert!(run(&mut s, &mut h, 5.0).is_none());
+        assert!(s.briefing() && s.practice().now() == t0, "nothing runs behind the card");
+        let Transition::To(map) = s.back(&mut h.ctx(0.0, 0.0)) else { panic!("Back leaves") };
+        assert_eq!(map.kind(), ScreenKind::ClimbMap);
+        s.brief = None;
+        let _ = run(&mut s, &mut h, 1.0);
+        assert!(s.practice().now() > t0);
+        let _ = std::fs::remove_dir_all(&h.data_dir);
     }
 }
