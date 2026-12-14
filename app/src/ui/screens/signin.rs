@@ -106,6 +106,8 @@ pub struct SignInScreen {
     stage_t: f32,
     opened: bool,
     connected: bool,
+    /// The last foreground count seen ([`crate::online::Online::resume_gen`]).
+    resume_seen: Option<u64>,
     toast: Option<(String, f32)>,
     /// Seconds left in which a second tap on "Not you? Sign out" confirms it.
     sign_out_armed: f32,
@@ -133,7 +135,7 @@ impl SignInScreen {
 
     /// First launch (or "Sign in" from Home / Settings).
     pub fn welcome(then: After) -> SignInScreen {
-        SignInScreen { stage: Stage::Welcome, then, si: None, other_way: false, t: 0.0, stage_t: 0.0, opened: false, connected: false, toast: None, sign_out_armed: 0.0, picker: None }
+        SignInScreen { stage: Stage::Welcome, then, si: None, other_way: false, t: 0.0, stage_t: 0.0, opened: false, connected: false, resume_seen: None, toast: None, sign_out_armed: 0.0, picker: None }
     }
 
     /// Signed in, but this device needs a new attestation: My Signet has been
@@ -542,6 +544,15 @@ impl Screen for SignInScreen {
         }
         self.sign_out_armed = (self.sign_out_armed - ctx.dt).max(0.0);
         self.show_sign_out_outcome(ctx);
+        // Back in front while waiting for Approve: Android may have cut the
+        // relay link while My Signet was in front, so listen again at once.
+        let gen = ctx.online.resume_gen;
+        if *self.resume_seen.get_or_insert(gen) != gen {
+            self.resume_seen = Some(gen);
+            if let (Some(si), Stage::Waiting { status: Status::Approve }) = (&self.si, &self.stage) {
+                si.reconnect();
+            }
+        }
         self.poll(ctx);
         Transition::None
     }

@@ -7,7 +7,7 @@ compiles the Java of nostr-release-kit, so `tools/build-apk.sh` needs a checkout
 | Repository | Crates used | Revision |
 |---|---|---|
 | https://github.com/forgesworn/fray | `fray-net`, `fray-relays`, `fray-keep`, `fray-session` | `1350014f3c95f5c48cb6290f4f9cddc97fa318c6` |
-| https://github.com/forgesworn/signet-play | `decented-signet` | `7594a05450e3224aa8fc464a6fd69f36a642d52f` |
+| https://github.com/forgesworn/signet-play | `decented-signet` | `76e3ce3e299e13248166544cd35a111c64a1313a` |
 | https://github.com/forgesworn/friend-link-kit | `decented-invite` | `91e9e2a53713805a8d50e59b3746815dbb0045d6` |
 | https://github.com/forgesworn/nostr-release-kit | `nostr-release-kit` | `1c16b3e49433e635263b73e0efd600e8fbe647b3` |
 
@@ -30,7 +30,7 @@ from `https://github.com/forgesworn/fray` at the revision signet-play pins,
 and move them together when that revision changes.
 
 **Current exception.** Twang Thang needs Fray 1350014 (the opt-in Bluetooth
-door key), while signet-play 7594a05 and `fray-relay-client` 7b22430 still pin
+door key), while signet-play 76e3ce3 and `fray-relay-client` 7b22430 still pin
 Fray 4943413. So `Cargo.lock` carries `fray-relays` at both revisions. The two
 copies are the same code, because the door-key change did not touch that
 crate, and no `fray-relays` type passes between signet-play and the rest of
