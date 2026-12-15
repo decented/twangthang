@@ -220,11 +220,11 @@ pub struct Chapter {
 pub const CHAPTERS: [Chapter; 4] = [
     Chapter { id: 1, name: "Control", learnt: "Close thumbs catch, a solid line returns it, and a tilt aims it.", link: Link::None },
     Chapter { id: 2, name: "Catch and fire", learnt: "You can catch, hold, charge and fire a ball, and keep the band from snapping.", link: Link::Drills(&[DrillKind::Catch, DrillKind::Fire, DrillKind::Snap]) },
-    Chapter { id: 3, name: "The field", learnt: "Wells bend a shot, bumpers bank it, a split makes two, and the hole sends it to everyone.", link: Link::Drills(&[DrillKind::Split]) },
+    Chapter { id: 3, name: "The field", learnt: "Wells bend a shot, rocks bank it, a split makes two, and the hole sends it to everyone.", link: Link::Drills(&[DrillKind::Split]) },
     Chapter {
         id: 4,
         name: "Playing with others",
-        learnt: "Each lane is a player. Balls come in from the top; a red arrow is a POWER ball. Miss one, lose a life. Players who are out drop bumpers.",
+        learnt: "Each lane is a player. Balls come in from the top; a red arrow is a POWER ball. Miss one, lose a life. Players who are out drop rocks.",
         link: Link::Practice,
     },
 ];
@@ -283,7 +283,7 @@ pub const LESSONS: [Lesson; 11] = [
     Lesson { id: 6, chapter: 2, title: "Charge", teach: "Hold it a moment. It glows, then fire.", ask: "Fire a charged shot", kind: Kind::Charged, thr: 0.9, setup: SLOW, feed: SERVE, skill: Skill::catcher(1.55).firing(0.7), format: Format::Split, ..BASE },
     Lesson { id: 7, chapter: 2, title: "Snaps", teach: "Too fast, too long or too wide: it snaps.", ask: "Bring thumbs in to fix it", kind: Kind::StrongPulls, thr: 0.7, setup: SLOW, feed: Feed::Serve { speed: 2.2, warn: false }, skill: Skill::snapper(), demo: &SNAP_ROUNDS, demo_secs: 13.5, format: Format::Watch, ..BASE },
     // ── Chapter 3: The field ─────────────────────────────────────────────────
-    Lesson { id: 8, chapter: 3, title: "Wells and bumpers", teach: "Wells bend the ball. Bumpers bounce it.", ask: "Bend it or bank it", kind: Kind::Field, thr: 22.0, setup: Setup { well: true, bumpers: true, ..SLOW }, feed: SERVE, skill: Skill::track(0.38, 0.5).aimed(), demo_secs: 7.6, format: Format::WatchThenDo, ..BASE },
+    Lesson { id: 8, chapter: 3, title: "Wells and rocks", teach: "Wells bend the ball. Rocks bounce it.", ask: "Bend it or bank it", kind: Kind::Field, thr: 22.0, setup: Setup { well: true, bumpers: true, ..SLOW }, feed: SERVE, skill: Skill::track(0.38, 0.5).aimed(), demo_secs: 7.6, format: Format::WatchThenDo, ..BASE },
     Lesson { id: 9, chapter: 3, title: "Split", teach: "Pinch and hold till it crackles, then hit.", ask: "Split a ball", kind: Kind::Split, setup: SLOW, feed: SERVE, skill: Skill::pinch(), demo_secs: 5.0, format: Format::WatchThenDo, ..BASE },
     Lesson { id: 10, chapter: 3, title: "The hole", teach: "In the hole, out on everyone else's screen.", ask: "", kind: Kind::Hole, setup: Setup { hole: true, top: Top::Open, ..SLOW }, feed: SERVE, skill: Skill::track(0.38, 0.5).aimed(), demo_secs: 8.4, format: Format::Watch, ..BASE },
     // ── Chapter 4: Playing with others ───────────────────────────────────────
@@ -648,7 +648,7 @@ mod tests {
         assert_eq!(split, vec![1, 2, 3, 5, 6]);
         // The chapter 4 card carries the arrivals, lives and ghosts lines.
         let c4 = chapter(4).unwrap().learnt;
-        assert!(c4.contains("POWER") && c4.contains("lose a life") && c4.contains("drop bumpers"));
+        assert!(c4.contains("POWER") && c4.contains("lose a life") && c4.contains("drop rocks"));
     }
 
     #[test]

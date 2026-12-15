@@ -189,6 +189,15 @@ fn first_screen(opts: &Options, profile: &Profile, data_dir: &Path) -> Box<dyn S
         ShotScene::ClimbCard => Box::new(ClimbMapScreen::new().with_selected(53)),
         ShotScene::ClimbCardMatch => Box::new(ClimbMapScreen::new().with_selected(54)),
         ShotScene::ClimbObstacles => Box::new(SoloGameScreen::climb(52, &profile.name, profile.style, profile.handicap, Tunables::default(), opts)),
+        ShotScene::RocksWell | ShotScene::RocksOval | ShotScene::RocksTwin | ShotScene::RocksAll => {
+            let n = match opts.scene {
+                ShotScene::RocksWell => 34,
+                ShotScene::RocksOval => 41,
+                ShotScene::RocksTwin => 47,
+                _ => 54,
+            };
+            Box::new(SoloGameScreen::climb(n, &profile.name, profile.style, profile.handicap, Tunables::default(), opts))
+        }
         ShotScene::ChallengeTargets | ShotScene::ChallengeRally | ShotScene::ChallengePower | ShotScene::ChallengeSplit | ShotScene::ChallengeSurvive | ShotScene::ChallengePrecision | ShotScene::ChallengeCurve | ShotScene::ChallengeWallBank | ShotScene::ChallengeBumperBank => {
             let level = challenge_level(opts.scene);
             Box::new(ChallengeScreen::new(level, &profile.name, profile.color, opts))
@@ -483,7 +492,7 @@ fn ready(scene: ShotScene, kind: ScreenKind, stats: Option<SceneStats>, elapsed:
         // A copy out of the hole is on its way to this field.
         ShotScene::HoleArrival => kind == ScreenKind::Game && s.hole_arrival,
         ShotScene::Results => kind == ScreenKind::Results && in_results >= results_after,
-        ShotScene::ClimbBoss | ShotScene::ClimbObstacles => kind == ScreenKind::Game && (s.max_ball_speed > 0.5 || elapsed > after + 30.0),
+        ShotScene::ClimbBoss | ShotScene::ClimbObstacles | ShotScene::RocksWell | ShotScene::RocksOval | ShotScene::RocksTwin | ShotScene::RocksAll => kind == ScreenKind::Game && (s.max_ball_speed > 0.5 || elapsed > after + 30.0),
         ShotScene::Endless => kind == ScreenKind::Game && s.max_ball_speed > 0.5,
         ShotScene::Hold => s.held_for >= 0.3,
         // 1.2 s of the 1.5 s hold charge: 0.8.
@@ -533,7 +542,7 @@ pub(crate) fn prepare(mut opts: Options) -> Result<Prepared, String> {
         ShotScene::Pinch => opts.pilot = Some(PilotMode::Pinch),
         ShotScene::GoalFlash | ShotScene::Ghost | ShotScene::GhostStyles => opts.pilot = Some(PilotMode::Idle),
         ShotScene::Results | ShotScene::ColourBand => opts.autoplay = true,
-        ShotScene::ClimbBoss | ShotScene::ClimbObstacles | ShotScene::Endless => opts.autoplay = true,
+        ShotScene::ClimbBoss | ShotScene::ClimbObstacles | ShotScene::RocksWell | ShotScene::RocksOval | ShotScene::RocksTwin | ShotScene::RocksAll | ShotScene::Endless => opts.autoplay = true,
         sc if is_challenge_scene(sc) => opts.autoplay = true,
         ShotScene::Wells | ShotScene::WellsFade | ShotScene::Hole | ShotScene::HoleArrival => opts.autoplay = true,
         ShotScene::PracticeDuel | ShotScene::PracticeParty => {}

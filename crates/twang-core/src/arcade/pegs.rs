@@ -87,10 +87,10 @@ impl Pegs {
         for (i, p) in self.pegs.iter().enumerate() {
             if let Some(pos) = p {
                 self.slots.push(i);
-                self.core.extras.bumpers.push(StaticBumper {
-                    pos: *pos,
-                    radius: PEG_RADIUS,
-                });
+                self.core
+                    .extras
+                    .bumpers
+                    .push(StaticBumper::still(*pos, PEG_RADIUS));
             }
         }
         self.core.apply();

@@ -239,13 +239,14 @@ pub fn draw_mini_field(canvas: &mut Canvas, r: Rect, v: Option<&FieldView>, rost
     for b in &v.bumpers {
         canvas.ring(map(b.pos), 2.5, 0.8, roster.rgba(b.by).intensity(1.2), 1.0);
     }
-    // The level's own bumpers: solid, so that a bounce in the thumbnail has something to come off.
-    for b in &v.static_bumpers {
-        let (c, rr) = (map(b.pos), (b.radius * k_px).max(2.6));
-        let col = Rgba::hex(0xa78bfa);
+    // The level's own rocks: too small here for cracks, so a solid dot in the rock's colour, for
+    // a bounce in the thumbnail to come off.
+    for b in &v.rocks {
+        let (c, rr) = (map(b.pos), (b.radius * k_px).max(2.4));
+        let col = b.tint();
         canvas.glow(c, rr * 2.2, col.intensity(0.35 * dim));
-        canvas.circle(c, rr, col.intensity(0.45 * dim));
-        canvas.ring(c, rr, 1.0, col.whiten(0.3).intensity(1.9 * dim), 1.0);
+        canvas.circle(c, rr, col.intensity(0.3 * dim));
+        canvas.ring(c, rr, 1.0, col.whiten(0.2).intensity(1.9 * dim), 1.0);
     }
     if let Some(b) = &v.band {
         if matches!(b.state, BandState::Slack | BandState::Taut | BandState::Holding | BandState::Overcharged) {

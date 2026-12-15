@@ -163,6 +163,11 @@ pub enum ShotScene {
     ClimbCardMatch,
     /// A match with fixed wells and bumpers (Event Horizon).
     ClimbObstacles,
+    /// Climb matches with drifting rocks: round a well, a long oval, twins, twins and wells.
+    RocksWell,
+    RocksOval,
+    RocksTwin,
+    RocksAll,
     /// A challenge of each kind.
     ChallengeTargets,
     ChallengeRally,
@@ -298,6 +303,10 @@ impl ShotScene {
             "climb-card" => ShotScene::ClimbCard,
             "climb-card-match" => ShotScene::ClimbCardMatch,
             "climb-obstacles" => ShotScene::ClimbObstacles,
+            "rocks-well" => ShotScene::RocksWell,
+            "rocks-oval" => ShotScene::RocksOval,
+            "rocks-twin" => ShotScene::RocksTwin,
+            "rocks-all" => ShotScene::RocksAll,
             "challenge-targets" => ShotScene::ChallengeTargets,
             "challenge-rally" => ShotScene::ChallengeRally,
             "challenge-power" => ShotScene::ChallengePower,

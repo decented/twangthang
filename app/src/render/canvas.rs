@@ -40,6 +40,10 @@ pub enum Kind {
     /// soft blend across the middle as a fraction of the diameter. `color` is on the left
     /// of travel, `color_b` on the right.
     TwoTone = 9,
+    /// A dark, angular rock with glowing cracks: `a` centre, `radius`, `b` = (turn in
+    /// radians, shape seed), `thick` how hot the cracks are (1 = normal). `color` is the fire
+    /// on the left of it, `color_b` on the right.
+    Rock = 10,
 }
 
 /// One GPU instance (std430-compatible, 64 bytes).
@@ -184,6 +188,33 @@ impl Canvas {
     #[allow(clippy::too_many_arguments)]
     pub fn two_tone(&mut self, c: Vec2, r: f32, soft: f32, dir: Vec2, blend: f32, left: Rgba, right: Rgba, additive: f32) {
         self.push(Kind::TwoTone, c, dir, r, blend, soft, left, additive);
+        if let Some(last) = self.items.last_mut() {
+            last.color_b = [right.0[0], right.0[1], right.0[2]];
+        }
+    }
+
+    /// A rock with glowing cracks (see [`Kind::Rock`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rock(
+        &mut self,
+        c: Vec2,
+        r: f32,
+        turn: f32,
+        seed: f32,
+        heat: f32,
+        left: Rgba,
+        right: Rgba,
+    ) {
+        self.push(
+            Kind::Rock,
+            c,
+            Vec2::new(turn, seed),
+            r,
+            heat,
+            0.0,
+            left,
+            0.0,
+        );
         if let Some(last) = self.items.last_mut() {
             last.color_b = [right.0[0], right.0[1], right.0[2]];
         }

@@ -89,10 +89,7 @@ impl RandomBumpers {
             return Vec::new();
         }
         let mut rng = Rng::new(self.seed ^ window.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        vec![twang_core::StaticBumper {
-            pos: Vec2::new(rng.range(0.2, 0.8) * t.field_w, rng.range(0.4, 0.75) * t.field_h),
-            radius: t.bumper_radius,
-        }]
+        vec![twang_core::StaticBumper::still(Vec2::new(rng.range(0.2, 0.8) * t.field_w, rng.range(0.4, 0.75) * t.field_h), t.bumper_radius)]
     }
 
     fn update(&self, session: &mut ClientSession) {
@@ -517,7 +514,7 @@ mod tests {
         assert_eq!(local.tunables().hole_life, 0.0);
         for b in &m.bots {
             assert_eq!(b.session.sim().unwrap().extras().bumpers, local.extras().bumpers);
-            assert_eq!(m.field_view(b.session.my_slot().unwrap()).unwrap().static_bumpers, local.extras().bumpers);
+            assert_eq!(m.field_view(b.session.my_slot().unwrap()).unwrap().rocks, crate::game::rocks::Rock::on(b.session.sim().unwrap(), b.session.sim().unwrap().time() + m.render_lead() as f64));
         }
         assert_eq!(m.host().violations().1, 0);
     }

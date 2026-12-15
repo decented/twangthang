@@ -218,10 +218,7 @@ fn the_safe_max_speed_holds_at_30_and_60_fps() {
             );
             // A peg (bumper), a portal and a ring, one in each lane of fall.
             let extras = FieldExtras {
-                bumpers: vec![StaticBumper {
-                    pos: Vec2::new(0.2, 1.0),
-                    radius: 0.035,
-                }],
+                bumpers: vec![StaticBumper::still(Vec2::new(0.2, 1.0), 0.035)],
                 portals: vec![Portal::new(Vec2::new(0.5, 1.0))],
                 rings: vec![TargetRing::still(0, Vec2::new(0.8, 1.0), 0.06)],
                 ..FieldExtras::default()

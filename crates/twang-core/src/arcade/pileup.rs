@@ -56,10 +56,11 @@ impl PileUp {
         };
         match what {
             Fixture::Well => self.core.extras.wells.push(FixedWell { pos }),
-            Fixture::Bumper => self.core.extras.bumpers.push(StaticBumper {
-                pos,
-                radius: BUMPER_RADIUS,
-            }),
+            Fixture::Bumper => self
+                .core
+                .extras
+                .bumpers
+                .push(StaticBumper::still(pos, BUMPER_RADIUS)),
             Fixture::Portal => self.core.extras.portals.push(Portal::new(pos)),
         }
         self.placed.push(pos);

@@ -6,6 +6,7 @@
 
 use super::briefing::Briefing;
 use super::climb::{ClimbMapScreen, ClimbResultScreen};
+use super::solo_game::seed_of;
 use super::solo_game::ClimbRun;
 use super::{Ctx, Screen, ScreenKind, Transition};
 use crate::audio::Sfx;
@@ -13,6 +14,7 @@ use crate::cli::Options;
 use crate::game::academy_pilot::AcademyPilot;
 use crate::game::celebrate::paint_star;
 use crate::game::challenge::{ChallengeKind, ChallengeRun, ChallengeSpec, Standing, SURVIVE_LIVES};
+use crate::game::rocks;
 use crate::game::solo::{self, Sector};
 use crate::game::{FieldView, GameScene, StyledRoster};
 use crate::haptics::Pulse;
@@ -69,7 +71,8 @@ pub struct ChallengeScreen {
 impl ChallengeScreen {
     /// Level `n` (a challenge level), for this player.
     pub fn new(n: usize, name: &str, style: impl Into<Style>, opts: &Options) -> ChallengeScreen {
-        let spec: ChallengeSpec = solo::level(n).as_challenge().cloned().expect("level is not a challenge");
+        let mut spec: ChallengeSpec = solo::level(n).as_challenge().cloned().expect("level is not a challenge");
+        rocks::dress(&mut spec.extras, seed_of(opts));
         Self::with_spec(n, spec, name, style, opts)
     }
 

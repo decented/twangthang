@@ -845,14 +845,14 @@ mod tests {
     /// The par is this many times the scripted pilot's time (which does nothing wrong and
     /// never hesitates) plus [`PAR_SLACK`] ...
     const PAR_FACTOR: f32 = 1.15;
-    /// ... except at the bank shots (levels 23 and 28), where the reference pilot,
-    /// who does hesitate there, takes about twice as long as the scripted one and 1.15 would
-    /// make 3 stars a matter of the clock alone.
+    /// ... except at the bank shots (off a wall at level 23, off a bumper at 28), where the
+    /// reference pilot, who does hesitate there, takes about twice as long as the scripted one
+    /// and 1.15 would make 3 stars a matter of the clock alone.
     fn par_factor(n: usize) -> f32 {
-        if matches!(n, 23 | 28) {
-            1.5
-        } else {
-            PAR_FACTOR
+        match n {
+            23 => 1.5,
+            28 => 2.0,
+            _ => PAR_FACTOR,
         }
     }
 

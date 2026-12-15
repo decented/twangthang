@@ -215,7 +215,7 @@ impl PracticeSetupScreen {
             });
             ui.add_space(16.0);
             ui.style_mut().spacing.slider_width = cw - 32.0;
-            for (label, frequency) in [("Gravity wells", &mut self.config.wells), ("Dimension holes", &mut self.config.holes), ("Random bumpers", &mut self.config.bumpers)] {
+            for (label, frequency) in [("Gravity wells", &mut self.config.wells), ("Dimension holes", &mut self.config.holes), ("Random rocks", &mut self.config.bumpers)] {
                 let value = if *frequency == 0 { "Off".to_string() } else { format!("{}%", *frequency) };
                 ui.label(egui::RichText::new(format!("{label} · {value}")).font(theme::ui_medium(15.0)).color(theme::TEXT));
                 ui.add(egui::Slider::new(frequency, 0..=100).show_value(false));

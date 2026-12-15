@@ -234,7 +234,7 @@ fn bots_text(n: usize) -> String {
     }
 }
 
-/// What is on the field of a match, in a few words ("2 balls, fixed wells, 2 bumpers").
+/// What is on the field of a match, in a few words ("2 balls, fixed wells, 2 rocks").
 pub(super) fn field_text(n: usize) -> String {
     let Some(m) = solo::level(n).as_match() else { return String::new() };
     let mut v: Vec<String> = Vec::new();
@@ -247,10 +247,14 @@ pub(super) fn field_text(n: usize) -> String {
         Wells::ComeAndGo => v.push("wells come and go".into()),
         Wells::Fixed(p) => v.push(if p.len() == 1 { "a fixed well".into() } else { format!("{} fixed wells", p.len()) }),
     }
-    match m.bumpers.len() {
-        0 => {}
-        1 => v.push("a bumper".into()),
-        k => v.push(format!("{k} bumpers")),
+    let moving = m.bumpers.iter().filter(|b| b.moves()).count();
+    match (m.bumpers.len(), moving) {
+        (0, _) => {}
+        (1, 0) => v.push("a rock".into()),
+        (1, _) => v.push("a drifting rock".into()),
+        (k, 0) => v.push(format!("{k} rocks")),
+        (k, d) if d == k => v.push(format!("{k} drifting rocks")),
+        (k, d) => v.push(format!("{k} rocks, {d} of them drifting")),
     }
     if m.ball_speed >= 1.1 {
         v.push("fast balls".into());
@@ -1004,6 +1008,6 @@ mod tests {
         assert!(bots_text(10).starts_with("2 bots"));
         assert_eq!(bots_text(3), "No opponent", "level 3 is a challenge");
         assert_eq!(field_text(1), "");
-        assert!(field_text(55).contains("3 balls") && field_text(55).contains("bumpers"));
+        assert!(field_text(55).contains("3 balls") && field_text(55).contains("rocks"));
     }
 }
