@@ -61,7 +61,7 @@ impl Briefing {
                 how: format!("How: {}", c.kind.how()),
                 new: lv.new,
                 stars: match c.par_at(0) {
-                    Some(par) => format!("3 stars: no mistakes, done in {par:.0} s"),
+                    Some(par) => format!("3 stars: no mistakes, done in {:.0} s", par.ceil()),
                     None => "3 stars: lose no ball. You have 3 lives.".to_string(),
                 },
             },
@@ -127,6 +127,6 @@ mod tests {
         }
         assert_eq!(Briefing::of(1).goal, "Get the ball past the bot once. You have 3 lives.");
         assert!(Briefing::of(20).goal.starts_with("Knock out all 3 bots"));
-        assert!(Briefing::of(23).goal.contains("side wall") && Briefing::of(28).goal.contains("bumper"));
+        assert!(Briefing::of(23).goal.contains("side wall") && Briefing::of(28).goal.contains("rock"));
     }
 }

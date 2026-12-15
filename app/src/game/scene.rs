@@ -4,6 +4,7 @@
 //! every event maps to its feedback in one place.
 
 use super::fx::{Fade, Shake, SlowMo};
+use super::rocks;
 use super::view::{FieldView, ViewBand};
 use crate::audio::{Audio, Sfx};
 use crate::haptics::{Haptics, Pulse};
@@ -118,19 +119,6 @@ impl<C> Default for Roster<C> {
 pub type StyledRoster = Roster<Style>;
 
 /// Who is who, as the scene, the HUD and the results screen read it.
-/// A ring of radius `r` at `c` coloured from the style's A colour on its left edge to B
-/// on its right (a bumper placed by a two-colour player).
-pub(crate) fn gradient_ring(canvas: &mut Canvas, c: Vec2, r: f32, half_w: f32, look: &Style, intensity: f32, alpha: f32) {
-    const STEPS: usize = 24;
-    let pts: Vec<Vec2> = (0..=STEPS)
-        .map(|i| {
-            let a = i as f32 / STEPS as f32 * std::f32::consts::TAU;
-            c + Vec2::new(a.cos(), a.sin()) * r
-        })
-        .collect();
-    canvas.polyline_graded(&pts, half_w, |p| look.at(((p.x - (c.x - r)) / (2.0 * r).max(1e-3)).clamp(0.0, 1.0)).intensity(intensity).alpha(alpha), 1.0);
-}
-
 pub trait Looks {
     /// The slot's style (a palette colour for a slot the roster does not know).
     fn style(&self, slot: Slot) -> Style;
@@ -246,6 +234,8 @@ pub struct GameScene {
     accent: u32,
     /// Target rings hit lately: (id, seconds since).
     ring_hits: Vec<(u8, f32)>,
+    /// Rocks a ball has just hit: which, and how long ago (seconds).
+    rock_hits: Vec<(u8, f32)>,
 }
 
 impl GameScene {
@@ -280,6 +270,7 @@ impl GameScene {
             speed01: 0.0,
             accent: 0x22d3ee,
             ring_hits: Vec::new(),
+            rock_hits: Vec::new(),
         }
     }
 
@@ -294,7 +285,7 @@ impl GameScene {
         self.particles.len()
     }
 
-    /// The sector accent that static bumpers and target rings are drawn in.
+    /// The sector accent that target rings are drawn in.
     pub fn set_accent(&mut self, hex: u32) {
         self.accent = hex;
     }
@@ -541,9 +532,10 @@ impl GameScene {
             FieldEvent::BumperExpired { .. } => {}
             FieldEvent::StaticBumperHit { id, bumper } => {
                 audio.play(Sfx::Bumper);
-                let c = Rgba::hex(self.accent);
-                let at = view.and_then(|v| v.static_bumpers.get(*bumper as usize).map(|b| b.pos));
-                if let (Some(b), Some(at)) = (view.and_then(|v| v.balls.iter().find(|b| b.id == *id)), at) {
+                self.rock_hits.retain(|h| h.0 != *bumper);
+                self.rock_hits.push((*bumper, 0.0));
+                let rock = view.and_then(|v| v.rocks.get(*bumper as usize));
+                if let (Some(b), Some((at, c))) = (view.and_then(|v| v.balls.iter().find(|b| b.id == *id)), rock.map(|r| (r.pos, r.tint()))) {
                     self.particles.burst(b.pos, &Burst { count: 16, speed: (0.2, 0.8), dir: Some(((b.pos - at).normalize_or_zero(), 1.2)), color: c.whiten(0.2).intensity(2.4), ..Burst::default() });
                 }
             }
@@ -589,6 +581,10 @@ impl GameScene {
             h.1 += dt;
         }
         self.ring_hits.retain(|h| h.1 < 0.7);
+        for h in &mut self.rock_hits {
+            h.1 += fdt;
+        }
+        self.rock_hits.retain(|h| h.1 < rocks::FLARE_SECS);
         // Camera kick: damped spring back to 0.
         let k = 220.0;
         let c = 22.0;
@@ -786,19 +782,10 @@ impl GameScene {
         for bm in &v.bumpers {
             let c = fp.p(bm.pos);
             let look = roster.style(bm.by);
-            let col = look.mid_rgba();
             let life = (bm.ttl / 1.0).clamp(0.0, 1.0);
-            let pulse = 0.8 + 0.2 * (self.time * 9.0).sin();
-            canvas.glow(c, fp.s(0.09), col.intensity(0.6 * life));
-            canvas.soft_circle(c, fp.s(0.05), 2.0, col.intensity(0.25).alpha(0.6 * life), 0.0);
-            if look.is_solid() {
-                canvas.ring(c, fp.s(0.05), 3.0, col.intensity(2.2 * pulse).alpha(life), 1.0);
-                canvas.ring(c, fp.s(0.03), 1.5, col.intensity(1.2).alpha(life), 1.0);
-            } else {
-                // A two-colour player's bumper runs A on the left to B on the right, like their band.
-                gradient_ring(canvas, c, fp.s(0.05), 1.5, &look, 2.2 * pulse, life);
-                gradient_ring(canvas, c, fp.s(0.03), 0.75, &look, 1.2, life);
-            }
+            // A two-colour player's rock runs A on the left to B on the right, like their band.
+            let shape = 1 + bm.pos.x.to_bits() % 89;
+            rocks::draw_body(canvas, c, fp.s(0.05), shape, look.a_rgba(), look.b_rgba(), self.time, 0.0, life);
         }
         self.draw_incoming(canvas, &fp, v, roster);
         // Sink spirals.
@@ -903,18 +890,31 @@ impl GameScene {
     /// The gravity wells showing now: the planet look (shaded sphere, rim light)
     /// with alpha and size following `fade`, inside a soft ring that grows with the
     /// pull and ripples inwards.
-    /// A level's fixtures: static bumpers (a solid ring in the sector accent, so they
-    /// read as part of the level and not as a ghost's) and target rings (a dashed
+    /// A level's fixtures: its rocks (see [`rocks`]) and target rings (a dashed
     /// ring that flares when a ball goes through).
     fn draw_fixtures(&self, canvas: &mut Canvas, fp: &Fp, v: &FieldView) {
         let col = Rgba::hex(self.accent);
-        for b in &v.static_bumpers {
-            let c = fp.p(b.pos);
-            let r = fp.s(b.radius);
-            canvas.glow(c, r * 1.9, col.intensity(0.35));
-            canvas.circle(c, r, col.intensity(0.28).alpha(0.9));
-            canvas.ring(c, r, 3.2, col.whiten(0.25).intensity(2.0), 1.0);
-            canvas.circle_add(c, r * 0.38, col.whiten(0.5).intensity(0.9));
+        // Every tail goes under every rock.
+        for r in &v.rocks {
+            rocks::draw_tail(canvas, r, |p| fp.p(p), fp.s(1.0));
+        }
+        for (i, r) in v.rocks.iter().enumerate() {
+            let flare = self
+                .rock_hits
+                .iter()
+                .find(|h| h.0 as usize == i)
+                .map_or(0.0, |h| 1.0 - h.1 / rocks::FLARE_SECS);
+            rocks::draw_body(
+                canvas,
+                fp.p(r.pos),
+                fp.s(r.radius),
+                r.look,
+                r.tint(),
+                r.tint(),
+                self.time,
+                flare,
+                1.0,
+            );
         }
         for (id, p, radius) in &v.rings {
             let c = fp.p(*p);

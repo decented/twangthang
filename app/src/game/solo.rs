@@ -84,10 +84,10 @@ impl Sector {
         match self {
             Sector::Orbit => ("Welcome to the Climb", "Beat the bots, one level at a time. Some levels are challenges: no opponent, a clock and a goal. Start with slow balls."),
             Sector::Nebula => ("Gravity wells", "Wells bend every ball that comes near. Some come and go, some stay where they are. Use them."),
-            Sector::Singularity => ("Bumpers", "Solid rings now sit in the field. They bounce any ball, yours and theirs. Bank your shots off them."),
-            Sector::Pulsar => ("More balls", "Two balls, then three, at once. Wells and bumpers stay in play."),
+            Sector::Singularity => ("Space rocks", "Glowing rocks now sit in the field. They bounce any ball, yours and theirs. Bank your shots off them."),
+            Sector::Pulsar => ("More balls", "Two balls, then three, at once. Wells and rocks stay in play, and some rocks start to drift."),
             Sector::Quasar => ("Fast and moving", "Balls come in fast, and some targets move. Be early."),
-            Sector::EventHorizon => ("Everything", "Wells, bumpers, three balls, fast play, and Ace bots. This is the end of the Climb."),
+            Sector::EventHorizon => ("Everything", "Wells, drifting rocks, three balls, fast play, and Ace bots. This is the end of the Climb."),
         }
     }
 }

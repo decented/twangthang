@@ -31,6 +31,7 @@ use crate::game::pilot::Pilot;
 use crate::game::celebrate::paint_star;
 use crate::game::challenge::ChallengeKind;
 use crate::game::levels::MatchSpec;
+use crate::game::rocks;
 use crate::game::solo::{self, endless_level, endless_skill, stars_for, ENDLESS_LIVES, ENDLESS_START};
 use crate::game::{FieldView, GameScene, PracticeMatch, StyledRoster};
 use crate::haptics::Pulse;
@@ -151,7 +152,7 @@ pub struct SoloGameScreen {
     forced_slips: Option<u8>,
 }
 
-fn seed_of(opts: &Options) -> u64 {
+pub(super) fn seed_of(opts: &Options) -> u64 {
     opts.seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1))
 }
 
@@ -218,7 +219,9 @@ impl SoloGameScreen {
         };
         let mut m = PracticeMatch::with_balls(bots, skill, name, style, seed, run_tunables, balls);
         if let Some(sp) = &spec {
-            m.set_field_extras(&sp.extras());
+            let mut extras = sp.extras();
+            rocks::dress(&mut extras, seed);
+            m.set_field_extras(&extras);
         }
         m.set_my_handicap(handicap);
         if opts.autoplay {
@@ -1198,7 +1201,23 @@ mod tests {
         let mut s = SoloGameScreen::climb(21, "Me", 0, 10, Tunables::default(), &h.opts.clone());
         secs(&mut s, &mut h);
         let m = solo::level(21).as_match().unwrap().clone();
-        assert_eq!(s.practice().me().sim().unwrap().extras().bumpers, m.bumpers);
+        let there: Vec<_> = s
+            .practice()
+            .me()
+            .sim()
+            .unwrap()
+            .extras()
+            .bumpers
+            .iter()
+            .map(|b| (b.pos, b.radius, b.path))
+            .collect();
+        assert_eq!(
+            there,
+            m.bumpers
+                .iter()
+                .map(|b| (b.pos, b.radius, b.path))
+                .collect::<Vec<_>>()
+        );
         assert!(!s.practice().me().sim().unwrap().extras().no_schedule);
         // Event Horizon: fixed wells, three bumpers.
         let mut s = SoloGameScreen::climb(52, "Me", 0, 10, Tunables::default(), &h.opts.clone());
@@ -1244,7 +1263,21 @@ mod tests {
     /// after a slip is already 5% slower. A ball already in the air is not touched.
     #[test]
     fn the_first_ball_after_a_slip_is_already_slower() {
-        let mut h = harness("firstball", 6, false);
+        // Not every match brings a fresh ball to this field between the first goal and the
+        // second (the bot may be served it instead): the first that does is the one measured.
+        let (got, ratio) = (6..=20)
+            .find_map(speed_after_a_slip)
+            .expect("a replacement ball after the first goal");
+        assert!(
+            (got / ratio - 1.0).abs() < 0.02,
+            "replacement speed ratio {got:.3}, a slip should give {ratio:.3}"
+        );
+    }
+
+    /// Level 24 with an idle player: how much slower the first fresh ball after the first goal
+    /// was, and how much slower a slip makes them.
+    fn speed_after_a_slip(seed: u64) -> Option<(f32, f32)> {
+        let mut h = harness("firstball", seed, false);
         h.opts.pilot = Some(PilotMode::Idle);
         let n = 24;
         let m = solo::level(n).as_match().unwrap().clone();
@@ -1268,10 +1301,9 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&h.data_dir);
-        let first = first_seen.iter().find(|f| f.2 == 0).expect("a first ball");
-        let after = first_seen.iter().find(|f| f.2 == 1).expect("a replacement ball after the first goal");
-        let got = after.1 / first.1;
-        assert!((got / ratio - 1.0).abs() < 0.02, "replacement speed ratio {got:.3}, a slip should give {ratio:.3}");
+        let first = first_seen.iter().find(|f| f.2 == 0)?;
+        let after = first_seen.iter().find(|f| f.2 == 1)?;
+        Some((after.1 / first.1, ratio))
     }
 
     /// A level whose bot has fewer lives than the match is won after that many goals, and the
@@ -1338,9 +1370,9 @@ mod tests {
             assert_eq!(cards.len(), m.bots as usize, "level {n}");
             for c in cards {
                 let v = c.view.expect("a bot's field");
-                assert_eq!(v.static_bumpers.len(), x.bumpers.len(), "level {n}");
+                assert_eq!(v.rocks.len(), x.bumpers.len(), "level {n}");
                 assert!(v.wells.len() >= x.wells.len(), "level {n}");
-                seen = (seen.0 + v.static_bumpers.len(), seen.1 + x.wells.len());
+                seen = (seen.0 + v.rocks.len(), seen.1 + x.wells.len());
             }
             let _ = std::fs::remove_dir_all(&h.data_dir);
         }

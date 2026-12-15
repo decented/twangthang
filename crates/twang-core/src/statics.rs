@@ -12,14 +12,104 @@ use std::f32::consts::TAU;
 /// Most target rings a field can hold (a ball remembers which it is inside in a `u32`).
 pub const MAX_RINGS: usize = 32;
 
+/// How a static bumper moves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum BumperPath {
+    /// It stays where it is.
+    #[default]
+    Still,
+    /// Round an ellipse whose centre is the bumper's `pos`.
+    Orbit {
+        /// Half the width and half the height of the ellipse.
+        radii: Vec2,
+        /// Seconds per lap; below 0 it goes round clockwise.
+        period: f32,
+        /// Where on the lap it is at time 0, as a fraction of a lap.
+        phase: f32,
+    },
+}
+
 /// A bumper that is always there. It reflects balls exactly as a ghost's bumper does
-/// (same bounce, same gain) but belongs to nobody and never expires.
+/// (same bounce, same gain) but belongs to nobody and never expires. It may move along a
+/// [`BumperPath`], a pure function of the field's time.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StaticBumper {
-    /// Centre.
+    /// Centre (of its path, if it moves).
     pub pos: Vec2,
     /// Body radius (a ghost's bumper is `Tunables::bumper_radius`).
     pub radius: f32,
+    /// Its movement.
+    #[serde(default)]
+    pub path: BumperPath,
+    /// Which one it looks like: up to whoever draws it, the field does not use it
+    /// (0: nothing chosen).
+    #[serde(default)]
+    pub look: u32,
+}
+
+impl StaticBumper {
+    /// A bumper that stays put.
+    pub fn still(pos: Vec2, radius: f32) -> StaticBumper {
+        StaticBumper {
+            pos,
+            radius,
+            path: BumperPath::Still,
+            look: 0,
+        }
+    }
+
+    /// A bumper going round an ellipse centred on `centre` (see [`BumperPath::Orbit`]).
+    pub fn orbiting(
+        centre: Vec2,
+        radii: Vec2,
+        period: f32,
+        phase: f32,
+        radius: f32,
+    ) -> StaticBumper {
+        StaticBumper {
+            pos: centre,
+            radius,
+            path: BumperPath::Orbit {
+                radii,
+                period,
+                phase,
+            },
+            look: 0,
+        }
+    }
+
+    /// Does it move?
+    pub fn moves(&self) -> bool {
+        matches!(self.path, BumperPath::Orbit { period, .. } if period != 0.0)
+    }
+
+    fn angle(&self, time: f64) -> Option<(Vec2, f32, f32)> {
+        match self.path {
+            BumperPath::Orbit {
+                radii,
+                period,
+                phase,
+            } if period != 0.0 => {
+                let lap = (time / period as f64 + phase as f64).rem_euclid(1.0) as f32;
+                Some((radii, period, lap * TAU))
+            }
+            _ => None,
+        }
+    }
+
+    /// Where it is at field time `time` (seconds).
+    pub fn pos_at(&self, time: f64) -> Vec2 {
+        self.angle(time).map_or(self.pos, |(radii, _, a)| {
+            self.pos + Vec2::new(a.cos(), a.sin()) * radii
+        })
+    }
+
+    /// How fast it is going at field time `time` (field units per second).
+    pub fn vel_at(&self, time: f64) -> Vec2 {
+        self.angle(time).map_or(Vec2::ZERO, |(radii, period, a)| {
+            Vec2::new(-a.sin(), a.cos()) * radii * (TAU / period)
+        })
+    }
 }
 
 /// How a target ring moves.

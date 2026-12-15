@@ -653,9 +653,9 @@ impl Screen for GameScreen {
             let y = vp.field.min.y + 30.0;
             let r = egui::Rect::from_center_size(Pos2::new(center.x, y), egui::vec2(vp.field.width() - 24.0, 40.0));
             p.rect(r, 20.0, theme::PANEL, egui::Stroke::new(1.0_f32, theme::PANEL_EDGE), egui::StrokeKind::Inside);
-            p.text(Pos2::new(center.x, y - 6.0), Align2::CENTER_CENTER, "You're a ghost — tap to drop bumpers", theme::ui_bold(14.0), theme::TEXT);
+            p.text(Pos2::new(center.x, y - 6.0), Align2::CENTER_CENTER, "You're a ghost — tap to drop rocks", theme::ui_bold(14.0), theme::TEXT);
             let cd = self.pm().me().bumper_cooldown_ms(now);
-            let sub = if cd > 0 { format!("Next bumper in {:.1}s · tap the cards to switch", cd as f32 / 1000.0) } else { "Bumper ready · tap the cards to switch".into() };
+            let sub = if cd > 0 { format!("Next rock in {:.1}s · tap the cards to switch", cd as f32 / 1000.0) } else { "Rock ready · tap the cards to switch".into() };
             p.text(Pos2::new(center.x, y + 10.0), Align2::CENTER_CENTER, sub, theme::body(11.0), theme::TEXT_DIM);
         }
         // Developer: live tunables.

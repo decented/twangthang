@@ -133,13 +133,13 @@ impl Hint {
             Hint::PinchFirst => "Pinch first, then hit.".into(),
             Hint::AimPair => "Tilt to send both halves to the lit side.".into(),
             Hint::Bend => "Aim so your shot passes close to the well.".into(),
-            Hint::BumperFirst => "Bounce it off a bumper first.".into(),
+            Hint::BumperFirst => "Bounce it off a rock first.".into(),
             Hint::AimHole => "Aim into the hole.".into(),
             Hint::WrongLane { got, want } => format!("That went to {}. Aim for {}.", name(got), name(want)),
-            Hint::BumperGone => "The bumper isn't there. Wait for the ghost's next one.".into(),
+            Hint::BumperGone => "The rock isn't there. Wait for the ghost's next one.".into(),
             Hint::Easier => "Let's make it a little easier.".into(),
             Hint::WallFirst => "Bounce it off a side wall first.".into(),
-            Hint::CurveIt => "Bend it round the well, or bank it off a bumper, first.".into(),
+            Hint::CurveIt => "Bend it round the well, or bank it off a rock, first.".into(),
         }
     }
 }
@@ -604,9 +604,8 @@ impl Judge {
             (Kind::BankWall, Seen::Ring { memo, .. }) if memo.is_band_touch() => {
                 return if memo.walled { self.counted() } else { Verdict::wrong(Hint::WallFirst) };
             }
-            (Kind::BankBumper, Seen::Ring { memo, .. }) if memo.is_band_touch() => {
-                return if memo.bumped { self.counted() } else { Verdict::wrong(Hint::BumperFirst) };
-            }
+            // The rings are below the bumper: crossing one on the way up is no try at all.
+            (Kind::BankBumper, Seen::Ring { memo, .. }) if memo.is_band_touch() && memo.bumped => return self.counted(),
             // A shot that went out without touching what it should bank off: say so, no slip.
             (Kind::BankWall, Seen::Exited { memo, .. }) if memo.is_band_touch() && !memo.walled => return Verdict::note(Hint::WallFirst),
             (Kind::BankBumper, Seen::Exited { memo, .. }) if memo.is_band_touch() && !memo.bumped => return Verdict::note(Hint::BumperFirst),
@@ -2090,15 +2089,21 @@ mod judge_tests {
         let (m, vel) = Memo { bent: true, enter: Some(Vec2::Y), ..bounced(0.38) }.with_exit(40.0);
         assert!(j.observe(&Seen::Exited { id: 1, lane: 1, x: 0.5, speed: 1.0, vel, memo: m }).counted);
         assert!(j.observe(&exit(1, 0.5, 1.0, Memo { bumped: true, ..bounced(0.38) })).counted);
-        // The Climb's bank shots: through the ring off the wall (or the bumper) counts, straight
-        // through is a wrong try, and a shot that just goes out is only told what to do.
+        // The Climb's bank shots: through the ring off the wall (or the bumper) counts. Straight
+        // through is a wrong try off the wall, and nothing on the way up to the bumper. A shot that
+        // just goes out is only told what to do.
         let ring = |memo| Seen::Ring { id: 0, vel: Vec2::Y, memo };
         let (walled, bumped) = (Memo { walled: true, ..bounced(0.38) }, Memo { bumped: true, ..bounced(0.38) });
         for (kind, yes, no, hint) in [(Kind::BankWall, walled, bumped, Hint::WallFirst), (Kind::BankBumper, bumped, walled, Hint::BumperFirst)] {
             let mut j = judge(kind, 3, 0.0, 0.0);
             assert!(j.observe(&ring(yes)).counted);
-            assert_eq!(j.observe(&ring(no)).wrong, Some(hint));
-            assert_eq!(j.observe(&ring(bounced(0.38))).wrong, Some(hint));
+            for memo in [no, bounced(0.38)] {
+                let v = j.observe(&ring(memo));
+                assert_eq!(
+                    (v.wrong, v.note, v.counted),
+                    ((kind == Kind::BankWall).then_some(hint), None, false)
+                );
+            }
             let out = j.observe(&exit(1, 0.5, 1.0, bounced(0.38)));
             assert_eq!((out.note, out.wrong, out.counted), (Some(hint), None, false));
             assert_eq!(j.observe(&ring(Memo { walled: true, bumped: true, ..Memo::NONE })), Verdict::default(), "a ball nobody hit does not count");

@@ -2,8 +2,9 @@
 //! (full detail, extrapolated to render time) or from an opponent's
 //! interpolated `FieldSnapshot` (ghost view, HUD mini-fields).
 
+use super::rocks::Rock;
 use twang_core::{
-    BallId, BandState, BandView, Bumper, FieldLayout, StaticBumper, FieldSim, FieldSnapshot, Hole, Mode, Slot, Tunables, Vec2, Well,
+    BallId, BandState, BandView, Bumper, FieldLayout, FieldSim, FieldSnapshot, Hole, Mode, Slot, Tunables, Vec2, Well,
     BAND_SAMPLES,
 };
 use twang_session::IncomingWarning;
@@ -53,8 +54,8 @@ pub struct FieldView {
     pub wells: Vec<Well>,
     /// The dimension hole while it is showing (fading in or out included).
     pub hole: Option<Hole>,
-    /// A level's static bumpers (empty in a match without them).
-    pub static_bumpers: Vec<StaticBumper>,
+    /// The level's rocks (static bumpers) where they are now; none in a match without them.
+    pub rocks: Vec<Rock>,
     /// A level's target rings now: `(id, centre, radius)`.
     pub rings: Vec<(u8, Vec2, f32)>,
     pub ball_radius: f32,
@@ -94,7 +95,7 @@ impl FieldView {
             incoming,
             wells: sim.wells_at(sim.time() + lead as f64),
             hole: sim.hole_at(sim.time() + lead as f64),
-            static_bumpers: sim.extras().bumpers.clone(),
+            rocks: Rock::on(sim, sim.time() + lead as f64),
             rings: sim.rings_at(sim.time() + lead as f64),
             ball_radius: t.ball_radius,
             touch_zone: t.touch_zone_height(),
@@ -145,7 +146,7 @@ impl FieldView {
             incoming: Vec::new(),
             wells,
             hole,
-            static_bumpers: Vec::new(),
+            rocks: Vec::new(),
             rings: Vec::new(),
             ball_radius: t.ball_radius,
             touch_zone: t.touch_zone_height(),

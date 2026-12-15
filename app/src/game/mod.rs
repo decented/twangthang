@@ -12,6 +12,7 @@ pub mod fx;
 pub mod levels;
 pub mod pilot;
 pub mod practice;
+pub mod rocks;
 pub mod scene;
 pub mod solo;
 pub mod view;

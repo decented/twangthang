@@ -732,17 +732,20 @@ fn dist_point_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
 /// A bumper of body radius `radius` at `centre` reflects `ball` if it is touching it and
 /// moving into it: mirrored velocity, `bumper_gain` times the speed (never past what the
 /// ball had or `max_ball_speed`, whichever is more), pushed clear. Returns whether it did.
-/// Ghost bumpers and a level's static bumpers share this, so they bounce identically.
-fn bumper_reflect(ball: &mut Ball, centre: Vec2, radius: f32, t: &Tunables) -> bool {
+/// Ghost bumpers and a level's static bumpers share this, so they bounce identically. `drift`
+/// is the bumper's own velocity (zero for all but a moving one): the ball bounces as seen
+/// from the bumper, so one that drifts into a ball pushes it away.
+fn bumper_reflect(ball: &mut Ball, centre: Vec2, radius: f32, drift: Vec2, t: &Tunables) -> bool {
     let d = ball.pos - centre;
     let dist = d.length();
     let reach = t.ball_radius + radius;
-    if dist >= reach || ball.vel.dot(d) >= 0.0 {
+    let rel = ball.vel - drift;
+    if dist >= reach || rel.dot(d) >= 0.0 {
         return false;
     }
     let nrm = if dist > LEN_EPS { d / dist } else { Vec2::Y };
     let old_speed = ball.vel.length();
-    let v = ball.vel - 2.0 * ball.vel.dot(nrm) * nrm;
+    let v = rel - 2.0 * rel.dot(nrm) * nrm + drift;
     let cap = old_speed.max(t.max_ball_speed);
     let speed = (old_speed * t.bumper_gain).min(cap);
     ball.vel = v.normalize_or_zero() * speed;
@@ -2016,13 +2019,19 @@ impl FieldSim {
 
         // Bumpers: a ghost's, then the level's static ones (same reflection).
         for bp in &self.bumpers {
-            if bumper_reflect(ball, bp.pos, t.bumper_radius, &t) {
+            if bumper_reflect(ball, bp.pos, t.bumper_radius, Vec2::ZERO, &t) {
                 ball.last_hitter = Some(bp.by);
                 ev.push(FieldEvent::BumperHit { id: ball.id, by: bp.by });
             }
         }
         for (i, bp) in self.extras.bumpers.iter().enumerate() {
-            if bumper_reflect(ball, bp.pos, bp.radius, &t) {
+            if bumper_reflect(
+                ball,
+                bp.pos_at(self.time),
+                bp.radius,
+                bp.vel_at(self.time),
+                &t,
+            ) {
                 ev.push(FieldEvent::StaticBumperHit { id: ball.id, bumper: i.min(255) as u8 });
             }
         }

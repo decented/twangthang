@@ -513,7 +513,7 @@ pub(crate) fn speed_base(n: usize) -> f32 {
         (10.0, 0.78),
         (11.0, 0.76),
         (20.0, 0.90),
-        (21.0, 0.88),
+        (21.0, 0.90),
         (30.0, 0.96),
         (31.0, 0.94),
         (40.0, 1.00),
@@ -534,7 +534,7 @@ pub(crate) fn speed_base(n: usize) -> f32 {
 }
 
 /// Slower balls on the level where a new obstacle arrives (so a new thing never comes with a
-/// jump in difficulty): the second bumper of the Pulsar sector, level 47, and the first Party
+/// jump in difficulty): the twin rocks, level 47, and the first Party
 /// of three, boss 20. (At a boss the solve pays the relief back in bot skill, which a Party's
 /// bots hardly feel: the slower balls are what reach the player.) Boss 20's was 0.10 until
 /// v0.8.7: at 400 seeds the weak reference finished it about 15 points under levels 18-19
@@ -547,14 +547,47 @@ fn new_element_relief(n: usize) -> f32 {
     }
 }
 
-fn bumpers_for(count: usize) -> Vec<StaticBumper> {
-    const ALL: [(f32, f32, f32); 3] = [(0.5, 1.3, 0.065), (0.24, 1.15, 0.06), (0.76, 1.15, 0.06)];
+/// The rocks of match `n`, which has `count` of them: they stay put in the sector that brings
+/// them in, and from level 34 some drift, slowly enough to wait for the gap.
+fn bumpers_for(n: usize, count: usize) -> Vec<StaticBumper> {
+    let twins = |centre: Vec2| {
+        [0.0, 0.5].map(|phase| StaticBumper::orbiting(centre, Vec2::splat(0.18), 14.0, phase, 0.06))
+    };
+    match n {
+        // Round the fixed well, from its right-hand side: the first ball has a clear way up.
+        34 | 35 => {
+            return vec![StaticBumper::orbiting(
+                Vec2::new(0.5, 1.5),
+                Vec2::new(0.28, 0.2),
+                12.0,
+                0.0,
+                0.05,
+            )]
+        }
+        // A long oval across the field, the other way round.
+        41 | 42 | 44 | 45 => {
+            return vec![StaticBumper::orbiting(
+                Vec2::new(0.5, 1.25),
+                Vec2::new(0.3, 0.13),
+                -12.0,
+                0.0,
+                0.06,
+            )]
+        }
+        // Two rocks circling each other.
+        47 | 49 => return twins(Vec2::new(0.5, 1.25)).to_vec(),
+        // The same between the two wells, and a third that stays above them.
+        54 | 55 | 57 | 59 => {
+            let mut all = twins(Vec2::new(0.5, 1.2)).to_vec();
+            all.push(StaticBumper::still(Vec2::new(0.5, 1.65), 0.05));
+            return all;
+        }
+        _ => {}
+    }
+    const ALL: [(f32, f32, f32); 3] = [(0.5, 1.3, 0.06), (0.24, 1.15, 0.055), (0.76, 1.15, 0.055)];
     ALL.iter()
         .take(count)
-        .map(|&(x, y, radius)| StaticBumper {
-            pos: Vec2::new(x, y),
-            radius,
-        })
+        .map(|&(x, y, radius)| StaticBumper::still(Vec2::new(x, y), radius))
         .collect()
 }
 
@@ -645,7 +678,7 @@ fn match_cfg(sec: usize, pos: usize) -> (u8, u8, Wells, usize) {
             (
                 if boss { 4 } else { 1 },
                 if boss { 0 } else { balls },
-                fixed_wells(if pos <= 4 { 1 } else { 2 }),
+                fixed_wells(if pos <= 5 { 1 } else { 2 }),
                 if pos <= 5 { 1 } else { 2 },
             )
         }
@@ -671,13 +704,18 @@ fn match_new(n: usize) -> &'static str {
         10 => "A boss: a Party of two bots and two balls.",
         11 => "Gravity wells come and go. Ball paths bend near them.",
         17 => "A fixed well in a match: it stays where it is.",
-        21 => "Bumpers: solid rings that bounce any ball. A ball only leaves your field once you have hit it.",
-        24 => "A second bumper.",
-        29 => "A third bumper.",
-        31 => "Two balls at once against a single bot, with a fixed well and a bumper.",
+        21 => {
+            "Space rocks: they bounce any ball. A ball only leaves your field once you have hit it."
+        }
+        24 => "A second rock.",
+        29 => "A third rock.",
+        31 => "Two balls at once against a single bot, with a fixed well and a rock.",
+        34 => "A rock on the move: it circles the well. Pick your moment.",
         39 => "Three balls at once against a single bot.",
-        41 => "Faster balls: they start a tenth quicker than at the boss before.",
-        51 => "Everything at once: two fixed wells, three bumpers and three balls.",
+        41 => "Faster balls, and a rock that drifts round a long oval.",
+        47 => "Twin rocks, slowly circling each other. Wait for the gap.",
+        51 => "Everything at once: two fixed wells, three rocks and three balls.",
+        54 => "Twin rocks between the wells, and a third above them.",
         _ => "",
     }
 }
@@ -690,7 +728,7 @@ fn challenge_new(sec: usize, kind: ChallengeKind, first_of_kind: bool) -> &'stat
             "Curve: only a shot the well has bent counts."
         }
         (_, ChallengeKind::WallBank) if first_of_kind => "Bank shots: off a side wall first, then the ring.",
-        (_, ChallengeKind::BumperBank) if first_of_kind => "Bank shots again, now off the big bumper.",
+        (_, ChallengeKind::BumperBank) if first_of_kind => "Bank shots again, now up to a rock and back.",
         (_, ChallengeKind::Survive) if first_of_kind => "Survive: balls rain in with three lives.",
         (_, ChallengeKind::Precision) if first_of_kind => {
             "Precision: only the lit gap counts. The first fixed gravity well sits off to the side."
@@ -743,10 +781,9 @@ pub(crate) fn make_challenge(
             });
         }
         if bumpers > 0 {
-            extras.bumpers.push(StaticBumper {
-                pos: Vec2::new(0.86, 1.45),
-                radius: 0.055,
-            });
+            extras
+                .bumpers
+                .push(StaticBumper::still(Vec2::new(0.86, 1.45), 0.055));
         }
     }
     match kind {
@@ -791,10 +828,9 @@ pub(crate) fn make_challenge(
                     });
                 }
                 if bumpers > 0 {
-                    extras.bumpers.push(StaticBumper {
-                        pos: Vec2::new(0.9, 1.75),
-                        radius: 0.05,
-                    });
+                    extras
+                        .bumpers
+                        .push(StaticBumper::still(Vec2::new(0.9, 1.75), 0.05));
                 }
             }
         }
@@ -823,17 +859,13 @@ pub(crate) fn make_challenge(
             }
         }
         ChallengeKind::BumperBank => {
-            // One big bumper in the middle and a ring each side of it: whichever side of the
-            // bumper the ball strikes, it comes off towards a ring.
-            // (A bumper half the size, off to one side of a single small ring, needs the shot
-            // to be within half a degree.)
+            // A bumper up in the middle and a ring below it on each side: the ball goes up,
+            // bounces off the underside and comes back down through a ring. (With the rings
+            // above it, the ball had to glance off the bumper's side, a much finer shot.)
             let rad = (lerp_log(r.size.unwrap_or((0.13, 0.1)), v) * 1000.0).round() / 1000.0;
-            extras.bumpers.push(StaticBumper {
-                pos: Vec2::new(0.5, 1.3),
-                radius: 0.15,
-            });
-            for (id, x) in [(0, 0.2), (1, 0.8)] {
-                extras.rings.push(TargetRing::still(id, Vec2::new(x, 1.5), rad.min(0.15)));
+            extras.bumpers.push(StaticBumper::still(Vec2::new(0.5, 1.5), 0.11));
+            for (id, x) in [(0, 0.3), (1, 0.7)] {
+                extras.rings.push(TargetRing::still(id, Vec2::new(x, 1.15), rad.min(0.15)));
             }
         }
         ChallengeKind::Power | ChallengeKind::Split => {}
@@ -876,7 +908,7 @@ pub const ROOM: [f32; 18] = [
 /// hard. It is tuned so that the share of runs that earn 3 stars (no ball lost, no wrong try,
 /// inside the par) follows the matches' for the reference pilot (`climb_eval::calibrate_v`).
 pub const V: [f32; 18] = [
-    0.36, -0.8, 0.16, 0.24, -0.33, -0.03, 0.0, 0.51, 0.0, 0.04, 0.79, 0.85, 0.91, -0.67, -0.8,
+    0.36, -0.8, 0.16, 0.24, -0.33, -0.03, 0.0, 0.51, 0.3, 0.04, 0.79, 0.85, 0.91, -0.67, -0.8,
     0.32, 0.16, 0.41,
 ];
 
@@ -885,7 +917,7 @@ pub const V: [f32; 18] = [
 /// slips on at a small count (rallies, splits, power shots), a few more to ask for, so that 3
 /// stars are as hard there as in the matches (`climb_eval::calibrate_v`).
 pub const DU: [f32; 18] = [
-    0.0, 0.0, 0.0, -0.1, -0.3, 0.0, 0.0, 0.0, 0.0, 0.0, -0.3, 0.1, 0.1, -0.3, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, -0.1, -0.3, 0.0, 0.0, 0.0, 0.3, 0.0, -0.3, 0.1, 0.1, -0.3, 0.0, 0.0, 0.0, 0.0,
 ];
 
 /// The count of challenge `n` as an intensity: the `u` at which the level, with the other
@@ -908,7 +940,7 @@ pub(crate) fn trend_u(kind: ChallengeKind, sec: usize, room: f32, want: f32) -> 
 /// (`climb_eval::calibrate_u`; a test holds each to at least 10%). The 2-star par is
 /// [`PAR_STEP`] longer; the 1-star tier has none.
 pub const PAR: [f32; 18] = [
-    40.0, 9.0, 14.5, 10.5, 6.0, 0.0, 19.5, 10.5, 13.0, 0.0, 7.5, 14.0, 15.0, 81.0, 25.0, 21.0, 0.0,
+    40.0, 9.0, 14.5, 10.5, 6.0, 0.0, 19.5, 10.5, 18.5, 0.0, 7.5, 14.0, 15.0, 81.0, 25.0, 21.0, 0.0,
     13.0,
 ];
 
@@ -1035,11 +1067,13 @@ fn make_level(
         // A Party is shaken far more by bumpers than a Duel is (and its bots' skill hardly
         // matters), so a boss has fewer bumpers than its sector's matches: one fewer, two
         // fewer of three.
-        let bumpers = bumpers_for(if boss {
+        let count = if boss {
             nb.saturating_sub(if nb >= 3 { 2 } else { 1 })
         } else {
             nb
-        });
+        };
+        let bumpers = bumpers_for(n, count);
+        debug_assert_eq!(bumpers.len(), count);
         let mut m = MatchSpec {
             bots,
             skill: 0.0,

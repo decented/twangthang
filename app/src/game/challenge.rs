@@ -93,7 +93,7 @@ impl ChallengeKind {
             ChallengeKind::Precision => "Precision",
             ChallengeKind::Curve => "Curve",
             ChallengeKind::WallBank => "Off the wall",
-            ChallengeKind::BumperBank => "Off the bumper",
+            ChallengeKind::BumperBank => "Off the rock",
         }
     }
 
@@ -108,7 +108,7 @@ impl ChallengeKind {
             ChallengeKind::Precision => "Catch, tilt to aim, then fire. Academy, Aim your shot.",
             ChallengeKind::Curve => "Send it close past the well: the pull bends your shot. Academy, The battlefield.",
             ChallengeKind::WallBank => "Tilt the band to send the ball into a side wall, so it comes off towards a ring. Academy, Aim with tilt.",
-            ChallengeKind::BumperBank => "Hit the side of the bumper that faces the ring. Academy, The battlefield.",
+            ChallengeKind::BumperBank => "Hit the rock from below, a little to one side, so the ball drops back through a ring. Academy, The battlefield.",
         }
     }
 
@@ -215,7 +215,7 @@ impl ChallengeSpec {
             ChallengeKind::Precision => format!("Fire into the lit gap {times} in {:.0} s", self.secs),
             ChallengeKind::Curve => format!("Bend a shot round the well and through a ring {times} in {:.0} s", self.secs),
             ChallengeKind::WallBank => format!("Bounce it off a side wall and into a ring {times} in {:.0} s", self.secs),
-            ChallengeKind::BumperBank => format!("Bounce it off the bumper and into a ring {times} in {:.0} s", self.secs),
+            ChallengeKind::BumperBank => format!("Bounce it off the rock and back through a ring {times} in {:.0} s", self.secs),
         }
     }
 
