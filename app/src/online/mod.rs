@@ -15,6 +15,7 @@ pub mod friend_link;
 mod handled_invites;
 pub mod host_link;
 pub mod invite_link;
+mod on_demand;
 pub mod persona;
 pub mod session;
 
@@ -23,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use decented_net::{ClientHandle, HostHandle, Identity, LanRoom, NetConfig, RoomInfo};
-use decented_signet::relay::FakeNetwork;
+use decented_signet::relay::{Connector, FakeNetwork, WsConnector};
 use decented_signet::{
     FriendEvent, FriendHello, FriendLink, LiveFriendLink, PendingFriendLink, Contact, ContactsPairing, ContactsSync, Invite, InviteInbox, InvitePayload, PersonaInfo, PlayedWithBook, PlayedWithEntry, RelayOutcome,
     PermissionAsk, RetractEvent, Retraction, SignIn, SignOutOutcome, Signet, SignetConfig, Task, Tier, RUNTIME_KEY_USED,
@@ -33,6 +34,7 @@ use twang_core::Tunables;
 
 use crate::platform::ble::{Ble, BleAdvert, BleSeen, BleState, NoBle};
 use crate::platform::os::Platform;
+use on_demand::OnDemand;
 use persona::unix_now;
 
 /// The open inbox re-reads contacts on its own schedule
@@ -173,6 +175,8 @@ pub struct Online {
     data_dir: PathBuf,
     identity: Identity,
     signet: Signet,
+    /// How `signet` reaches relays: nothing is dialled until something is asked.
+    line: Arc<OnDemand>,
     #[cfg(debug_assertions)]
     fake: Option<fake_signer::FakeSigner>,
     /// The fake network behind a fake signer (shared by tests).
@@ -288,9 +292,10 @@ impl Online {
     /// Live services: real relays, the platform's OS hooks.
     pub fn new(data_dir: &Path, relays: Vec<String>, lan_port: u16, platform: Box<dyn Platform>) -> Online {
         let identity = load_identity(data_dir);
-        let signet = Signet::open(signet_config(data_dir, &relays), signet_keys(&identity));
+        let line = OnDemand::new(Arc::new(WsConnector));
+        let signet = Signet::with_connector(signet_config(data_dir, &relays), signet_keys(&identity), line.clone());
         let user_relays = relays.clone();
-        let mut o = Self::assemble(data_dir, identity, signet, None, relays, lan_port, platform);
+        let mut o = Self::assemble(data_dir, identity, signet, line, None, relays, lan_port, platform);
         o.updates.set_user_relays(user_relays);
         // Real relays: the launch-time update check may run (fake networks never reach out).
         o.updates.enabled = true;
@@ -301,6 +306,12 @@ impl Online {
     /// `--fake-signet`). With `persona` (debug builds), a fake My Signet
     /// serves that name and approves sign-ins by itself.
     pub fn with_fake_network(data_dir: &Path, net: FakeNetwork, persona: Option<&str>, platform: Box<dyn Platform>) -> Online {
+        let connector = Arc::new(net.clone());
+        Self::with_fake_connector(data_dir, net, connector, persona, platform)
+    }
+
+    /// [`Online::with_fake_network`], reaching `net` through `connector` (tests count its dials).
+    pub(crate) fn with_fake_connector(data_dir: &Path, net: FakeNetwork, connector: Arc<dyn Connector>, persona: Option<&str>, platform: Box<dyn Platform>) -> Online {
         let identity = load_identity(data_dir);
         #[cfg(debug_assertions)]
         let relays = vec![fake_signer::FAKE_RELAY.to_string()];
@@ -310,8 +321,9 @@ impl Online {
         cfg.fetch_timeout = std::time::Duration::from_millis(400);
         // The fake network has only its own relay: no real sign-in defaults.
         cfg.signin_relays = Vec::new();
-        let signet = Signet::with_connector(cfg, signet_keys(&identity), Arc::new(net.clone()));
-        let mut o = Self::assemble(data_dir, identity, signet, Some(net.clone()), Vec::new(), decented_net::DEFAULT_LAN_PORT, platform);
+        let line = OnDemand::new(connector);
+        let signet = Signet::with_connector(cfg, signet_keys(&identity), line.clone());
+        let mut o = Self::assemble(data_dir, identity, signet, line, Some(net.clone()), Vec::new(), decented_net::DEFAULT_LAN_PORT, platform);
         o.relays = decented_net::DEFAULT_RELAYS.iter().map(|s| s.to_string()).collect();
         // Nothing here reaches a real relay: a pool of its own keeps the dots deterministic.
         o.pool = Arc::new(decented_relays::RelayPool::new());
@@ -324,10 +336,12 @@ impl Online {
         o
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
         data_dir: &Path,
         identity: Identity,
         signet: Signet,
+        line: Arc<OnDemand>,
         fake_net: Option<FakeNetwork>,
         relays: Vec<String>,
         lan_port: u16,
@@ -337,6 +351,7 @@ impl Online {
             data_dir: data_dir.to_path_buf(),
             identity,
             signet,
+            line,
             #[cfg(debug_assertions)]
             fake: None,
             fake_net,
@@ -607,6 +622,20 @@ impl Online {
         Some(self.start_signet_sign_in())
     }
 
+    /// No sign-in is running (it was cancelled, it failed, or its screen is
+    /// gone) and nobody is signed in: close the connection it was using.
+    pub fn close_if_signed_out(&self) {
+        if self.line.is_open() && !self.signet.is_signed_in() {
+            self.line.close();
+        }
+    }
+
+    /// Tests: My Signet's main connection is open.
+    #[cfg(test)]
+    pub fn signet_line_open(&self) -> bool {
+        self.line.is_open()
+    }
+
     /// Sign-in reached `AwaitingApproval`: a fake signer approves on its own
     /// after [`Online::fake_delay`]; the real one waits for the person.
     pub fn awaiting_approval(&mut self, si: &SignIn) {
@@ -754,14 +783,14 @@ impl Online {
         self.identity = load_identity(&self.data_dir);
         let keys = signet_keys(&self.identity);
         self.signet = match &self.fake_net {
-            Some(net) => {
+            Some(_) => {
                 let mut cfg = signet_config(&self.data_dir, &self.signet.config().relays.clone());
                 cfg.fetch_timeout = std::time::Duration::from_millis(400);
                 // The fake network has only its own relay: no real sign-in defaults.
                 cfg.signin_relays = Vec::new();
-                Signet::with_connector(cfg, keys, Arc::new(net.clone()))
+                Signet::with_connector(cfg, keys, self.line.clone())
             }
-            None => Signet::open(signet_config(&self.data_dir, &self.relays), keys),
+            None => Signet::with_connector(signet_config(&self.data_dir, &self.relays), keys, self.line.clone()),
         };
     }
 
@@ -947,7 +976,7 @@ impl Online {
         self.updates.set_user_relays(relays.clone());
         self.relays = relays;
         if self.fake_net.is_none() {
-            self.signet = Signet::open(signet_config(&self.data_dir, &self.relays), signet_keys(&self.identity));
+            self.signet = Signet::with_connector(signet_config(&self.data_dir, &self.relays), signet_keys(&self.identity), self.line.clone());
             if self.signet.accepting_invites() {
                 self.start_inbox();
             }

@@ -61,6 +61,7 @@ game wants.
 7. **One connection per purpose.** Persona lookups (kind 0 by npub), the
    runtime-key inbox and rendezvous use separate relay connections, so no
    single connection carries both an npub and a runtime key.
+   - Signed out, no My Signet connection is open at all, at launch or during solo or nearby play. One opens when the player starts a sign-in, and closes if they cancel it.
    - Persona kind-0 lookups happen one at a time, only when no name is stored, never in a batch: six lookups at once would tell a relay that those six play together.
    - Not solved: the same IP in the same minute still links them. Say so in the
      app's privacy note; don't claim more.

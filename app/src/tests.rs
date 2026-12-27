@@ -1640,6 +1640,192 @@ fn two_signed_out_players_host_and_join_nearby_with_no_relay() {
     assert!(rec.shared.is_empty() && rec.copied.is_empty());
 }
 
+/// A fake relay network that counts the times it is dialled.
+struct CountedDials {
+    net: FakeNetwork,
+    dials: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl decented_signet::relay::Connector for CountedDials {
+    fn connect(&self, urls: &[String]) -> std::sync::Arc<dyn decented_signet::relay::Relay> {
+        if !urls.is_empty() {
+            self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.net.connect(urls)
+    }
+}
+
+/// An engine at Home on `dir`, with the count of every dial its My Signet services make.
+fn counted_engine(dir: &std::path::Path, persona: &str) -> (Engine, impl Fn() -> usize + use<>) {
+    let net = FakeNetwork::new();
+    let dials = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let connector = std::sync::Arc::new(CountedDials { net: net.clone(), dials: dials.clone() });
+    let mut o = Online::with_fake_connector(dir, net, connector, Some(persona), Box::new(crate::platform::os::RecordingPlatform::default()));
+    o.fake_delay = 0.0;
+    o.offline_net = true;
+    o.lan_port = 0;
+    (engine_for(o, Box::new(HomeScreen::new())), move || dials.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+impl Engine {
+    /// The sign-in screen has its link and waits for the player's approval.
+    fn awaiting_approval(&mut self) -> bool {
+        let approve = Stage::Waiting { status: crate::ui::screens::signin::Status::Approve };
+        self.router.screen().as_any_mut().downcast_mut::<SignInScreen>().is_some_and(|s| *s.stage() == approve)
+    }
+}
+
+fn frames_of(e: &mut Engine, n: usize) {
+    for _ in 0..n {
+        frame(e);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Signed out, nothing dials My Signet's relays: not the launch, a solo game,
+/// Settings, or a nearby game, hosting or joining. Nor does opening the sign-in page.
+#[test]
+fn signed_out_play_never_dials_my_signets_relays() {
+    use crate::online::session::Seat;
+    let (mut a, a_dials) = counted_engine(&temp_dir("quiet-host"), "Hal");
+    let (mut b, b_dials) = counted_engine(&temp_dir("quiet-join"), "Pip");
+    frames_of(&mut a, 20);
+    frames_of(&mut b, 20);
+    assert_eq!((a_dials(), b_dials()), (0, 0), "launch");
+
+    let solo = crate::ui::screens::solo_game::SoloGameScreen::climb(1, "Max", b.profile.style, 10, twang_core::Tunables::default(), &b.opts);
+    b.router.apply(Transition::To(Box::new(solo)));
+    frames_of(&mut b, 60);
+    b.router.apply(Transition::To(Box::new(SettingsScreen::new())));
+    b.on_resume();
+    frames_of(&mut b, 5);
+    b.router.apply(Transition::To(Box::new(HomeScreen::new())));
+    assert_eq!(b_dials(), 0, "solo and Settings");
+
+    assert!(a.with_screen::<HomeScreen>(|s, ctx| s.act(HomeAction::Nearby, ctx)));
+    assert!(a.with_screen::<NearbyScreen>(|s, ctx| s.act(NearbyAction::Host, ctx)));
+    tap_nearby_room(&mut a, &mut b, "");
+    assert!(b.with_screen::<JoinScreen>(|s, ctx| s.act(JoinAction::Confirm, ctx)));
+    run_both(&mut a, &mut b, T, "both in the lobby", |a, b| [a, b].into_iter().all(|e| e.kind() == ScreenKind::Lobby && seats(e)[..] == [Seat::Guest, Seat::Guest]));
+    frames_of(&mut a, 20);
+    frames_of(&mut b, 20);
+    assert_eq!((a_dials(), b_dials()), (0, 0), "a nearby game");
+
+    b.router.apply(Transition::To(Box::new(HomeScreen::new())));
+    assert!(b.with_screen::<HomeScreen>(|s, ctx| s.act(HomeAction::Host, ctx)));
+    assert_eq!(b.kind(), ScreenKind::SignIn);
+    frames_of(&mut b, 10);
+    assert_eq!(b_dials(), 0, "the page alone asks for nothing");
+}
+
+/// Either way of signing in dials when it starts. Cancelling it, or leaving
+/// its screen, closes the connection; the next try dials again.
+#[test]
+fn a_sign_in_dials_when_it_starts_and_hangs_up_when_it_is_cancelled() {
+    let (mut e, dials) = counted_engine(&temp_dir("sign-in-dials"), "Pip");
+    e.online.fake_delay = 60.0;
+    for (begin, leave) in [(SignInAction::Begin, false), (SignInAction::BeginOther, false), (SignInAction::BeginOther, true), (SignInAction::Begin, true)] {
+        let before = dials();
+        e.router.apply(Transition::To(Box::new(SignInScreen::welcome(After::Home))));
+        frames_of(&mut e, 3);
+        assert_eq!(dials(), before, "{begin:?}");
+        e.with_screen::<SignInScreen>(|s, ctx| s.act(begin, ctx));
+        let deadline = Instant::now() + T;
+        while dials() == before || !e.awaiting_approval() {
+            assert!(Instant::now() < deadline, "{begin:?} never dialled");
+            frames_of(&mut e, 1);
+        }
+        assert_eq!(e.online.signet_line_open(), begin == SignInAction::BeginOther, "the main connection carries the pairing only");
+        if leave {
+            e.router.apply(Transition::To(Box::new(HomeScreen::new())));
+            frames_of(&mut e, 1);
+        } else {
+            e.with_screen::<SignInScreen>(|s, ctx| s.act(SignInAction::Cancel, ctx));
+        }
+        assert!(!e.online.signet_line_open() && !e.online.signed_in(), "{begin:?} leave {leave}");
+        let after = dials();
+        frames_of(&mut e, 20);
+        assert_eq!(dials(), after, "and stays quiet");
+    }
+    e.online.fake_delay = 0.0;
+    assert!(e.online.sign_in_blocking(T), "a sign-in after all that");
+    frames_of(&mut e, 5);
+    assert!(e.online.signet_line_open(), "signed in, it stays");
+}
+
+/// The app is killed part way through a sign-in: the next launch is quiet, and
+/// a sign-in there works (on a new key). Signed in, a launch dials; signed
+/// out again, it is quiet again, and one can sign in once more.
+#[test]
+fn a_sign_in_cut_short_a_relaunch_and_a_sign_out_dial_only_when_they_should() {
+    let dir = temp_dir("cut-short");
+    let key = {
+        let (mut e, dials) = counted_engine(&dir, "Pip");
+        e.online.fake_delay = 60.0;
+        e.router.apply(Transition::To(Box::new(SignInScreen::welcome(After::Home))));
+        e.with_screen::<SignInScreen>(|s, ctx| s.act(SignInAction::BeginOther, ctx));
+        let deadline = Instant::now() + T;
+        while !e.awaiting_approval() {
+            assert!(Instant::now() < deadline);
+            frames_of(&mut e, 1);
+        }
+        assert!(dials() > 0);
+        e.online.runtime_pubkey()
+    };
+    {
+        let (mut e, dials) = counted_engine(&dir, "Pip");
+        frames_of(&mut e, 20);
+        assert_eq!((dials(), e.online.signed_in(), e.online.runtime_pubkey()), (0, false, key));
+        assert!(e.online.sign_in_blocking(T));
+        assert!(dials() > 0 && e.online.inbox_running());
+    }
+    let (mut e, dials) = counted_engine(&dir, "Pip");
+    frames_of(&mut e, 20);
+    assert!(e.online.signed_in() && e.online.inbox_running() && dials() > 0, "signed in: as before");
+    e.online.sign_out();
+    frames_of(&mut e, 5);
+    let out = dials();
+    assert!(!e.online.signed_in() && !e.online.signet_line_open());
+    frames_of(&mut e, 20);
+    assert_eq!(dials(), out, "signed out: quiet");
+    assert!(e.online.sign_in_blocking(T), "and in again");
+    assert!(dials() > out);
+}
+
+/// The shipped services on a real socket: opening them signed out, or changing
+/// the relays in Settings, connects to nothing; starting a sign-in does.
+#[test]
+fn the_live_services_connect_to_no_relay_until_a_sign_in_starts() {
+    let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    relay.set_nonblocking(true).unwrap();
+    let url = format!("ws://{}", relay.local_addr().unwrap());
+    let knocked = |wait: Duration| {
+        let until = Instant::now() + wait;
+        while Instant::now() < until {
+            if let Ok((s, _)) = relay.accept() {
+                return Some(s);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    };
+    let platform = Box::new(crate::platform::os::RecordingPlatform::default());
+    let mut o = Online::new(&temp_dir("live-quiet"), vec![url.clone()], 0, platform);
+    // (The update check is its own thing, and not what is measured here.)
+    o.updates.enabled = false;
+    o.tick(0.1);
+    assert!(knocked(Duration::from_millis(400)).is_none(), "launch");
+    o.set_relays(vec![format!("{url}/two")]);
+    o.tick(0.1);
+    assert!(knocked(Duration::from_millis(400)).is_none(), "a changed relay list");
+    let si = o.sign_in();
+    let held = knocked(T);
+    assert!(held.is_some(), "a sign-in dials the player's relay");
+    si.cancel();
+    o.close_if_signed_out();
+    assert!(!o.signet_line_open());
+}
+
 /// The network settings themselves, as the shipped app has them (the tests'
 /// own never leave this machine): nearby play, hosting or joining, names no
 /// relay, no STUN server and no fallback, signed in or out; online play does.

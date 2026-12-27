@@ -172,12 +172,13 @@ impl SignInScreen {
 
     /// Stop a sign-in that hasn't connected yet. Once connected, the
     /// attestation is left to finish in the background.
-    fn cancel_sign_in(&mut self) {
+    fn cancel_sign_in(&mut self, ctx: &Ctx) {
         if let Some(si) = self.si.take() {
             if !self.connected {
                 si.cancel();
             }
         }
+        ctx.online.close_if_signed_out();
     }
 
     /// What the way out without signing in says and does. Someone about to
@@ -211,7 +212,7 @@ impl SignInScreen {
                     self.set_stage(Stage::Waiting { status: Status::Signing });
                     return Transition::None;
                 }
-                self.cancel_sign_in();
+                self.cancel_sign_in(ctx);
                 self.opened = false;
                 self.connected = false;
                 // "Try again" repeats whichever way was last chosen.
@@ -240,16 +241,16 @@ impl SignInScreen {
                 Transition::None
             }
             SignInAction::Cancel => {
-                self.cancel_sign_in();
+                self.cancel_sign_in(ctx);
                 self.set_stage(Stage::Welcome);
                 Transition::None
             }
             SignInAction::Skip => {
-                self.cancel_sign_in();
+                self.cancel_sign_in(ctx);
                 Transition::To(Box::new(HomeScreen::new()))
             }
             SignInAction::PlayNearby => {
-                self.cancel_sign_in();
+                self.cancel_sign_in(ctx);
                 Transition::To(Box::new(NearbyScreen::new()))
             }
             SignInAction::Color(c) => {
@@ -277,7 +278,7 @@ impl SignInScreen {
                     return Transition::None;
                 }
                 self.sign_out_armed = 0.0;
-                self.cancel_sign_in();
+                self.cancel_sign_in(ctx);
                 ctx.online.sign_out();
                 self.opened = false;
                 self.connected = false;
@@ -358,6 +359,7 @@ impl SignInScreen {
                         break;
                     }
                     self.si = None;
+                    ctx.online.close_if_signed_out();
                     self.set_stage(Stage::Failed { reason: crate::online::friendly_error(&friendly(&reason)) });
                 }
             }

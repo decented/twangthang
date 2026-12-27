@@ -27,6 +27,7 @@ game follows are in [docs/KIT.md](docs/KIT.md).
   network and needs no sign-in; a signed-out player shows the others only the
   name typed on the phone and this install's game key, and anyone on the same
   Wi-Fi can join an open room. Online play, friend links and My Signet sign-in use Nostr relays.
+  Signed out, the game connects to no relay for My Signet until you start a sign-in.
   [docs/KIT.md](docs/KIT.md) says what may and may not go on a relay.
 
 ## Build and test on desktop Linux

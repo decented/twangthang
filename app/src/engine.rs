@@ -335,6 +335,10 @@ impl Engine {
         self.frames += 1;
         self.backdrop.update(dt);
         self.online.tick(dt);
+        // Only the sign-in screen runs one, and it closes its own when that ends.
+        if self.router.kind() != ScreenKind::SignIn {
+            self.online.close_if_signed_out();
+        }
         let invites = self.online.invites();
         self.announced_invites.retain(|id| invites.iter().any(|invite| &invite.id == id));
         let mut new_invite = false;
