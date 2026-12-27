@@ -1108,6 +1108,16 @@ fn arming_refusal(
     None
 }
 
+/// Why the selected device may not consent over the link it joined by, if it
+/// may not.
+fn consent_link_refusal(path: Option<LinkPath>) -> Option<&'static str> {
+    match path {
+        Some(LinkPath::Lan) => None,
+        Some(LinkPath::Bluetooth) => Some("Arming is refused over a Bluetooth link."),
+        _ => Some("Arming is LAN-only: this device did not join over the local network."),
+    }
+}
+
 /// What [`LobbyOffer::prepare`] changes in the host, to undo when the attempt
 /// fails before the room is armed, or when the armed switch fails before its
 /// pin ([`ArmedHost`] carries it). (It also arms the bots, undone with
@@ -2449,18 +2459,8 @@ impl ClientArming {
         descriptor: &[u8],
         now_ms: u64,
     ) -> std::result::Result<(), Fail> {
-        match network.link_path() {
-            Some(LinkPath::Lan) => {}
-            Some(LinkPath::Bluetooth) => {
-                return Err(Fail::Refused(
-                    "Arming is refused over a Bluetooth link.".into(),
-                ))
-            }
-            _ => {
-                return Err(Fail::Refused(
-                    "Arming is LAN-only: this device did not join over the local network.".into(),
-                ))
-            }
+        if let Some(reason) = consent_link_refusal(network.link_path()) {
+            return Err(Fail::Refused(reason.into()));
         }
         if self.code.as_deref().is_some_and(|dialled| dialled != code) {
             return Err(Fail::Refused("The offer names a different room.".into()));
@@ -2963,6 +2963,55 @@ mod tests {
         for _ in 1..HELD_PER_PEER_RECORDS {
             assert_eq!(frozen.charge(1, 10), None);
         }
+    }
+
+    #[test]
+    fn a_relayed_player_refuses_arming_as_not_on_the_lan() {
+        use crate::proto::LinkKind;
+        let (mut host, _client, seated) = seated_host();
+        host.cfg.require_persona = Some(crate::PersonaCheck::new(|_| Ok(())));
+        let cfg = NetConfig::new(
+            std::env::temp_dir().join("twang-migration-unused"),
+            crate::net::APP_TAG,
+        )
+        .lan_only();
+        let room = decented_net::RoomInfo {
+            name: "Arming test".into(),
+            max_players: 8,
+        };
+        let mut network = QuicHost::new(decented_net::host(&cfg, &Identity::ephemeral(), room));
+        let started = std::time::Instant::now();
+        while !network.is_ready() {
+            assert!(crate::transport::HostTransport::poll(&mut network).is_none());
+            assert!(network.failure().is_none(), "{:?}", network.failure());
+            assert!(started.elapsed() < std::time::Duration::from_secs(15));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let bots = BotCrew::new(
+            crate::transport::LoopbackHub::new(crate::transport::LoopClock::manual().0, 8),
+            twang_core::Difficulty::Normal,
+            8,
+        );
+        let slot = host.peer_slot[&seated];
+        let name = host.players[&slot].name.clone();
+        host.players.get_mut(&slot).unwrap().link = LinkKind::Lan;
+        assert_eq!(arming_refusal(&host, &bots, &network, seated), None);
+        host.players.get_mut(&slot).unwrap().link = LinkKind::Relayed;
+        assert_eq!(
+            arming_refusal(&host, &bots, &network, seated),
+            Some(format!(
+                "Arming is LAN-only: {name} did not join over the local network."
+            ))
+        );
+    }
+
+    #[test]
+    fn a_relayed_device_may_not_consent_as_not_on_the_lan() {
+        assert_eq!(consent_link_refusal(Some(LinkPath::Lan)), None);
+        assert_eq!(
+            consent_link_refusal(Some(LinkPath::Relayed)),
+            Some("Arming is LAN-only: this device did not join over the local network.")
+        );
     }
 
     /// A peer joining while held (here over Bluetooth) is seen at the next

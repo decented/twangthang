@@ -1252,6 +1252,16 @@ fn link_label(k: LinkKind) -> &'static str {
     }
 }
 
+/// The second line of a pending joiner's row.
+fn pending_label(k: LinkKind) -> &'static str {
+    match k {
+        LinkKind::Lan => "Confirming · same Wi-Fi",
+        LinkKind::Bluetooth => "Confirming · Bluetooth",
+        LinkKind::Relayed => "Confirming · via relay",
+        _ => "Confirming · via the internet",
+    }
+}
+
 /// The card's text for a room that failed to open. `text` (which probes the
 /// network) runs once per failure: the answer is kept while the link keeps
 /// failing for the same reason, dropped the moment the link is fine again
@@ -1833,12 +1843,7 @@ impl Screen for LobbyScreen {
                 p.rect(r, 14.0, Color32::from_rgba_premultiplied(8, 9, 22, 170), Stroke::new(1.0_f32, theme::PANEL_EDGE.gamma_multiply(0.7)), StrokeKind::Inside);
                 widgets::spinner(&p, Pos2::new(r.min.x + 26.0, r.center().y), 9.0, self.t, theme::TEXT_DIM);
                 p.text(Pos2::new(r.min.x + 50.0, r.center().y - 7.0), Align2::LEFT_CENTER, "joining…", theme::ui_bold(15.0), theme::TEXT_DIM);
-                let via = match pend.link {
-                    LinkKind::Lan => "Confirming · same Wi-Fi",
-                    LinkKind::Bluetooth => "Confirming · Bluetooth",
-                    LinkKind::Relayed => "Confirming · via relay",
-                    _ => "Confirming · via the internet",
-                };
+                let via = pending_label(pend.link);
                 p.text(Pos2::new(r.min.x + 50.0, r.center().y + 10.0), Align2::LEFT_CENTER, via, theme::body(11.5), theme::TEXT_FAINT);
                 let kr = egui::Rect::from_center_size(Pos2::new(r.max.x - 27.0, r.center().y), egui::vec2(30.0, 30.0));
                 kicks.push((kr, LobbyAction::KickPending(pend.peer)));
@@ -3026,6 +3031,28 @@ mod bot_controls_tests {
             act(&mut e, LobbyAction::BotRemove);
             assert_eq!(probe_at(&mut e, w, h, 60).bots.map(|b| b.count), Some(0), "{at}");
         }
+    }
+
+    #[test]
+    fn the_protect_sheet_names_a_relayed_guest_as_not_on_wifi_but_not_a_lan_guest() {
+        let mut host = hostile_join(1);
+        let host_att = host.host_att.clone();
+        let ToClient::Lobby(mut lobby) = Hostile::lobby(&[(0, "Host"), (1, "Me"), (2, "Lana"), (3, "Rhea")]) else { unreachable!() };
+        lobby.players[1].link = LinkKind::Lan;
+        lobby.players[2].link = LinkKind::Lan;
+        lobby.players[3].link = LinkKind::Relayed;
+        host.send(&[Hostile::persona(0, &host.host_rt, &host_att), ToClient::Lobby(lobby)]);
+        let l = LobbyScreen::with(host.m.take().expect("match"));
+        let lines = l.protect_sheet_lines();
+        let away = crate::ui::screens::migration::not_on_wifi(&["Rhea".into()]);
+        assert!(lines.contains(&away), "{lines:?}");
+        assert!(!lines.iter().any(|line| line.contains("Lana")), "{lines:?}");
+    }
+
+    #[test]
+    fn a_pending_relayed_joiner_reads_via_relay_not_same_wifi() {
+        assert_eq!(pending_label(LinkKind::Lan), "Confirming · same Wi-Fi");
+        assert_eq!(pending_label(LinkKind::Relayed), "Confirming · via relay");
     }
 
     #[test]
