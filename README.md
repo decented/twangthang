@@ -6,7 +6,7 @@ bounces a ball back, tilt it to aim, pinch and hold to charge a shot. Each
 player defends a lane, so a ball you send into the hole drops onto everyone
 else's screen. You can play solo (Arcade, Climb, practice games against bots
 and the Academy lessons), nearby over Bluetooth or the local network, or
-online with friends.
+online with friends. Only online play needs a My Signet sign-in.
 
 Twang Thang is also the first game built on the decented game kit, a set of
 libraries for decentralised games that respect privacy. The rules every kit
@@ -24,7 +24,9 @@ game follows are in [docs/KIT.md](docs/KIT.md).
 - **Crash reports** stay on the device. Settings shows the last one, which you
   can copy by hand; nothing is sent (`app/src/platform/crash.rs`).
 - **Playing with other people.** Nearby play uses Bluetooth or the local
-  network. Online play, friend links and My Signet sign-in use Nostr relays.
+  network and needs no sign-in; a signed-out player shows the others only the
+  name typed on the phone and this install's game key, and anyone on the same
+  Wi-Fi can join an open room. Online play, friend links and My Signet sign-in use Nostr relays.
   [docs/KIT.md](docs/KIT.md) says what may and may not go on a relay.
 
 ## Build and test on desktop Linux

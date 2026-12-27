@@ -29,7 +29,10 @@ In rough priority order:
    game or this install, or that lets a stranger discover who plays.
 2. A way to pass off a seat as someone it isn't: showing a friend's
    attestation on a seat they don't occupy, forging an invite, or being
-   admitted without a valid attestation.
+   admitted online without a valid attestation. (Over Bluetooth or the same
+   Wi-Fi a player without one is let in on purpose, as a guest marked "not
+   signed in"; getting in that way from anywhere else, or looking signed in
+   when you are not, is a bug.)
 3. A forged release or update: anything that gets the app to offer or install
    an APK that isn't signed by the pinned release key and certificate.
 4. Code execution, or a crash, on another player's device from game traffic,

@@ -30,14 +30,26 @@ game wants.
    Over Bluetooth, before you accept, a stranger in range learns only that a room is
    open: the advert's room id and a one-time door key. On the same Wi-Fi, anyone on
    the network can see an open room's name and its host's game persona, and can join
-   it: same network counts as being in the room. Your own game persona goes only to a
-   room you chose to join: over Bluetooth once you say yes to joining, and on Wi-Fi as
-   soon as you tap the room.
+   it, with no Accept step: same network counts as being in the room. Your own game
+   persona goes only to a room you chose to join: over Bluetooth once you say yes to
+   joining, and on Wi-Fi as soon as you tap the room.
+   **Nearby play needs no persona at all.** A player without a valid attestation
+   (signed out, not yet approved, or run out) plays over Bluetooth or the same Wi-Fi as
+   a **guest**: peers get the install's runtime key and the name typed on the phone,
+   nothing else, and an expired attestation is not sent. A guest's seat says "not signed
+   in", is never matched to a contact and never enters the played-with book. Online
+   play (a room code, a link, an invite, a Keep) always needs a valid attestation. The
+   host decides which door a joiner used from what its own transport proved (the LAN
+   token shown from a local address, or its own Bluetooth radio), never from the
+   joiner's word, and only a room hosted on a phone opts in
+   (`HostConfig::nearby_guests`). A failing attestation shown at a nearby door is
+   dropped, never forwarded.
 3. **Proof of a seat goes end to end.** A host relays between clients, so a forwarded attestation alone proves nothing. A seat counts as present only with a runtime-key signature over a lobby epoch that includes a fresh nonce from the *viewer*, never one chosen by the prover. Attestations travel only inside the encrypted game connection. If a transport through relays is ever added, they are NIP-44-encrypted to each peer.
 4. **Runtime keys are per install, per game.** Playing game A never gives out
    your inbox in game B. The key changes when you sign out. Played-with
    entries pick up the new key at the next shared game. Over Bluetooth, a host's game
-   key goes out only after the host accepts you.
+   key goes out only after the host accepts you. A guest has a runtime key too: it
+   proves its seat (rule 3) like any other, but says nothing about who holds it.
 5. **No discovery.** Nothing asks relays "does this npub play?". You reach
    people in three ways:
    - a **room code**, live, with both of you online;
@@ -124,7 +136,8 @@ Retain the standalone permission flow for existing signed-in users and renewals.
 
 - On the same Wi-Fi, a room is open to anyone on the network (rule 2): the
   LAN beacon carries the room code, and the host's game persona goes to
-  whoever joins, with no Accept step. Gating the LAN door is an open Fray
+  whoever joins, with no Accept step. That includes people who are not signed
+  in: they are seated as guests, under any name they type. Gating the LAN door is an open Fray
   design question.
 - The QUIC ALPN and the LAN beacon carry `twangthang` in the clear. Network
   observers and anyone on the same Wi-Fi can see it. Low risk; make both
@@ -137,7 +150,7 @@ Retain the standalone permission flow for existing signed-in users and renewals.
   `permission_wait` (11 minutes). A guardian who answers after the app has
   closed, or after My Signet was locked, is not heard; the player asks
   again. Waiting longer needs a persisted pending ask on both phones.
-- With no bunker, an approved attestation unlocks online and nearby play,
+- With no bunker, an approved attestation unlocks online play,
   invites (sending and the inbox) and friend links: they need the runtime
   key and a valid attestation, not a signer. Contacts (`pair_contacts`) and
   retracting old public notes still need the bunker's signer, so they stay
