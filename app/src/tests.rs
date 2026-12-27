@@ -1561,20 +1561,25 @@ fn a_signed_out_player_joins_a_signed_in_hosts_room_over_the_lan_as_a_guest() {
 }
 
 /// Both approvals run out while two signed-in players share a room. Each sees
-/// the seats of a nearby game as guests, with no warning; a player who joined
-/// by code is unverified, as before, on both phones.
+/// the other of a nearby game as a guest, with no warning; a player who joined
+/// by code is unverified, as before, on both phones. The host's own seat goes by
+/// the room: neutral when it is nearby only, unverified when it is online.
 #[test]
 fn approvals_that_run_out_in_a_live_room_are_quiet_only_nearby() {
     use crate::online::session::{Seat, SEAT_CLOCK_AHEAD};
-    for nearby in [true, false] {
+    for (nearby, online_room) in [(true, true), (true, false), (false, true)] {
         let net = FakeNetwork::new();
         let hub = decented_net::relay::FakeRelayHub::new();
-        let mut a = signed_in_engine(&format!("lapse-host-{nearby}"), &net, "Ria");
-        let mut b = signed_in_engine(&format!("lapse-join-{nearby}"), &net, "Pip");
+        let mut a = signed_in_engine(&format!("lapse-host-{nearby}-{online_room}"), &net, "Ria");
+        let mut b = signed_in_engine(&format!("lapse-join-{nearby}-{online_room}"), &net, "Pip");
         for e in [&mut a, &mut b] {
             e.online.rendezvous = crate::online::Rendezvous::Fake(hub.clone());
         }
-        let _ = host_from_home(&mut a);
+        if online_room {
+            let _ = host_from_home(&mut a);
+        } else {
+            assert!(a.with_screen::<HomeScreen>(|_, ctx| LobbyScreen::host_nearby(ctx)));
+        }
         if nearby {
             tap_nearby_room(&mut a, &mut b, "ABCDEF");
         } else {
@@ -1594,11 +1599,13 @@ fn approvals_that_run_out_in_a_live_room_are_quiet_only_nearby() {
         let (on_a, on_b) = (seats(&mut a), seats(&mut b));
         SEAT_CLOCK_AHEAD.with(|s| s.set(0));
         if nearby {
-            assert_eq!((&on_a[..], &on_b[..]), (&[Seat::Guest, Seat::Guest][..], &[Seat::Guest, Seat::Guest][..]));
+            assert_eq!((&on_a[1], &on_b[..]), (&Seat::Guest, &[Seat::Guest, Seat::Guest][..]));
         } else {
             assert!(matches!(on_a[1], Seat::Unverified(_)), "{on_a:?}");
             assert!(on_b.iter().all(|s| matches!(s, Seat::Unverified(_))), "{on_b:?}");
         }
+        assert_eq!(matches!(on_a[0], Seat::Unverified(_)), online_room, "the host's own seat: {on_a:?}");
+        assert_eq!(on_a[0] == Seat::Guest, !online_room, "the host's own seat: {on_a:?}");
         for e in [&mut a, &mut b] {
             let toast = on_lobby(e, |l| l.toast_text().map(str::to_owned)).unwrap();
             assert!(!nearby || toast.is_none(), "{toast:?}");
@@ -3107,7 +3114,8 @@ mod friend_links {
     #[test]
     fn a_link_is_shared_pasted_confirmed_added_and_both_sides_hear_of_it() {
         let net = FakeNetwork::new();
-        let mut a = signed_in_engine("fl-ira", &net, "Ira");
+        // The tick is hers to type, and never drawn (below).
+        let mut a = signed_in_engine("fl-ira", &net, "Ira \u{2714}");
         let mut b = signed_in_engine("fl-tess", &net, "Tess");
         to_friends(&mut a);
         to_friends(&mut b);
@@ -3153,6 +3161,7 @@ mod friend_links {
         let mut told = false;
         for _ in 0..10 {
             told |= toast(&b).contains("Ira (npub1") && toast(&b).contains("added you");
+            assert!(!toast(&b).contains('\u{2714}'), "{}", toast(&b));
             frame(&mut b);
         }
         assert!(told, "toast on the link user's side: {:?}", toast(&b));

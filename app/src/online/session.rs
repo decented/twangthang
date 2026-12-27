@@ -709,9 +709,12 @@ impl OnlineMatch {
     }
 
     /// Whether `slot` plays nearby as this phone knows it: a joiner by what it
-    /// dialled itself, the host by the door that player came through.
+    /// dialled itself, the host by the door that player came through. The
+    /// host's own seat came through no door: it is nearby only in a room with
+    /// no online side, where nobody needs an approval.
     fn nearby_seat(&self, slot: Slot) -> bool {
         match &self.role {
+            Role::Host { host, link, .. } if host.host_slot() == Some(slot) => link.as_ref().is_some_and(|l| l.is_ready() && l.relays().1 == 0),
             Role::Host { host, .. } => host.seat_is_nearby(slot),
             Role::Joiner => self.nearby,
         }

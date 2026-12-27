@@ -1457,7 +1457,7 @@ impl Online {
                     let who = match self.contacts().iter().find(|c| c.identities.contains(&persona)) {
                         Some(c) => c.display_name.clone(),
                         None if name == persona::short_npub(&persona) => name,
-                        None => format!("{name} ({})", persona::short_npub(&persona)),
+                        None => format!("{} ({})", crate::ui::who::plain(&name), persona::short_npub(&persona)),
                     };
                     self.notices.push(format!("{who} added you. You're friends now."));
                 }
