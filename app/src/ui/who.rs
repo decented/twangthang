@@ -15,6 +15,40 @@ use crate::online::persona::short_npub;
 use crate::online::session::Seat;
 use decented_signet::{Contact, Tier};
 use nostr::PublicKey;
+use twang_session::proto::clean_name;
+
+/// Symbols that could pass for the app's own verified mark or a badge: ticks,
+/// the letter V in a circle or box, shields, rosettes and medals, locks, "ID"
+/// and "OK" signs, and the selectors that turn a symbol into an emoji and back.
+/// No letter of any script is here. A name keeps them on the wire (it is part of
+/// what a seat signs); they are only never drawn.
+const MARKS: &[char] = &[
+    '\u{2713}', '\u{2714}', '\u{2705}', '\u{2611}', '\u{1F5F8}', '\u{1F5F9}', '\u{221A}', '\u{237B}', '\u{10102}', '\u{1FBB1}',
+    '\u{24CB}', '\u{24E5}', '\u{1F145}', '\u{1F165}', '\u{1F185}', // V
+    '\u{1F6E1}', '\u{26E8}', '\u{1F530}', '\u{1F4DB}', '\u{1F3F5}', '\u{1F3C5}', '\u{1F396}', '\u{272A}', // shields, badges
+    '\u{1F50F}', '\u{1F510}', '\u{1F512}', '\u{1F194}', '\u{1F197}', // locks, ID, OK
+    '\u{FE0E}', '\u{FE0F}',
+];
+
+/// `text` without the symbols that could pass for a verified mark.
+pub fn without_marks(text: &str) -> String {
+    text.chars().filter(|c| !MARKS.contains(c)).collect()
+}
+
+/// A name someone typed, as every screen draws it. Never for a contact's
+/// label, which is the viewer's own.
+pub fn plain(typed: &str) -> String {
+    match without_marks(typed).trim() {
+        "" => clean_name(""),
+        name => name.to_string(),
+    }
+}
+
+/// Who sent an invite: my label for a contact, else the name they typed.
+pub fn sender(invite: &decented_signet::Invite) -> String {
+    let name = invite.display_sender();
+    if invite.from_contact() { name } else { plain(&name) }
+}
 
 /// The contact a seat's persona is, as the viewer's own book has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,7 +73,7 @@ pub struct Shown {
 impl Shown {
     /// The plain typed name: no tick, no tier, no key line.
     pub fn plain(name: &str) -> Shown {
-        Shown { name: name.to_string(), contact: None, key_line: None }
+        Shown { name: plain(name), contact: None, key_line: None }
     }
 
     /// Draw the verified tick beside the name.
@@ -63,7 +97,7 @@ pub fn key_line(persona: &PublicKey) -> String {
 pub fn shown_persona(typed: &str, persona: &PublicKey, contacts: &[Contact]) -> Shown {
     match contact_of(contacts, persona) {
         Some(c) => Shown { name: c.display_name.clone(), contact: Some(SeatContact { id: c.id.clone(), name: c.display_name.clone(), tier: c.tier }), key_line: None },
-        None => Shown { name: typed.to_string(), contact: None, key_line: Some(key_line(persona)) },
+        None => Shown { name: plain(typed), contact: None, key_line: Some(key_line(persona)) },
     }
 }
 
@@ -98,6 +132,28 @@ mod tests {
 
     fn present(persona: PublicKey) -> Seat {
         Seat::Present(decented_signet::PersonaInfo { persona, runtime: persona, valid_from: 0, valid_until: u64::MAX })
+    }
+
+    #[test]
+    fn a_typed_name_can_not_carry_a_tick_or_a_badge() {
+        for typed in ["Mum \u{2714}", "Mum\u{2714}\u{FE0F}", "\u{2705} Mum", "Mum\u{1F6E1}\u{FE0F}", "M\u{2713}um", "Mum \u{24CB}", "Mum \u{2611}\u{FE0E}"] {
+            assert_eq!(plain(typed), "Mum", "{typed:?}");
+            assert_eq!(Shown::plain(typed).name, "Mum");
+            for seat in [Seat::Guest, Seat::Unproven, present(Keys::generate().public_key())] {
+                assert_eq!(shown(typed, &seat, &[]).name, "Mum", "{typed:?} {seat:?}");
+            }
+        }
+        for c in MARKS {
+            assert!(!c.is_alphanumeric() || ('\u{2460}'..).contains(c), "{c:?} is a letter");
+            assert_eq!(plain(&c.to_string()), "Player", "{c:?}: nothing left is no name");
+        }
+        // Letters of every script, accents, digits and other emoji stay as typed.
+        for name in ["Zo\u{eb}", "\u{141}ukasz", "\u{395}\u{3bb}\u{3ad}\u{3bd}\u{3b7}", "\u{416}\u{435}\u{43d}\u{44f}", "\u{5d3}\u{5e0}\u{5d4}", "\u{641}\u{627}\u{637}\u{645}\u{629}", "\u{92a}\u{94d}\u{930}\u{93f}\u{92f}\u{93e}", "\u{e2a}\u{e21}\u{e0a}\u{e32}\u{e22}", "\u{674e}\u{5c0f}\u{9f99}", "\u{306f}\u{306a}", "\u{c9c0}\u{bbfc}", "\u{aa9c}\u{aa80}", "V", "Vee V2", "x_X-1", "Fox \u{1F98A}"] {
+            assert_eq!(plain(name), name);
+        }
+        // My own label for a contact is never touched.
+        let sam = Keys::generate().public_key();
+        assert_eq!(shown("x", &present(sam), &[contact("Sam \u{2714}", sam, Tier::Kin)]).name, "Sam \u{2714}");
     }
 
     #[test]

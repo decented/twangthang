@@ -1560,6 +1560,53 @@ fn a_signed_out_player_joins_a_signed_in_hosts_room_over_the_lan_as_a_guest() {
     assert!(on_lobby(&mut a, |l| l.session().unwrap().has_guests()).unwrap());
 }
 
+/// Both approvals run out while two signed-in players share a room. Each sees
+/// the seats of a nearby game as guests, with no warning; a player who joined
+/// by code is unverified, as before, on both phones.
+#[test]
+fn approvals_that_run_out_in_a_live_room_are_quiet_only_nearby() {
+    use crate::online::session::{Seat, SEAT_CLOCK_AHEAD};
+    for nearby in [true, false] {
+        let net = FakeNetwork::new();
+        let hub = decented_net::relay::FakeRelayHub::new();
+        let mut a = signed_in_engine(&format!("lapse-host-{nearby}"), &net, "Ria");
+        let mut b = signed_in_engine(&format!("lapse-join-{nearby}"), &net, "Pip");
+        for e in [&mut a, &mut b] {
+            e.online.rendezvous = crate::online::Rendezvous::Fake(hub.clone());
+        }
+        let _ = host_from_home(&mut a);
+        if nearby {
+            tap_nearby_room(&mut a, &mut b, "ABCDEF");
+        } else {
+            run_both(&mut a, &mut b, T, "the code", |a, _| on_lobby(a, |l| l.code().is_some()).unwrap());
+            let code = on_lobby(&mut a, |l| l.code()).flatten().unwrap();
+            let link = crate::online::invite_link::InviteLink { code };
+            assert!(b.with_screen::<HomeScreen>(|_, ctx| JoinScreen::from_link(ctx, &link)));
+            run_both(&mut a, &mut b, T, "the join question", |_, b| matches!(join_stage(b), Some(JoinStage::Confirm { .. })));
+        }
+        assert!(b.with_screen::<JoinScreen>(|s, ctx| s.act(JoinAction::Confirm, ctx)));
+        run_both(&mut a, &mut b, T, "both rosters proven", |a, b| [a, b].into_iter().all(|e| e.kind() == ScreenKind::Lobby && matches!(seats(e)[..], [Seat::Present(_), Seat::Present(_)])));
+        SEAT_CLOCK_AHEAD.with(|s| s.set(decented_signet::attestation::VALIDITY_SECS + 60));
+        for _ in 0..30 {
+            frame(&mut a);
+            frame(&mut b);
+        }
+        let (on_a, on_b) = (seats(&mut a), seats(&mut b));
+        SEAT_CLOCK_AHEAD.with(|s| s.set(0));
+        if nearby {
+            assert_eq!((&on_a[..], &on_b[..]), (&[Seat::Guest, Seat::Guest][..], &[Seat::Guest, Seat::Guest][..]));
+        } else {
+            assert!(matches!(on_a[1], Seat::Unverified(_)), "{on_a:?}");
+            assert!(on_b.iter().all(|s| matches!(s, Seat::Unverified(_))), "{on_b:?}");
+        }
+        for e in [&mut a, &mut b] {
+            let toast = on_lobby(e, |l| l.toast_text().map(str::to_owned)).unwrap();
+            assert!(!nearby || toast.is_none(), "{toast:?}");
+            assert!(!on_lobby(e, |l| l.session().unwrap().host_problem()).unwrap());
+        }
+    }
+}
+
 /// Nobody signed in at all: one hosts from Nearby, the other joins over the
 /// Wi-Fi. No relay is named by either, and the room has no online code.
 #[test]
@@ -1626,26 +1673,54 @@ fn joining_by_code_from_nearby_is_gated_and_a_code_join_still_needs_a_verified_h
     let Transition::To(mut s) = NearbyScreen::new().act(NearbyAction::JoinWithCode, &mut h.ctx(0.0, 0.0)) else { panic!("no gate") };
     assert_eq!(s.as_any_mut().downcast_mut::<SignInScreen>().expect("sign-in").then, After::Join);
 
-    // The same host, not signed in, dialled the same way: a question for a join from the
-    // Nearby list, a refusal for one that was begun by code.
-    let mut a = signed_out_engine("code-host", "Hal");
-    assert!(a.with_screen::<HomeScreen>(|_, ctx| LobbyScreen::host_nearby(ctx)));
-    let (addr, token) = lobby_lan(&mut a);
+    // A host whose sign-in doesn't check out (it holds someone else's), or who has none. A
+    // real room code dials it through the relays and is refused; the same room opened from
+    // the Nearby list is a question, which says which of the two it is.
+    let hub = decented_net::relay::FakeRelayHub::new();
     let mut b = signed_in_engine("code-join", &FakeNetwork::new(), "Cody");
-    for by_code in [false, true] {
-        assert!(b.with_screen::<HomeScreen>(|_, ctx| {
-            let mut j = JoinScreen::addr(ctx, addr, &token);
-            if by_code {
-                j.pretend_by_code("ABCDEF");
+    b.online.rendezvous = crate::online::Rendezvous::Fake(hub.clone());
+    let someone_elses = crate::online::persona::test_keys::attest(&nostr::Keys::generate(), &nostr::Keys::generate().public_key(), crate::online::persona::unix_now());
+    for shows in [Some(someone_elses), None] {
+        let id = decented_net::Identity::ephemeral();
+        let id = match &shows {
+            Some(a) => id.with_attestation(a.clone()),
+            None => id,
+        };
+        let room = decented_net::RoomInfo { name: "Hal".into(), max_players: 8 };
+        let mut host = twang_session::net::QuicHost::new(decented_net::host_with_relay(&b.online.net_config(), &id, room, Some(Box::new(hub.client()))));
+        let mut until = |b: &mut Engine, what: &str, done: &dyn Fn(&twang_session::net::QuicHost, Option<JoinStage>) -> bool| {
+            let deadline = Instant::now() + T;
+            while !done(&host, join_stage(b)) {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}: {:?}", join_stage(b));
+                let _ = twang_session::transport::HostTransport::poll(&mut host);
+                frame(b);
+                std::thread::sleep(Duration::from_millis(2));
             }
-            Transition::To(Box::new(j))
-        }));
-        run_both(&mut a, &mut b, T, "an answer", |_, b| matches!(join_stage(b), Some(JoinStage::Confirm { .. } | JoinStage::Failed { .. })));
-        match join_stage(&mut b).unwrap() {
-            JoinStage::Confirm { verified, .. } => assert!(!by_code && !verified),
-            JoinStage::Failed { reason } => assert!(by_code && reason == crate::online::persona::HOST_UNVERIFIED_TEXT, "{reason}"),
-            _ => unreachable!(),
+            (host.code().map(str::to_owned), host.handle().map(|h| (h.local_addr(), h.lan_token())))
+        };
+        let answered = |s: Option<JoinStage>| matches!(s, Some(JoinStage::Confirm { .. } | JoinStage::Failed { .. }));
+        let (code, lan) = until(&mut b, "the room", &|h, _| h.is_ready() && h.code().is_some());
+        let (code, (Some(addr), token)) = (code.unwrap(), lan.unwrap()) else { panic!("no address") };
+
+        assert!(b.with_screen::<HomeScreen>(|_, _| Transition::To(Box::new(JoinScreen::new()))));
+        for c in code.chars() {
+            b.with_screen::<JoinScreen>(|j, ctx| j.act(JoinAction::Key(c), ctx));
         }
+        b.with_screen::<JoinScreen>(|j, ctx| j.act(JoinAction::Submit, ctx));
+        until(&mut b, "the answer by code", &|_, s| answered(s));
+        assert_eq!(join_stage(&mut b), Some(JoinStage::Failed { reason: crate::online::persona::HOST_UNVERIFIED_TEXT.into() }));
+        // Trying again is the same online join.
+        b.with_screen::<JoinScreen>(|j, ctx| j.act(JoinAction::Retry, ctx));
+        until(&mut b, "the answer to a retry", &|_, s| answered(s));
+        assert_eq!(join_stage(&mut b), Some(JoinStage::Failed { reason: crate::online::persona::HOST_UNVERIFIED_TEXT.into() }));
+
+        let room = decented_net::LanRoom { name: "Hal \u{2714}".into(), code, player_count: 1, max_players: 8, addr: std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), addr.port()), token };
+        assert!(b.with_screen::<JoinScreen>(|_, ctx| Transition::To(Box::new(JoinScreen::lan(ctx, &room)))));
+        until(&mut b, "the answer nearby", &|_, s| answered(s));
+        let Some(JoinStage::Confirm { host, verified, key_prefix, contact }) = join_stage(&mut b) else { panic!("{:?}", join_stage(&mut b)) };
+        assert_eq!((verified, key_prefix.as_str(), contact), (false, "", None));
+        let note = crate::ui::screens::join::confirm_note(verified, host.attestation.is_some());
+        assert_eq!(note.contains("sign-in couldn't be checked"), shows.is_some(), "{note}");
         assert!(b.with_screen::<JoinScreen>(|_, _| Transition::To(Box::new(HomeScreen::new()))));
     }
 }

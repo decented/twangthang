@@ -243,7 +243,7 @@ impl JoinScreen {
     pub fn from_keep(ctx: &mut Ctx, invite: &KeepInvite, from_list: bool) -> Transition {
         let mut s = JoinScreen::new();
         let host_hex = twang_session::invite::hex_encode(&invite.host_key);
-        s.keep_label = Some(keeps::load(ctx.data_dir).into_iter().find(|k| k.host_key == host_hex).map_or_else(|| invite.label(), |k| k.name));
+        s.keep_label = Some(keeps::load(ctx.data_dir).into_iter().find(|k| k.host_key == host_hex).map_or_else(|| invite.label(), |k| super::keeps::shown_name(&k)));
         s.back_to_keeps = from_list;
         s.begin(ctx, Target::Keep(*invite));
         Transition::To(Box::new(s))
@@ -267,7 +267,7 @@ impl JoinScreen {
     pub fn from_invite(ctx: &mut Ctx, inv: &Invite) -> Transition {
         let mut s = JoinScreen::new();
         s.code = inv.payload.code.clone();
-        s.via = Some(inv.display_sender());
+        s.via = Some(who::sender(inv));
         s.begin(ctx, Target::Code(inv.payload.code.clone()));
         Transition::To(Box::new(s))
     }
@@ -276,7 +276,7 @@ impl JoinScreen {
     pub fn lan(ctx: &mut Ctx, room: &LanRoom) -> JoinScreen {
         let mut s = JoinScreen::new();
         s.code = room.code.clone();
-        s.via = Some(room.name.clone());
+        s.via = Some(who::plain(&room.name));
         s.begin(ctx, Target::Lan(room.clone()));
         s
     }
@@ -306,12 +306,6 @@ impl JoinScreen {
         let mut s = JoinScreen::new();
         s.begin(ctx, Target::Addr(addr, token.to_string()));
         s
-    }
-
-    /// Treat this join as one begun by `code` (which may well find its host on the same Wi-Fi).
-    #[cfg(test)]
-    pub fn pretend_by_code(&mut self, code: &str) {
-        self.target = Some(Target::Code(code.into()));
     }
 
     /// Show the confirm step without a network (screenshots).
@@ -402,6 +396,10 @@ impl JoinScreen {
         if matches!(target, Target::Ble(_)) {
             m.client_command(|client| client.expect_host_binding());
         }
+        // Said afresh for every dial (a retry too), from the target alone.
+        if nearby {
+            m.dialled_nearby();
+        }
         // My default handicap goes to the host as soon as I am seated.
         let handicap = ctx.profile.handicap;
         m.client_command_as(CommandKind::Latest(CommandKey::Handicap), move |client| {
@@ -414,7 +412,7 @@ impl JoinScreen {
         });
         // My presence signature covers my name and the relays my link sent.
         let (attestation, relays) = if nearby { ctx.online.nearby_proof() } else { (ctx.online.attestation_json(), ctx.online.inbox_relays()) };
-        m.client_command(move |client| client.set_own_inbox_relays(attestation.as_deref(), &relays));
+        m.set_own_proof(attestation, relays);
         m.set_played_with(ctx.online.played_with());
         // A Keep that lets this player in may send a pass: it goes to My Keeps.
         m.set_keeps_dir(ctx.data_dir.clone());
@@ -973,7 +971,7 @@ impl Screen for JoinScreen {
             JoinStage::Confirm { host, key_prefix, verified, contact } => {
                 widgets::spaced_text(&p, Pos2::new(w * 0.5, l.title_y), "FOUND IT", theme::title(28.0), theme::TEXT, 3.0);
                 // My label for a contact, else the name the host typed.
-                let shown_name = contact.as_ref().map_or(host.name.as_str(), |c| c.name.as_str());
+                let shown_name = contact.as_ref().map_or_else(|| who::plain(&host.name), |c| c.name.clone());
                 let initial: String = shown_name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
                 let oc = l.center - Vec2::new(0.0, 30.0);
                 p.text(Pos2::new(oc.x, oc.y + 1.0), Align2::CENTER_CENTER, initial, theme::stat(30.0), Color32::from_rgb(6, 10, 24));
@@ -1002,7 +1000,7 @@ impl Screen for JoinScreen {
                         p.galley(Pos2::new(x, y), post, theme::TEXT);
                         h
                     }
-                    None => center_text(&p, l.center.y + 44.0, &format!("Join {}'s game?", host.name), theme::ui_bold(24.0), theme::TEXT),
+                    None => center_text(&p, l.center.y + 44.0, &format!("Join {shown_name}'s game?"), theme::ui_bold(24.0), theme::TEXT),
                 };
                 let ky = l.center.y + 44.0 + qh + 26.0;
                 // A key means something only with a sign-in behind it: without one,

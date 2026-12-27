@@ -62,6 +62,7 @@ use crate::audio::Sfx;
 use crate::haptics::Pulse;
 use crate::online::host_link::{BtStatus, HostLink};
 use crate::online::invite_link;
+use crate::online::persona::UNCHECKED_TEXT;
 use crate::online::INVITE_LIFETIME_SECS;
 use crate::online::session::{CommandKey, CommandKind, JoinPrompt, MigrationState, OnlineMatch, Seat, Who};
 use crate::platform::ble::BleState;
@@ -382,7 +383,7 @@ impl LobbyScreen {
         let guests: Vec<_> = m.lobby().map(|l| l.players.into_iter().filter(|p| !p.bot && p.slot != me).collect()).unwrap_or_default();
         if !guests.is_empty() {
             lines.push(migration::REJOIN.to_string());
-            let away: Vec<String> = guests.iter().filter(|p| matches!(p.link, LinkKind::Direct | LinkKind::Relayed)).map(|p| p.name.clone()).collect();
+            let away: Vec<String> = guests.iter().filter(|p| matches!(p.link, LinkKind::Direct | LinkKind::Relayed)).map(|p| who::plain(&p.name)).collect();
             if !away.is_empty() {
                 lines.push(migration::not_on_wifi(&away));
             }
@@ -505,7 +506,7 @@ impl LobbyScreen {
             .players
             .iter()
             .filter(|p| p.slot != me && !p.ready)
-            .map(|p| seats.iter().find(|s| s.slot == p.slot).map_or_else(|| p.name.clone(), |s| s.shown_name().to_string()))
+            .map(|p| seats.iter().find(|s| s.slot == p.slot).map_or_else(|| who::plain(&p.name), |s| s.shown_name().to_string()))
             .collect()
     }
 
@@ -626,7 +627,7 @@ impl LobbyScreen {
     /// key's short npub and "unverified", no mark, with the typed name as a
     /// dim aside. Never the radio's label.
     pub fn prompt_identity(&self, pr: &JoinPrompt) -> PromptIdentity {
-        let says = || (!pr.hello_name.is_empty()).then(|| format!("says \"{}\"", pr.hello_name));
+        let says = || (!pr.hello_name.is_empty()).then(|| format!("says \"{}\"", who::plain(&pr.hello_name)));
         match &pr.who {
             Who::Verified(info) => {
                 let typed = if pr.hello_name.is_empty() { crate::online::persona::short_npub(&info.persona) } else { pr.hello_name.clone() };
@@ -637,7 +638,7 @@ impl LobbyScreen {
             }
             // A guest has only a typed name: shown as that, in the plain dim colour,
             // and never looked up among my contacts.
-            Who::Guest => PromptIdentity { name: twang_session::proto::clean_name(&pr.hello_name), colour: theme::TEXT_DIM, contact: None, aside: Some(NOT_SIGNED_IN.into()) },
+            Who::Guest => PromptIdentity { name: who::plain(&pr.hello_name), colour: theme::TEXT_DIM, contact: None, aside: Some(NOT_SIGNED_IN.into()) },
             Who::Unverified { npub } => PromptIdentity { name: format!("{npub} · unverified"), colour: theme::DANGER, contact: None, aside: says() },
         }
     }
@@ -1492,7 +1493,7 @@ impl Screen for LobbyScreen {
                         if self.warned.insert(pl.slot) {
                             log::info!("[lobby] slot {} unverified: {seat:?}", pl.slot);
                             if !self.problem {
-                                self.toast = seat_warning(&pl.name, &seat).map(|w| (w, 4.0));
+                                self.toast = seat_warning(&who::plain(&pl.name), &seat).map(|w| (w, 4.0));
                                 self.warn_toast = self.toast.as_ref().map(|(w, _)| (pl.slot, w.clone()));
                             }
                         }
@@ -1505,6 +1506,10 @@ impl Screen for LobbyScreen {
         }
         if after > before && self.t > 0.5 {
             ctx.audio.play(Sfx::Beat { go: false });
+        }
+        // Signed in, but seated as a guest: said once, quietly, when nothing else is.
+        if self.toast.is_none() && !self.problem && m.take_unchecked_sign_in() {
+            self.toast = Some((UNCHECKED_TEXT.into(), 4.0));
         }
         let refused = m.take_refusals();
         if !refused.is_empty() {
@@ -1779,7 +1784,7 @@ impl Screen for LobbyScreen {
             // shows the plain `Hello` name, dimmed, with a spinner (checking)
             // or the "unverified" mark. A guest's typed name is plain, with a
             // quiet "not signed in" where there is room for it.
-            let shown = seat.map(|s| s.shown_name()).unwrap_or(&pl.name);
+            let shown = seat.map_or_else(|| who::plain(&pl.name), |s| s.shown_name().to_string());
             let present = seat.is_some_and(|s| s.seat.is_present()) || is_bot;
             let guest = seat.is_some_and(|s| s.seat == Seat::Guest);
             let key_line = if guest { Some(NOT_SIGNED_IN) } else { seat.and_then(|s| s.shown.key_line.as_deref()) };
@@ -1803,7 +1808,7 @@ impl Screen for LobbyScreen {
                     _ => text_w("unverified", &unv_font) + 6.0,
                 };
             let room = geo.name_right - name_x - after_name - hc_w - 6.0;
-            let shown = widgets::fit_text(&p, shown, name_font.clone(), room.max(18.0));
+            let shown = widgets::fit_text(&p, &shown, name_font.clone(), room.max(18.0));
             let nr = p.text(Pos2::new(name_x, ny), Align2::LEFT_CENTER, &shown, name_font, if present || guest { theme::TEXT } else { theme::TEXT_DIM });
             if let Some(k) = key_line {
                 let k = widgets::fit_text(&p, k, theme::body(10.5), geo.name_right - name_x);
@@ -2707,6 +2712,48 @@ mod presence_tests {
         assert!(rows.iter().filter(|r| r.contact().is_some()).count() == 1, "only the friend is matched");
         assert_eq!(rows.iter().filter(|r| r.tick() && !r.me).count(), 1, "only the friend gets the tick");
         assert_eq!(l.toast.as_ref().map(|(t, _)| t.as_str()), Some("Sam joined!"));
+    }
+
+    /// Signed in, with a valid attestation, but a nearby host seats me without
+    /// it: one quiet line, no alarm, and not again. Nothing for a player whose
+    /// attestation came through, or who had none to show.
+    #[test]
+    fn a_signed_in_player_seated_as_a_guest_is_told_once() {
+        for (shows, seated_with_it) in [(true, false), (true, true), (false, false)] {
+            let mut host = hostile_join(1);
+            let me = nostr::PublicKey::from_byte_array(host.viewer.public_key().to_bytes());
+            let mine = attest(&Keys::generate(), &me, crate::online::persona::unix_now());
+            let relays = vec!["wss://relay.me.example/v1".to_string()];
+            let m = host.m.as_mut().expect("match");
+            m.dialled_nearby();
+            m.set_own_proof(shows.then(|| mine.clone()), if shows && !seated_with_it { relays } else { Vec::new() });
+            let host_pk = host.host_rt.public_key().to_bytes();
+            let members = vec![Hostile::member(0, host_pk, [7; 32], "Host"), Hostile::member(1, me.to_bytes(), host.my_nonce, "Me")];
+            let own = if seated_with_it {
+                Hostile::persona(1, &host.viewer, &mine)
+            } else {
+                ToClient::Persona { slot: 1, pubkey: Some(me.to_bytes()), part: 0, parts: 0, bytes: Vec::new(), inbox_relays: Vec::new() }
+            };
+            let (_, sign) = twang_session::presence::signer_from_keys(&host.viewer);
+            let msgs = [
+                Hostile::persona(0, &host.host_rt, &host.host_att),
+                own,
+                Hostile::lobby(&[(0, "Host"), (1, "Me")]),
+                ToClient::Epoch { epoch_id: 1, members: members.clone() },
+                host.host_seat_presence(1, &members),
+                ToClient::SeatPresence { slot: 1, epoch_id: 1, sig: sign(&twang_session::presence::digest(&host_pk, 1, &members)) },
+            ];
+            host.send(&msgs);
+            let mut l = LobbyScreen::with(host.m.take().expect("match"));
+            let mut h = Harness::new();
+            frames(&mut l, &mut h, 0.2);
+            assert!(!l.problem && !l.session().unwrap().host_problem());
+            assert_eq!(row(&l, "Me").seat == Seat::Guest, !seated_with_it, "{:?}", row(&l, "Me"));
+            assert_eq!(l.toast_text(), (shows && !seated_with_it).then_some(UNCHECKED_TEXT));
+            l.toast = None;
+            frames(&mut l, &mut h, 0.5);
+            assert_eq!(l.toast_text(), None, "once");
+        }
     }
 
     /// (f) A seat that merely never proved it is in this lobby gets the plain

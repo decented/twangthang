@@ -367,7 +367,7 @@ impl Screen for HomeScreen {
         let version = crate::util::version_label();
         p.text(Pos2::new(w * 0.5, ctx.viewport.screen.y - 18.0), Align2::CENTER_CENTER, version, theme::body(11.0), theme::TEXT_FAINT);
 
-        let invite = ctx.online.invites().first().map(|i| i.display_sender());
+        let invite = ctx.online.invites().first().map(crate::ui::who::sender);
         let invite_sub = ctx
             .online
             .invites()

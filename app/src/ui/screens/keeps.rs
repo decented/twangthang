@@ -39,6 +39,14 @@ pub enum KeepsAction {
     Forget(String),
 }
 
+/// A saved Keep's name as it is drawn (a Keep's host typed it), else its ID.
+pub fn shown_name(keep: &Keep) -> String {
+    match crate::ui::who::without_marks(&keep.name).trim() {
+        "" => keeps::keep_id(&keep.host_key),
+        name => name.to_string(),
+    }
+}
+
 /// How tall a Keep's row is.
 const ROW_H: f32 = 78.0;
 /// The two buttons on a row.
@@ -144,7 +152,7 @@ impl KeepsScreen {
             }
             KeepsAction::Forget(host_key) => {
                 self.confirm = None;
-                let name = self.keeps().iter().find(|k| k.host_key.eq_ignore_ascii_case(&host_key)).map(|k| k.name.clone());
+                let name = self.keeps().iter().find(|k| k.host_key.eq_ignore_ascii_case(&host_key)).map(shown_name);
                 match keeps::forget_saved(ctx.data_dir, &host_key) {
                     Ok(()) => self.say(format!("Forgot {}.", name.unwrap_or_else(|| "that Keep".into()))),
                     Err(e) => self.say(format!("Couldn't forget that Keep: {e}")),
@@ -258,7 +266,7 @@ fn row(ui: &mut egui::Ui, w: f32, i: usize, keep: &Keep, asking: bool, now: u64)
     let p = ui.painter().clone();
     let mut out = None;
     if asking {
-        let name = widgets::fit_text(&p, &keep.name, theme::ui_bold(16.0), text_w);
+        let name = widgets::fit_text(&p, &shown_name(keep), theme::ui_bold(16.0), text_w);
         p.text(Pos2::new(r.min.x + 14.0, r.min.y + 18.0), Align2::LEFT_CENTER, name, theme::ui_bold(16.0), theme::TEXT);
         let g = p.layout(FORGET_ASK.to_string(), theme::body(12.0), Color32::from_rgb(0xff, 0xb0, 0x8a), text_w);
         p.galley(Pos2::new(r.min.x + 14.0, r.min.y + 32.0), g, theme::TEXT_DIM);
@@ -269,7 +277,7 @@ fn row(ui: &mut egui::Ui, w: f32, i: usize, keep: &Keep, asking: bool, now: u64)
             out = Some(KeepsAction::Forget(keep.host_key.clone()));
         }
     } else {
-        let name = widgets::fit_text(&p, &keep.name, theme::ui_bold(17.0), text_w);
+        let name = widgets::fit_text(&p, &shown_name(keep), theme::ui_bold(17.0), text_w);
         p.text(Pos2::new(r.min.x + 14.0, r.center().y - 9.0), Align2::LEFT_CENTER, name, theme::ui_bold(17.0), theme::TEXT);
         let sub = format!("{} \u{b7} last played {}", keeps::keep_id(&keep.host_key), keeps::ago(keep.last_joined, now));
         let sub = widgets::fit_text(&p, &sub, theme::body(12.5), text_w);

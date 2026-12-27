@@ -36,7 +36,8 @@ game wants.
    **Nearby play needs no persona at all.** A player without a valid attestation
    (signed out, not yet approved, or run out) plays over Bluetooth or the same Wi-Fi as
    a **guest**: peers get the install's runtime key and the name typed on the phone,
-   nothing else, and an expired attestation is not sent. A guest's seat says "not signed
+   nothing else, and an expired attestation is not sent. One that runs out during a
+   nearby game makes its player a guest there and then. A guest's seat says "not signed
    in", is never matched to a contact and never enters the played-with book. Online
    play (a room code, a link, an invite, a Keep) always needs a valid attestation. The
    host decides which door a joiner used from what its own transport proved (the LAN
@@ -139,6 +140,9 @@ Retain the standalone permission flow for existing signed-in users and renewals.
   whoever joins, with no Accept step. That includes people who are not signed
   in: they are seated as guests, under any name they type. Gating the LAN door is an open Fray
   design question.
+- A host can hide a player's attestation from the others. That player then
+  shows as "not signed in" instead of verified, with no warning. Closing this
+  needs a protocol change.
 - The QUIC ALPN and the LAN beacon carry `twangthang` in the clear. Network
   observers and anyone on the same Wi-Fi can see it. Low risk; make both
   generic with the app id inside, at the next protocol bump.

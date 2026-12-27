@@ -149,7 +149,7 @@ pub fn view(state: &MigrationState, is_host: bool) -> View {
 /// A "Name: reason" line of who a protected room left out, in plain words.
 fn plain_line(line: &str) -> String {
     match line.split_once(": ") {
-        Some((name, reason)) => format!("{name}: {}", plain_reason(reason)),
+        Some((name, reason)) => format!("{}: {}", crate::ui::who::plain(name), plain_reason(reason)),
         None => plain_reason(line),
     }
 }
@@ -159,6 +159,8 @@ fn plain_line(line: &str) -> String {
 /// logs; only what is drawn changes. Unknown reasons with technical words
 /// read as a plain failure; plain ones are kept.
 pub fn plain_reason(reason: &str) -> String {
+    // It may name a player, by the name they typed.
+    let reason = &crate::ui::who::without_marks(reason);
     let reason = reason.trim();
     // A switch that failed and fell back to the lobby: the cause, then where it went.
     if let Some(cause) = reason.strip_suffix(" Rejoining the lobby unarmed.") {
@@ -1005,7 +1007,7 @@ pub fn candidates(lobby: &LobbyView, me: Slot) -> Vec<Candidate> {
         .filter(|p| !p.bot && p.slot != me && Some(p.slot) != lobby.host_slot)
         .map(|p| Candidate {
             slot: p.slot,
-            name: p.name.clone(),
+            name: crate::ui::who::plain(&p.name),
             style: p.style,
         })
         .collect()
@@ -1016,7 +1018,7 @@ pub fn host_name(lobby: &LobbyView) -> String {
     lobby
         .host_slot
         .and_then(|h| lobby.players.iter().find(|p| p.slot == h))
-        .map_or_else(|| "The host".to_string(), |p| p.name.clone())
+        .map_or_else(|| "The host".to_string(), |p| crate::ui::who::plain(&p.name))
 }
 
 /// What the picker reports.

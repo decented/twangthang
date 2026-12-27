@@ -568,6 +568,9 @@ impl Match {
     #[serde(with = "checkpoint::ordered_map")]peer_slot: HashMap<PeerKey, Slot>,
     /// Connected peers that have not said Hello yet.
     #[serde(skip)]pending: BTreeMap<PeerKey, Pending>,
+    /// Peers the transport found to be close by ([`HostNetEvent::Joined`]).
+    /// Link state: in no checkpoint.
+    #[serde(skip)]nearby_peers: BTreeSet<PeerKey>,
     /// Undecodable messages per peer.
     #[serde(with = "checkpoint::ordered_map")]bad_msgs: HashMap<PeerKey, u32>,
     /// When each player's last snapshot was relayed.
@@ -699,6 +702,7 @@ impl HostAuthority {
             players: BTreeMap::new(),
             peer_slot: HashMap::new(),
             pending: BTreeMap::new(),
+            nearby_peers: BTreeSet::new(),
             bad_msgs: HashMap::new(),
             last_snapshot: HashMap::new(),
             m: None,
@@ -861,6 +865,12 @@ impl HostAuthority {
     /// The app names the chosen migration backup by it.
     pub fn peer_of_slot(&self, slot: Slot) -> Option<PeerKey> {
         self.players.get(&slot).filter(|p| !p.bot)?.peer
+    }
+
+    /// The player at `slot` came in through a nearby door, or is the host's
+    /// own seat: the transport's finding, never a joiner's claim.
+    pub fn seat_is_nearby(&self, slot: Slot) -> bool {
+        self.players.get(&slot).and_then(|p| p.peer).is_some_and(|p| self.nearby_peers.contains(&p))
     }
 
     /// The runtime key and raw attestation the link proved for `slot`.
@@ -2051,6 +2061,11 @@ impl HostAuthority {
                     }
                 }
                 let needs_accept = path == LinkPath::Bluetooth;
+                if nearby {
+                    self.nearby_peers.insert(peer);
+                } else {
+                    self.nearby_peers.remove(&peer);
+                }
                 self.pending.insert(peer, Pending { path, since: self.security_now(), persona, needs_accept, accepted: false, hello: None });
                 self.lobby_dirty = true;
             }
@@ -2175,6 +2190,7 @@ impl HostAuthority {
         self.migration_rx.remove(&peer);
         self.presence_strikes.remove(&peer);
         self.last_presence.remove(&peer);
+        self.nearby_peers.remove(&peer);
         if self.pending.remove(&peer).is_some() {
             self.lobby_dirty = true;
         }

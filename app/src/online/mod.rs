@@ -1186,7 +1186,7 @@ impl Online {
                 }
                 let name = match &contact {
                     Some(c) => c.display_name.clone(),
-                    None if !entry.name.is_empty() => entry.name.clone(),
+                    None if !entry.name.is_empty() => crate::ui::who::plain(&entry.name),
                     None => persona::short_npub(&key),
                 };
                 let tier = contact.as_ref().and_then(|c| c.tier);
@@ -1539,7 +1539,7 @@ impl Online {
 /// The name to show for a book entry that may have none.
 fn friend_label(e: &PlayedWithEntry) -> String {
     if !e.name.is_empty() {
-        return e.name.clone();
+        return crate::ui::who::plain(&e.name);
     }
     match e.persona_key() {
         Some(k) => persona::short_npub(&k),

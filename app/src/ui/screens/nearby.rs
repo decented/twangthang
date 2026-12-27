@@ -459,7 +459,7 @@ impl Screen for NearbyScreen {
                         let ic = Pos2::new(er.min.x + 34.0, er.center().y + 8.0);
                         pp.circle_filled(Pos2::new(ic.x, er.center().y), 22.0, color::player_egui(2).gamma_multiply(0.12));
                         widgets::wifi_icon(pp, ic, color::player_egui(2), self.t + i as f32);
-                        let name = super::home::fit_text(pp, &format!("{}'s game", room.name), theme::ui_bold(17.0), er.width() - 64.0 - 102.0 - 8.0);
+                        let name = super::home::fit_text(pp, &format!("{}'s game", crate::ui::who::plain(&room.name)), theme::ui_bold(17.0), er.width() - 64.0 - 102.0 - 8.0);
                         pp.text(Pos2::new(er.min.x + 64.0, er.center().y - 10.0), Align2::LEFT_CENTER, name, theme::ui_bold(17.0), theme::TEXT);
                         let full = room.player_count >= room.max_players;
                         let seats = format!("{}/{}", room.player_count, room.max_players);

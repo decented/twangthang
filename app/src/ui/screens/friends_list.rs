@@ -114,7 +114,7 @@ pub fn hello_view(h: &decented_signet::FriendHello, contacts: &[decented_signet:
     match crate::ui::who::contact_of(contacts, &h.persona) {
         Some(c) => HelloView { title: c.display_name.clone(), tick: true, tier: c.tier, claimed: false, sub: "used your friend link".into() },
         None => HelloView {
-            title: if h.name.is_empty() { "Someone".to_string() } else { h.name.clone() },
+            title: if h.name.is_empty() { "Someone".to_string() } else { crate::ui::who::plain(&h.name) },
             tick: false,
             tier: None,
             claimed: !h.name.is_empty(),

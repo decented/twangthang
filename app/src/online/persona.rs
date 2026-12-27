@@ -2,8 +2,9 @@
 //! [`PersonaBook`] every client keeps for its lobby, and fitting a persona
 //! name into the 12-character wire name.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use decented_signet::attestation::AttestationError;
 use decented_signet::{verify_attestation, PersonaInfo};
 use nostr::{PublicKey, ToBech32};
 use twang_core::Slot;
@@ -29,6 +30,9 @@ pub const REFUSED_TEXT: &str = "To join online you need to be signed in with My 
 /// The same refusal on a nearby join: only a host on an older version, which
 /// lets in nobody without a sign-in, says it there.
 pub const NEARBY_REFUSED_TEXT: &str = "This host only lets in players signed in with My Signet. Ask them to update Twang Thang.";
+/// What a signed-in joiner is told, quietly, when a nearby host seats them
+/// with no attestation (the host's clock is wrong, say).
+pub const UNCHECKED_TEXT: &str = "This host couldn't check your sign-in, so you're playing as a guest.";
 /// What a joiner shows when the host's own persona doesn't verify.
 pub const HOST_UNVERIFIED_TEXT: &str = "Couldn't confirm who the host is, so we didn't join.";
 /// A verified seat is re-checked this often (attestations expire).
@@ -78,6 +82,11 @@ pub fn admission_check() -> twang_session::PersonaCheck {
 #[derive(Default, Debug)]
 pub struct PersonaBook {
     seats: HashMap<Slot, (SeatPersona, u64, PeerStatus)>,
+    /// The key and attestation that last verified in each seat. Kept while the
+    /// seat is not proven, so a blip does not forget that it was valid.
+    valid: HashMap<Slot, ([u8; 32], Option<Vec<u8>>)>,
+    /// Seats whose attestation verified here and has run out since.
+    lapsed: HashSet<Slot>,
 }
 
 impl PersonaBook {
@@ -85,14 +94,31 @@ impl PersonaBook {
     /// `host` = the host's seat and the key it proved on connecting.
     pub fn refresh(&mut self, seats: &BTreeMap<Slot, SeatPersona>, host: Option<(Slot, [u8; 32])>, now: u64) {
         self.seats.retain(|s, _| seats.contains_key(s));
+        self.lapsed.retain(|s| seats.contains_key(s));
         for (&slot, seat) in seats {
             let fresh = self.seats.get(&slot).is_some_and(|(old, at, _)| old == seat && now < at + RECHECK_SECS);
             if fresh {
                 continue;
             }
-            let status = check_seat(seat, host.filter(|(hs, _)| *hs == slot).map(|(_, k)| k), now);
+            let pinned = host.filter(|(hs, _)| *hs == slot).map(|(_, k)| k);
+            let status = check_seat(seat, pinned, now);
+            let shown = (seat.pubkey, seat.attestation.clone());
+            if status.is_verified() {
+                self.valid.insert(slot, shown);
+                self.lapsed.remove(&slot);
+            } else if pinned.is_none_or(|k| k == seat.pubkey) && self.valid.get(&slot) == Some(&shown) && has_expired(seat, now) {
+                self.lapsed.insert(slot);
+            } else {
+                self.lapsed.remove(&slot);
+            }
             self.seats.insert(slot, (seat.clone(), now, status));
         }
+    }
+
+    /// `slot`'s attestation verified in this game and has only run out since.
+    /// One that was never valid here, or that names another key, never has.
+    pub fn lapsed(&self, slot: Slot) -> bool {
+        self.lapsed.contains(&slot)
     }
 
     /// `slot`'s persona, or why it isn't shown as verified.
@@ -116,6 +142,12 @@ impl PersonaBook {
         v.sort_by_key(|(s, _)| *s);
         v
     }
+}
+
+/// Nothing is wrong with the seat's attestation but its age.
+fn has_expired(seat: &SeatPersona, now: u64) -> bool {
+    let (Some(att), Ok(pk)) = (seat.attestation.as_deref(), PublicKey::from_slice(&seat.pubkey)) else { return false };
+    verify_attestation(APP_ID, att, &pk, now) == Err(AttestationError::Expired)
 }
 
 /// One seat: the attestation must verify for the seat's key, and the host's
@@ -253,6 +285,37 @@ mod tests {
         seats.remove(&2);
         book.refresh(&seats, pin, now);
         assert!(!book.status(2).is_verified());
+    }
+
+    /// An approval that runs out during the game has lapsed; one that was
+    /// already out, that names another key, or that arrives later has not.
+    #[test]
+    fn only_an_attestation_that_was_valid_here_can_lapse() {
+        let now = unix_now();
+        let later = now + decented_signet::attestation::VALIDITY_SECS + 1;
+        let (rt, persona) = (Keys::generate(), Keys::generate());
+        let seat = |att: String| SeatPersona { pubkey: rt.public_key().to_bytes(), attestation: Some(att.into_bytes()), inbox_relays: Vec::new() };
+        let att = attest(&persona, &rt.public_key(), now);
+        let one = |s: &SeatPersona| BTreeMap::from([(1, s.clone())]);
+        let mut book = PersonaBook::default();
+        book.refresh(&one(&seat(att.clone())), None, now);
+        assert!(book.status(1).is_verified() && !book.lapsed(1));
+        // A seat that is unproven for a moment is still the seat that was valid.
+        book.refresh(&BTreeMap::new(), None, now + 1);
+        book.refresh(&one(&seat(att.clone())), None, later);
+        assert!(!book.status(1).is_verified() && book.lapsed(1));
+        // Another expired one in its place was never valid here.
+        book.refresh(&one(&seat(attest(&Keys::generate(), &rt.public_key(), now))), None, later);
+        assert!(!book.lapsed(1));
+        // Out of date when it joined.
+        let mut book = PersonaBook::default();
+        book.refresh(&one(&seat(att)), None, later);
+        assert!(!book.status(1).is_verified() && !book.lapsed(1));
+        // Another key's.
+        let other = seat(attest(&persona, &Keys::generate().public_key(), now));
+        book.refresh(&one(&other), None, now);
+        book.refresh(&one(&other), None, later);
+        assert!(!book.lapsed(1));
     }
 
     #[test]

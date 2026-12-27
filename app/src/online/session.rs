@@ -77,9 +77,9 @@ pub enum Seat {
     /// and an "unverified" mark; never matched against contacts.
     Unverified(String),
     /// Proven present, and it presented no attestation: a guest, playing nearby
-    /// without signing in. The plain `Hello` name and a neutral "not signed
-    /// in"; no tick, no warning, never matched against contacts and never
-    /// recorded.
+    /// without signing in (or whose approval ran out during a nearby game). The
+    /// plain `Hello` name and a neutral "not signed in"; no tick, no warning,
+    /// never matched against contacts and never recorded.
     Guest,
     /// One of the host's bots: a bot name and a robot badge, no
     /// persona, no tick, no warning, never matched against contacts and never
@@ -203,6 +203,11 @@ pub struct OnlineMatch {
     /// Where a Keep's pass is saved (the app's data directory), when this
     /// device joined as a player. See [`OnlineMatch::set_keeps_dir`].
     keeps_dir: Option<PathBuf>,
+    /// A joiner that dialled the game itself over the LAN door or Bluetooth.
+    nearby: bool,
+    /// The attestation a joiner's link showed the host, until the player has
+    /// been told that the host could not check it.
+    own_attestation: Option<String>,
     /// Host migration: this device's armed role and what it needs
     /// (`armed.rs`). Inactive unless [`OnlineMatch::enable_migration`] or
     /// [`OnlineMatch::join_quic`] set it up.
@@ -251,6 +256,24 @@ fn fixed_seed() -> Option<u64> {
     #[cfg(not(test))]
     {
         None
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests set the clock seats are re-checked by this many seconds ahead.
+    pub(crate) static SEAT_CLOCK_AHEAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Unix seconds now, for checking whether a seat's attestation is still good.
+fn seat_clock() -> u64 {
+    #[cfg(test)]
+    {
+        unix_now() + SEAT_CLOCK_AHEAD.with(|s| s.get())
+    }
+    #[cfg(not(test))]
+    {
+        unix_now()
     }
 }
 
@@ -355,6 +378,8 @@ impl OnlineMatch {
             recorded_start: None,
             problem_raised: false,
             keeps_dir: None,
+            nearby: false,
+            own_attestation: None,
             mig: armed::Migration::default(),
         };
         m.step(0);
@@ -399,6 +424,8 @@ impl OnlineMatch {
             recorded_start: None,
             problem_raised: false,
             keeps_dir: None,
+            nearby: false,
+            own_attestation: None,
             mig: armed::Migration::default(),
         }
     }
@@ -543,7 +570,7 @@ impl OnlineMatch {
     pub fn demo_signed_out_lobby(my_name: &str, guests: &[(&str, u8)]) -> OnlineMatch {
         let clock = Clock::Manual(Arc::new(AtomicU64::new(1)));
         let demo = LoopbackHub::new(clock.loop_clock(), 77);
-        let remote = Box::new(DemoRemote { inner: demo.host() });
+        let remote = Box::new(DemoRemote { inner: demo.host(), lan_only: true });
         let (host_keys, host_persona) = signed_out(demo_persona());
         let host_key = host_persona.pubkey;
         let personas = HostPersonas { own: Some(host_persona), require: false, nearby_guests: false };
@@ -560,7 +587,7 @@ impl OnlineMatch {
     fn demo_lobby(my_name: &str, style: Style, guests: &[DemoGuest], pending: usize) -> OnlineMatch {
         let clock = Clock::Manual(Arc::new(AtomicU64::new(1)));
         let demo = LoopbackHub::new(clock.loop_clock(), 77);
-        let remote = Box::new(DemoRemote { inner: demo.host() });
+        let remote = Box::new(DemoRemote { inner: demo.host(), lan_only: false });
         let (host_keys, host_persona) = demo_persona();
         let host_key = host_persona.pubkey;
         let personas = HostPersonas { own: Some(host_persona), require: false, nearby_guests: false };
@@ -674,9 +701,42 @@ impl OnlineMatch {
             SeatPresenceState::Present if self.me().verified_persona(slot).is_some_and(|p| p.attestation.is_none()) => Seat::Guest,
             SeatPresenceState::Present => match self.book.status(slot) {
                 PeerStatus::Verified(info) => Seat::Present(info),
+                // An approval that ran out during a nearby game: they need none here.
+                PeerStatus::Unverified(_) if self.book.lapsed(slot) && self.nearby_seat(slot) => Seat::Guest,
                 PeerStatus::Unverified(why) => Seat::Unverified(why),
             },
         }
+    }
+
+    /// Whether `slot` plays nearby as this phone knows it: a joiner by what it
+    /// dialled itself, the host by the door that player came through.
+    fn nearby_seat(&self, slot: Slot) -> bool {
+        match &self.role {
+            Role::Host { host, .. } => host.seat_is_nearby(slot),
+            Role::Joiner => self.nearby,
+        }
+    }
+
+    /// This phone dialled the game itself over the LAN door or Bluetooth (never
+    /// a code, a link, an invite or a Keep). See [`ClientSession::dialled_nearby`].
+    pub fn dialled_nearby(&mut self) {
+        self.nearby = true;
+        self.client_command(|client| client.dialled_nearby());
+    }
+
+    /// What this joiner's link told the host about its player.
+    pub fn set_own_proof(&mut self, attestation: Option<String>, relays: Vec<String>) {
+        self.own_attestation = attestation.clone();
+        self.client_command(move |client| client.set_own_inbox_relays(attestation.as_deref(), &relays));
+    }
+
+    /// True once: this player showed the host a valid attestation, and their
+    /// own seat came back without one.
+    pub fn take_unchecked_sign_in(&mut self) -> bool {
+        let Some(slot) = self.me().my_slot() else { return false };
+        let Some(seat) = self.me().verified_persona(slot).filter(|p| p.attestation.is_none()) else { return false };
+        let Ok(key) = PublicKey::from_slice(&seat.pubkey) else { return false };
+        self.own_attestation.take().is_some_and(|a| verify_peer(Some(a.as_bytes()), &key, unix_now()).is_verified())
     }
 
     /// The host sent a lobby that seats this player wrongly, so no seat can
@@ -701,7 +761,7 @@ impl OnlineMatch {
     /// backup checks every person again.
     pub fn has_guests(&self) -> bool {
         let Some(host) = self.authority() else { return false };
-        host.lobby().players.iter().any(|p| !p.bot && host.persona(p.slot).is_none_or(|q| q.attestation.is_none()))
+        host.lobby().players.iter().any(|p| !p.bot && (host.persona(p.slot).is_none_or(|q| q.attestation.is_none()) || self.live_seat(p.slot) == Seat::Guest))
     }
 
     /// Personas of the other seats that are proven present and verified (not
@@ -1120,10 +1180,20 @@ impl OnlineMatch {
     /// surfaces one whose host key is the key the link proved): save the Keep
     /// to My Keeps exactly as a completed invite join would, and join nothing.
     /// The same pass again changes nothing (`record_join` replaces by host key).
+    /// Only from a host whose welcome carried an attestation that verifies: a
+    /// nearby host may have none, and My Keeps is no place for a name it typed.
     fn save_keep_passes(&mut self, evs: &[SessionEvent]) {
         let Some(dir) = self.keeps_dir.as_deref() else { return };
         for ev in evs {
             let SessionEvent::KeepPass { host_key, secret } = ev else { continue };
+            let vouched = self.me.host_identity().is_some_and(|h| {
+                let key = PublicKey::from_hex(&h.pubkey);
+                key.is_ok_and(|k| verify_peer(h.attestation.as_deref().map(str::as_bytes), &k, unix_now()).is_verified())
+            });
+            if !vouched {
+                log::info!("keeps: a pass from a host that is not verified: not saved");
+                continue;
+            }
             let name = self.me.host_identity().map(|h| h.name.clone());
             match crate::keeps::record_join(dir, host_key, secret, name.as_deref(), crate::keeps::unix_now()) {
                 Ok(true) => log::info!("keeps: saved {} from the Keep's pass", crate::keeps::describe(&crate::keeps::KeepInvite { host_key: *host_key, secret: *secret })),
@@ -1187,7 +1257,7 @@ impl OnlineMatch {
                 proven.insert(slot, seat.clone());
             }
         }
-        self.book.refresh(&proven, pin, unix_now());
+        self.book.refresh(&proven, pin, seat_clock());
     }
 
     /// The host's seat and the key it must carry: our own key when we host,
@@ -1256,13 +1326,22 @@ fn signed_out((runtime, peer): (Keys, PeerPersona)) -> (Keys, PeerPersona) {
 /// plausible round-trip times, so a demo lobby looks like a real one.
 struct DemoRemote {
     inner: twang_session::transport::LoopbackHost,
+    /// A nearby room: every link is a LAN one.
+    lan_only: bool,
+}
+
+impl DemoRemote {
+    fn direct(&self, peer: PeerKey) -> bool {
+        !self.lan_only && peer.is_multiple_of(2)
+    }
 }
 
 impl HostTransport for DemoRemote {
     fn poll(&mut self) -> Option<HostNetEvent> {
-        self.inner.poll().map(|ev| match ev {
+        let ev = self.inner.poll()?;
+        Some(match ev {
             HostNetEvent::Joined { peer, persona, nearby, .. } => {
-                HostNetEvent::Joined { peer, path: if peer.is_multiple_of(2) { LinkPath::Direct } else { LinkPath::Lan }, persona, nearby }
+                HostNetEvent::Joined { peer, path: if self.direct(peer) { LinkPath::Direct } else { LinkPath::Lan }, persona, nearby }
             }
             other => other,
         })
@@ -1283,7 +1362,7 @@ impl HostTransport for DemoRemote {
         self.inner.set_open_keeping_token(open)
     }
     fn rtt_ms(&self, peer: PeerKey) -> Option<u32> {
-        Some(if peer.is_multiple_of(2) { 38 + peer * 9 } else { 4 + peer * 2 })
+        Some(if self.direct(peer) { 38 + peer * 9 } else { 4 + peer * 2 })
     }
     fn shutdown(&mut self) {
         self.inner.shutdown()
@@ -1665,6 +1744,40 @@ mod tests {
         assert_eq!((list[0].name.as_str(), list[0].inbox_relays.clone(), list[0].games), ("Sam", strs(&SAM_RELAYS), 1));
         assert_eq!(list[0].runtime, r.sam_rt.public_key().to_hex());
         assert_eq!(list[0].attestation, r.sam_att);
+    }
+
+    /// Sam's approval runs out while the room is open. In a game this phone
+    /// dialled nearby he becomes a guest, and is still recorded nowhere; online
+    /// he is unverified, as ever.
+    #[test]
+    fn an_approval_that_runs_out_makes_a_guest_nearby_and_an_unverified_seat_online() {
+        for nearby in [true, false] {
+            let mut r = room("Sam", &SAM_RELAYS, true);
+            if nearby {
+                r.m().dialled_nearby();
+            }
+            assert!(r.m().seat(1).is_present());
+            SEAT_CLOCK_AHEAD.with(|s| s.set(decented_signet::attestation::VALIDITY_SECS + 60));
+            r.m().advance(0.0);
+            let seat = r.m().seat(1);
+            r.h.send(&[start_msg(5_000)]);
+            SEAT_CLOCK_AHEAD.with(|s| s.set(0));
+            assert_eq!(seat == Seat::Guest, nearby, "{seat:?}");
+            assert_eq!(matches!(seat, Seat::Unverified(_)), !nearby, "{seat:?}");
+            assert!(r.sam_entries().is_empty());
+        }
+        // An attestation that names another key was never valid: nearby or not, it is a warning.
+        let mut r = room("Sam", &SAM_RELAYS, true);
+        r.m().dialled_nearby();
+        let other = attest(&nostr::Keys::generate(), &nostr::Keys::generate().public_key(), unix_now());
+        let msgs = persona_with_relays(1, &r.sam_rt, &other, &SAM_RELAYS);
+        r.h.send(&msgs);
+        assert!(matches!(r.m().seat(1), Seat::Unverified(_)), "{:?}", r.m().seat(1));
+        SEAT_CLOCK_AHEAD.with(|s| s.set(decented_signet::attestation::VALIDITY_SECS + 60));
+        r.m().advance(0.0);
+        let seat = r.m().seat(1);
+        SEAT_CLOCK_AHEAD.with(|s| s.set(0));
+        assert!(matches!(seat, Seat::Unverified(_)), "{seat:?}");
     }
 
     /// A ghost: a real persona's key and attestation on a seat nobody holds
