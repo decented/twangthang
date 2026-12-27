@@ -470,7 +470,8 @@ mod tests {
         assert_eq!(from_udp_door(joined(3, LinkPath::Lan)), Some(joined(3, LinkPath::Lan)));
         // Through the Bluetooth host it is Bluetooth whatever the hello claimed,
         // and its number can never collide with a UDP peer's.
-        for claimed in [LinkPath::Lan, LinkPath::Direct, LinkPath::Bluetooth] {
+        assert_eq!(from_udp_door(joined(3, LinkPath::Relayed)), Some(joined(3, LinkPath::Relayed)));
+        for claimed in [LinkPath::Lan, LinkPath::Direct, LinkPath::Relayed, LinkPath::Bluetooth] {
             assert_eq!(from_bluetooth_door(0, joined(3, claimed)), Some(joined(3 + BT_BASE, LinkPath::Bluetooth)));
         }
         assert_eq!(from_bluetooth_door(0, HostNetEvent::Left { peer: 3 }), Some(HostNetEvent::Left { peer: 3 + BT_BASE }));

@@ -19,6 +19,8 @@ pub enum LinkPath {
     /// One of the host's own bots, on a loopback made with
     /// [`LoopbackHub::connect_bot`]. No network transport ever reports this.
     Bot,
+    /// Encrypted game traffic via a host-advertised UDP relay.
+    Relayed,
 }
 
 /// A player's runtime key and persona attestation, as its link proved them

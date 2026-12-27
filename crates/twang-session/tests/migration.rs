@@ -90,11 +90,11 @@ fn approved() -> Identity {
     )
 }
 fn signed_until(runtime: &Identity, until: u64) -> Identity {
-    let persona = decented_net::Keys::generate();
+    let persona = nostr::Keys::generate();
     let event = decented_signet::attestation::unsigned_attestation(
         twang_session::net::APP_TAG,
         &persona.public_key(),
-        &runtime.pubkey(),
+        &nostr::PublicKey::from_byte_array(runtime.pubkey().to_bytes()),
         until - decented_signet::attestation::VALIDITY_SECS,
     )
     .sign_with_keys(&persona)
@@ -105,7 +105,7 @@ fn signed_until(runtime: &Identity, until: u64) -> Identity {
 }
 fn admission() -> PersonaCheck {
     PersonaCheck::new(|p| {
-        let key = decented_net::PublicKey::from_slice(&p.pubkey).map_err(|e| e.to_string())?;
+        let key = nostr::PublicKey::from_byte_array(p.pubkey);
         decented_signet::attestation::verify_attestation(
             twang_session::net::APP_TAG,
             p.attestation.as_deref().ok_or("missing attestation")?,
@@ -6172,7 +6172,7 @@ fn armed_player_route_gates_refuse_only_their_route() {
 #[test]
 fn a_plain_quic_match_plays_and_an_older_client_is_refused() {
     use twang_session::proto::{self, RejectReason, ToClient, ToHost};
-    assert_eq!(proto::PROTO_VERSION, 14);
+    assert_eq!(proto::PROTO_VERSION, 15);
     let mut lobby = Lobby::new();
     let (addr, token) = {
         let n = lobby.network.0.lock().unwrap();

@@ -2271,12 +2271,12 @@ mod tests {
 
     /// A runtime identity with a My Signet approval for Twang.
     fn approved() -> Identity {
-        let persona = Keys::generate();
+        let persona = nostr::Keys::generate();
         let runtime = Identity::ephemeral();
         let event = decented_signet::attestation::unsigned_attestation(
             APP_ID,
             &persona.public_key(),
-            &runtime.pubkey(),
+            &nostr::PublicKey::from_byte_array(runtime.pubkey().to_bytes()),
             unix_now(),
         )
         .sign_with_keys(&persona)

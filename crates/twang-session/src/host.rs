@@ -3060,6 +3060,7 @@ fn link_kind(path: LinkPath) -> LinkKind {
         LinkPath::Local => LinkKind::Local,
         LinkPath::Lan => LinkKind::Lan,
         LinkPath::Direct => LinkKind::Direct,
+        LinkPath::Relayed => LinkKind::Relayed,
         LinkPath::Bluetooth => LinkKind::Bluetooth,
         LinkPath::Bot => LinkKind::Local,
     }
@@ -3119,6 +3120,84 @@ mod tests {
             None
         }
         fn shutdown(&mut self) {}
+    }
+
+    fn joined(peer: PeerKey, path: LinkPath) -> HostNetEvent {
+        HostNetEvent::Joined { peer, path, persona: None }
+    }
+    fn guest_hello(peer: PeerKey) -> HostNetEvent {
+        let msg = ToHost::Hello { name: format!("Guest {peer}"), style: Style::palette(0), nonce: [peer as u8; 32] };
+        HostNetEvent::Reliable { peer, bytes: proto::encode(&msg).unwrap() }
+    }
+
+    #[test]
+    fn a_v14_hello_is_refused_without_a_ban_and_the_room_is_unchanged() {
+        for path in [LinkPath::Lan, LinkPath::Direct, LinkPath::Relayed] {
+            let calls = Calls::default();
+            let mut host = HostAuthority::new(Box::new(calls.clone()), HostConfig::default());
+            for (peer, path) in [(1, LinkPath::Lan), (2, LinkPath::Relayed)] {
+                host.on_net(joined(peer, path));
+                host.on_net(guest_hello(peer));
+            }
+            let before = host.lobby();
+            assert_eq!(before.players.len(), 2);
+            host.on_net(joined(3, path));
+            let HostNetEvent::Reliable { mut bytes, .. } = guest_hello(3) else { unreachable!() };
+            bytes[0] = 14;
+            host.on_net(HostNetEvent::Reliable { peer: 3, bytes });
+            {
+                let c = calls.0.lock().unwrap();
+                assert_eq!((c.0.as_slice(), c.1.as_slice()), (&[][..], &[3][..]), "disconnected, never banned");
+                let told: Vec<_> = c.2.iter().filter(|(p, _)| *p == 3).map(|(_, b)| proto::decode::<ToClient>(b).unwrap()).collect();
+                assert_eq!(told, [ToClient::Reject { reason: RejectReason::Version }]);
+            }
+            assert_eq!(host.lobby().players, before.players);
+            // The transport reports the closed link, and the row goes with it.
+            host.on_net(HostNetEvent::Left { peer: 3 });
+            assert_eq!(host.lobby(), before);
+        }
+    }
+
+    #[test]
+    fn the_host_sees_and_can_kick_direct_and_relayed_joiners_before_their_hello() {
+        let calls = Calls::default();
+        let mut host = HostAuthority::new(Box::new(calls.clone()), HostConfig::default());
+        host.on_net(joined(1, LinkPath::Direct));
+        host.on_net(joined(2, LinkPath::Relayed));
+        let pending = |host: &HostAuthority| host.lobby().pending.iter().map(|p| (p.peer, p.link)).collect::<Vec<_>>();
+        assert_eq!(pending(&host), [(1, LinkKind::Direct), (2, LinkKind::Relayed)]);
+        assert!(host.kick_pending(2));
+        assert_eq!(pending(&host), [(1, LinkKind::Direct)]);
+        assert!(host.kick_pending(1));
+        assert!(pending(&host).is_empty());
+        assert_eq!(calls.0.lock().unwrap().0, [2, 1]);
+    }
+
+    #[test]
+    fn relayed_direct_and_lan_players_share_a_lobby_in_any_join_order() {
+        let paths = [(LinkPath::Lan, LinkKind::Lan), (LinkPath::Direct, LinkKind::Direct), (LinkPath::Relayed, LinkKind::Relayed)];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let calls = Calls::default();
+            let mut host = HostAuthority::new(Box::new(calls.clone()), HostConfig::default());
+            for (i, &p) in order.iter().enumerate() {
+                let peer = i as PeerKey + 1;
+                host.on_net(joined(peer, paths[p].0));
+                host.on_net(guest_hello(peer));
+            }
+            host.update(10);
+            let want = order.map(|p| paths[p].1);
+            assert_eq!(host.lobby().players.iter().map(|p| p.link).collect::<Vec<_>>(), want);
+            // Every seat is sent the same labels, and nobody was turned away.
+            let c = calls.0.lock().unwrap();
+            assert!(c.0.is_empty() && c.1.is_empty(), "{order:?}");
+            for peer in 1..=3 {
+                let sent = c.2.iter().rev().filter(|(p, _)| *p == peer).find_map(|(_, b)| match proto::decode(b) {
+                    Ok(ToClient::Lobby(l)) => Some(l.players.iter().map(|p| p.link).collect::<Vec<_>>()),
+                    _ => None,
+                });
+                assert_eq!(sent.as_deref(), Some(&want[..]), "{order:?} seat {peer}");
+            }
+        }
     }
 
     #[test]

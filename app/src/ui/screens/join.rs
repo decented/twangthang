@@ -181,7 +181,7 @@ fn rejected(r: &RejectReason) -> String {
     match r {
         RejectReason::Full => "Room full. Ask the host to make space, or start your own game.".into(),
         RejectReason::InProgress => "That game has already started. Wait for the next round.".into(),
-        RejectReason::Version => "The host is running a different version of the game. Both of you need the latest version.".into(),
+        RejectReason::Version => "This room is on a different version of the game. Update Twang Thang, and ask the others to update too.".into(),
         RejectReason::Unverified => REFUSED_TEXT.into(),
     }
 }
@@ -1038,18 +1038,27 @@ mod timeout_tests {
         assert_eq!(disconnected_text("left"), None);
     }
 
+    /// The joiner's own app may be the old one, so the text names it first.
+    #[test]
+    fn a_version_refusal_asks_everyone_to_update() {
+        assert_eq!(rejected(&RejectReason::Version), "This room is on a different version of the game. Update Twang Thang, and ask the others to update too.");
+    }
+
     /// A Keep that does not answer, or turns a joiner away, is never called a
     /// missing room code; the same words from a room code keep their text.
     #[test]
     fn a_keep_join_is_worded_for_a_keep() {
         let keep = Target::Keep(KeepInvite { host_key: [1; 32], secret: [2; 32] });
         let code = Target::Code("KWTQPM".into());
-        let no_answer = format!("{} [FindingHost]", twang_session::net::INVITE_NO_ANSWER);
-        let not_admitted = format!("{} [Handshake]", twang_session::net::INVITE_NOT_ADMITTED);
-        for why in [&no_answer, &not_admitted, &"Code not found (check the code) [FindingHost]".to_string()] {
+        use decented_net::{FailReason, JoinStage as Stage};
+        use twang_session::net::join_failure_text;
+        let no_answer = join_failure_text(&FailReason::NoAnswer, Stage::FindingHost, true);
+        let not_admitted = join_failure_text(&FailReason::NotAdmitted, Stage::Handshake, true);
+        let no_code = join_failure_text(&FailReason::NoAnswer, Stage::FindingHost, false);
+        for why in [&no_answer, &not_admitted, &no_code] {
             assert_eq!(failure_text(Some(&keep), why, || false), keeps::UNREACHABLE, "{why}");
         }
-        assert!(failure_text(Some(&code), "Code not found [FindingHost]", || false).starts_with("Code not found"));
+        assert_eq!(failure_text(Some(&code), &no_code, || false), "No game answered that code. Check the code and that the room is still open.");
         // Turned away or dropped before a seat: the same as not being there. A confirm timeout is not.
         assert_eq!(disconnected_for(Some(&keep), "Kicked").as_deref(), Some(keeps::UNREACHABLE));
         assert_eq!(disconnected_for(Some(&keep), "Remote(7)").as_deref(), Some(keeps::UNREACHABLE));

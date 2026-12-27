@@ -33,7 +33,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use decented_signet::{PersonaInfo, PlayedWithBook};
-use nostr::{Keys, PublicKey};
+use decented_net::Keys;
+use nostr::PublicKey;
 use twang_core::{Difficulty, Slot, Tunables, Vec2};
 use twang_session::host::MAX_PLAYERS;
 use twang_session::presence::signer_from_keys;
@@ -1196,8 +1197,8 @@ impl Drop for OnlineMatch {
 /// persona (demo lobbies show real verified marks, checked like any other).
 fn demo_persona() -> (Keys, PeerPersona) {
     let runtime = Keys::generate();
-    let persona = Keys::generate();
-    let unsigned = decented_signet::attestation::unsigned_attestation(APP_ID, &persona.public_key(), &runtime.public_key(), unix_now());
+    let persona = nostr::Keys::generate();
+    let unsigned = decented_signet::attestation::unsigned_attestation(APP_ID, &persona.public_key(), &PublicKey::from_byte_array(runtime.public_key().to_bytes()), unix_now());
     let attestation = unsigned.sign_with_keys(&persona).ok().and_then(|ev| serde_json::to_string(&ev).ok());
     let peer = PeerPersona { pubkey: runtime.public_key().to_bytes(), attestation, inbox_relays: vec![DEMO_INBOX_RELAY.to_string()] };
     (runtime, peer)
@@ -1295,8 +1296,8 @@ pub(crate) mod testkit {
         let clock = Clock::Manual(Arc::new(AtomicU64::new(1)));
         let hub = LoopbackHub::new(clock.loop_clock(), 1);
         let mut fake_host = hub.host();
-        let (host_rt, host_persona, viewer) = (Keys::generate(), Keys::generate(), Keys::generate());
-        let host_att = attest(&host_persona, &host_rt.public_key(), unix_now());
+        let (host_rt, host_persona, viewer) = (Keys::generate(), nostr::Keys::generate(), Keys::generate());
+        let host_att = attest(&host_persona, &PublicKey::from_byte_array(host_rt.public_key().to_bytes()), unix_now());
         let ident = HostIdentity {
             name: "Host".into(),
             pubkey: host_rt.public_key().to_hex(),
@@ -1536,8 +1537,8 @@ mod tests {
     /// `shown_name` and `shown_relays` for him. `sam_signs`: his presence signature is relayed too.
     fn room(shown_name: &str, shown_relays: &[&str], sam_signs: bool) -> Room {
         let mut h = hostile_join(2);
-        let (sam, sam_rt) = (Keys::generate(), Keys::generate());
-        let sam_att = attest(&sam, &sam_rt.public_key(), unix_now());
+        let (sam, sam_rt) = (nostr::Keys::generate(), Keys::generate());
+        let sam_att = attest(&sam, &PublicKey::from_byte_array(sam_rt.public_key().to_bytes()), unix_now());
         let host_pk = h.host_rt.public_key().to_bytes();
         let members = vec![
             Hostile::member(0, host_pk, [7; 32], "Host"),
@@ -1728,8 +1729,8 @@ mod tests {
         assert!(!r.m().seat(1).is_present());
         // The key changed: another persona on the slot.
         let mut r = room("Sam", &SAM_RELAYS, true);
-        let (other, other_rt) = (Keys::generate(), Keys::generate());
-        let att = attest(&other, &other_rt.public_key(), unix_now());
+        let (other, other_rt) = (nostr::Keys::generate(), Keys::generate());
+        let att = attest(&other, &PublicKey::from_byte_array(other_rt.public_key().to_bytes()), unix_now());
         r.queue(&[Hostile::persona(1, &other_rt, &att)]);
         r.m().step(18_000);
         assert_held(&mut r, "new key");

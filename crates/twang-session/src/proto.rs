@@ -40,7 +40,8 @@ use twang_core::{BallEntry, BallId, Exit, FieldSnapshot, Mode, Slot, Tunables, V
 /// (a Keep's return pass and a polite remove); an older v13 app drops both as undecodable.
 /// v14: a Bluetooth joiner gets the host's runtime key only in HostKey, after Accept
 /// (`ToClient::HostKey`, appended last).
-pub const PROTO_VERSION: u8 = 14;
+/// v15: `LinkKind::Relayed`, appended last (a player who came in through the host's relay).
+pub const PROTO_VERSION: u8 = 15;
 /// Largest encoded message, version byte included.
 pub const MAX_MSG: usize = 1024;
 /// Longest player name (characters).
@@ -432,7 +433,7 @@ pub struct LobbyPlayer {
     pub name: String,
     pub style: Style,
     pub ready: bool,
-    /// "lan", "direct" or "local".
+    /// How the player reached the host.
     pub link: LinkKind,
     pub rtt_ms: Option<u32>,
     /// The seat's handicap in tenths (5..=15, default 10).
@@ -450,6 +451,8 @@ pub enum LinkKind {
     /// A Bluetooth LE link (off-grid play). Appended last: the wire index of
     /// the older variants is unchanged.
     Bluetooth,
+    /// Through a relay the host advertises. Appended last (v15).
+    Relayed,
 }
 
 /// A joiner still on the "Join X's game?" screen: shown as "joining…", and
@@ -668,8 +671,15 @@ mod tests {
     }
 
     #[test]
+    fn link_kind_wire_indices_are_fixed_and_relayed_is_last() {
+        for (i, k) in [LinkKind::Local, LinkKind::Lan, LinkKind::Direct, LinkKind::Bluetooth, LinkKind::Relayed].iter().enumerate() {
+            assert_eq!(variant_index(k), i as u32, "{k:?}");
+        }
+    }
+
+    #[test]
     fn link_kind_bluetooth_round_trips_in_a_full_lobby_under_the_cap() {
-        for k in [LinkKind::Local, LinkKind::Lan, LinkKind::Direct, LinkKind::Bluetooth] {
+        for k in [LinkKind::Local, LinkKind::Lan, LinkKind::Direct, LinkKind::Bluetooth, LinkKind::Relayed] {
             let m = ToClient::Lobby(LobbyView {
                 room_name: "R".into(),
                 players: vec![LobbyPlayer { slot: 1, name: "A".into(), style: Style::two([255, 0, 128], [0, 255, 200]), ready: false, link: k, rtt_ms: None, handicap: 10, bot: false }],
@@ -769,10 +779,10 @@ mod tests {
     #[test]
     fn an_older_protocol_version_is_refused_at_the_version_byte() {
         // `LinkKind::Bluetooth` and split/fuse travel on the wire: old peers must be told "update", not misparse.
-        assert_eq!(PROTO_VERSION, 14);
+        assert_eq!(PROTO_VERSION, 15);
         let b = encode(&ToHost::Ready(true)).unwrap();
-        assert_eq!(b[0], 14);
-        for old in [4u8, 5, 6, 7, 8, 9, 10, 11, 12, 13] {
+        assert_eq!(b[0], 15);
+        for old in [4u8, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14] {
             let mut v = b.clone();
             v[0] = old;
             assert_eq!(decode::<ToHost>(&v), Err(WireError::Version(old)));
@@ -1132,8 +1142,8 @@ mod tests {
         assert!(encode(&state).unwrap().len() <= MAX_MSG);
     }
 
-    /// The index bincode gives a `ToClient` variant (the four bytes after the version byte).
-    fn variant_index(m: &ToClient) -> u32 {
+    /// The index bincode gives an enum variant (the four bytes after the version byte).
+    fn variant_index(m: &impl Serialize) -> u32 {
         let b = encode(m).unwrap();
         u32::from_le_bytes(b[1..5].try_into().unwrap())
     }
@@ -1160,8 +1170,8 @@ mod tests {
         assert_eq!(variant_index(&migration), 18);
         assert_eq!(variant_index(&pass), 19);
         assert_eq!(variant_index(&removed), 20);
-        // (v14 later bumped the version for `ToClient::HostKey`; these two kept their indices.)
-        assert_eq!(PROTO_VERSION, 14);
+        // (v14 and v15 later bumped the version for `ToClient::HostKey` and `LinkKind::Relayed`; these two kept their indices.)
+        assert_eq!(PROTO_VERSION, 15);
         // Both fit, with the name-length reason at its cap.
         assert!(encode(&pass).unwrap().len() < MAX_MSG);
         let long = ToClient::Removed { reason: "\u{1F600}".repeat(MAX_REMOVED_REASON_CHARS) };

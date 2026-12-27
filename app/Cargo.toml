@@ -18,15 +18,15 @@ path = "src/main.rs"
 [dependencies]
 twang-core = { path = "../crates/twang-core" }
 twang-session = { path = "../crates/twang-session" }
-decented-net = { package = "fray-net", git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23" }
-fray-keep = { git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23" }
-decented-relays = { package = "fray-relays", git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23" }
+decented-net = { package = "fray-net", git = "https://github.com/forgesworn/fray", rev = "3ff3beec2f053b65ee0fc564b6cc2718c4a9fbe3" }
+fray-keep = { git = "https://github.com/forgesworn/fray", rev = "3ff3beec2f053b65ee0fc564b6cc2718c4a9fbe3" }
+decented-relays = { package = "fray-relays", git = "https://github.com/forgesworn/fray", rev = "3ff3beec2f053b65ee0fc564b6cc2718c4a9fbe3" }
 decented-signet = { git = "https://github.com/forgesworn/signet-play", rev = "76e3ce3e299e13248166544cd35a111c64a1313a" }
 # The release half: the pinned-key release event, the Updater and the More games Catalog,
 # the Android installer, and the Java it calls (tools/build-apk.sh compiles that in).
 # Pinned by revision; build-apk.sh refuses a kit checkout at any other revision.
 nostr-release-kit = { git = "https://github.com/forgesworn/nostr-release-kit", rev = "abaa7156233f8a6951a7fe2a06f23956b5ee2050" }
-# Same pin as the transport / signet crates (types cross the boundary).
+# Same pin as Signet Play and the release kit. Fray uses its own key types.
 nostr = { version = "=0.44.8", features = ["nip44"] }
 # QR codes are drawn as egui rects: no image backend.
 qrcode = { version = "0.14", default-features = false }

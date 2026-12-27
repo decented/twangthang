@@ -1206,11 +1206,14 @@ mod review_regressions {
         .unwrap()
     }
     fn joined(id: u64) -> Event {
+        joined_via(id, LinkPath::Direct)
+    }
+    fn joined_via(id: u64, path: LinkPath) -> Event {
         Event::Joined(Player {
             id: PlayerId(id),
             identity: Some(legacy::public_key(id as u8)),
             metadata: PeerInfo {
-                path: LinkPath::Direct,
+                path,
                 rtt_ms: Some(12),
                 attestation: b"synthetic fixture".to_vec(),
                 inbox_relays: vec![],
@@ -1324,6 +1327,75 @@ mod review_regressions {
             checkpoint::checkpoint(&native).unwrap().1
         );
     }
+    fn hello(id: u64) -> crate::proto::ToHost {
+        crate::proto::ToHost::Hello {
+            name: format!("Guest {id}"),
+            style: crate::Style::palette(id as u8),
+            nonce: [id as u8; 32],
+        }
+    }
+
+    #[test]
+    fn a_relayed_seat_and_a_held_bluetooth_hello_survive_a_restore() {
+        use crate::proto::LinkKind;
+        let c = config();
+        let t = Time::at_tick(1, 100).unwrap();
+        for held in [false, true] {
+            let mut a = TwangAuthority::init(&c, 41).unwrap();
+            clock(&mut a, 1);
+            if held {
+                a.on_event(t, joined_via(2, LinkPath::Bluetooth)).unwrap();
+                send(&mut a, 1, 2, hello(2));
+            }
+            a.on_event(t, joined_via(1, LinkPath::Relayed)).unwrap();
+            send(&mut a, 1, 1, hello(1));
+            a.tick(t).unwrap();
+            let bytes = a.checkpoint().unwrap();
+            let mut restored = TwangAuthority::restore(&c, &bytes).unwrap();
+            assert_eq!(restored.checkpoint().unwrap(), bytes, "the same image again");
+            let links = |a: &TwangAuthority| a.host.lobby().players.iter().map(|p| p.link).collect::<Vec<_>>();
+            assert_eq!(links(&restored), [LinkKind::Relayed]);
+            assert_eq!(restored.host.pending.len(), usize::from(held));
+            if held {
+                // The held Hello is still good: the host's Accept seats the joiner.
+                let pending = &restored.host.lobby().pending[0];
+                assert!(pending.link == LinkKind::Bluetooth && pending.awaiting_accept);
+                clock(&mut restored, 2);
+                let t = Time::at_tick(2, 100).unwrap();
+                restored.on_event(t, Event::Control(Control::Accept(2).to_bytes().unwrap())).unwrap();
+                restored.tick(t).unwrap();
+                assert!(restored.host.pending.is_empty());
+                assert_eq!(links(&restored), [LinkKind::Relayed, LinkKind::Bluetooth]);
+            }
+        }
+    }
+
+    /// A match saved by an app on an older protocol is refused, not misread.
+    #[test]
+    fn a_checkpoint_from_an_older_protocol_is_refused() {
+        let c = config();
+        let mut a = TwangAuthority::init(&c, 41).unwrap();
+        let t = Time::at_tick(1, 100).unwrap();
+        clock(&mut a, 1);
+        a.on_event(t, joined(1)).unwrap();
+        send(&mut a, 1, 1, hello(1));
+        a.tick(t).unwrap();
+        let bytes = a.checkpoint().unwrap();
+        let with_protocol = |v: u8| {
+            let mut image: Image = options(MAX_CHECKPOINT_BYTES).deserialize(&bytes[MAGIC.len()..]).unwrap();
+            // The game image is its magic, a four-byte schema, then the protocol.
+            let at = checkpoint::MAGIC.len() + 4;
+            assert_eq!(image.game[at], crate::proto::PROTO_VERSION);
+            image.game[at] = v;
+            let mut out = MAGIC.to_vec();
+            out.extend(options(MAX_CHECKPOINT_BYTES).serialize(&image).unwrap());
+            out
+        };
+        assert!(TwangAuthority::restore(&c, &with_protocol(crate::proto::PROTO_VERSION)).is_ok());
+        let Err(refused) = TwangAuthority::restore(&c, &with_protocol(14)) else { panic!("a v14 checkpoint was restored") };
+        assert_eq!(refused.code, ErrorCode::InvalidCheckpoint);
+    }
+
     #[test]
     fn canonical_pending_metadata_cannot_bypass_join_invariants() {
         let c = config();

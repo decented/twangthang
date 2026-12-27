@@ -55,11 +55,11 @@ fn hex_of(bytes: &[u8]) -> String {
 /// accepts it). Returns the identity and the attestation JSON.
 fn synthetic_identity(dir: &std::path::Path) -> (Identity, String) {
     let runtime = Identity::load_or_create(dir).unwrap();
-    let persona = decented_net::Keys::generate();
+    let persona = nostr::Keys::generate();
     let event = decented_signet::attestation::unsigned_attestation(
         twang_session::net::APP_TAG,
         &persona.public_key(),
-        &runtime.pubkey(),
+        &nostr::PublicKey::from_byte_array(runtime.pubkey().to_bytes()),
         unix_now(),
     )
     .sign_with_keys(&persona)

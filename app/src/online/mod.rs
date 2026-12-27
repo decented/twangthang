@@ -276,11 +276,19 @@ pub fn bluetooth_room_name(advert: &BleAdvert) -> String {
     format!("Bluetooth game · room {}", advert.room_label())
 }
 
+// Signet Play 0.8 uses nostr 0.44, while Fray uses 0.45. Reuse the same
+// per-install runtime key without serialising it or touching the key file.
+fn signet_keys(identity: &Identity) -> nostr::Keys {
+    let key = nostr::SecretKey::from_slice(identity.keys().secret_key().as_secret_bytes())
+        .expect("a validated Fray runtime key");
+    nostr::Keys::new(key)
+}
+
 impl Online {
     /// Live services: real relays, the platform's OS hooks.
     pub fn new(data_dir: &Path, relays: Vec<String>, lan_port: u16, platform: Box<dyn Platform>) -> Online {
         let identity = load_identity(data_dir);
-        let signet = Signet::open(signet_config(data_dir, &relays), identity.keys().clone());
+        let signet = Signet::open(signet_config(data_dir, &relays), signet_keys(&identity));
         let user_relays = relays.clone();
         let mut o = Self::assemble(data_dir, identity, signet, None, relays, lan_port, platform);
         o.updates.set_user_relays(user_relays);
@@ -302,7 +310,7 @@ impl Online {
         cfg.fetch_timeout = std::time::Duration::from_millis(400);
         // The fake network has only its own relay: no real sign-in defaults.
         cfg.signin_relays = Vec::new();
-        let signet = Signet::with_connector(cfg, identity.keys().clone(), Arc::new(net.clone()));
+        let signet = Signet::with_connector(cfg, signet_keys(&identity), Arc::new(net.clone()));
         let mut o = Self::assemble(data_dir, identity, signet, Some(net.clone()), Vec::new(), decented_net::DEFAULT_LAN_PORT, platform);
         o.relays = decented_net::DEFAULT_RELAYS.iter().map(|s| s.to_string()).collect();
         // Nothing here reaches a real relay: a pool of its own keeps the dots deterministic.
@@ -517,12 +525,12 @@ impl Online {
     }
 
     pub fn runtime_pubkey(&self) -> PublicKey {
-        self.identity.pubkey()
+        PublicKey::from_byte_array(self.identity.pubkey().to_bytes())
     }
 
     /// The runtime keys: they sign the QUIC handshake and, in an online
     /// session, the seat-presence proof.
-    pub fn runtime_keys(&self) -> &nostr::Keys {
+    pub fn runtime_keys(&self) -> &decented_net::Keys {
         self.identity.keys()
     }
 
@@ -728,7 +736,7 @@ impl Online {
             }
         }
         self.identity = load_identity(&self.data_dir);
-        let keys = self.identity.keys().clone();
+        let keys = signet_keys(&self.identity);
         self.signet = match &self.fake_net {
             Some(net) => {
                 let mut cfg = signet_config(&self.data_dir, &self.signet.config().relays.clone());
@@ -923,7 +931,7 @@ impl Online {
         self.updates.set_user_relays(relays.clone());
         self.relays = relays;
         if self.fake_net.is_none() {
-            self.signet = Signet::open(signet_config(&self.data_dir, &self.relays), self.identity.keys().clone());
+            self.signet = Signet::open(signet_config(&self.data_dir, &self.relays), signet_keys(&self.identity));
             if self.signet.accepting_invites() {
                 self.start_inbox();
             }

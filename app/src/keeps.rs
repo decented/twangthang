@@ -162,7 +162,7 @@ pub fn invite_failure_text(why: &str) -> String {
     const LIKE_NOT_FOUND: [&str; 6] = [
         twang_session::net::INVITE_NO_ANSWER,
         twang_session::net::INVITE_NOT_ADMITTED,
-        "Code not found",
+        twang_session::net::CODE_NO_ANSWER,
         "The host didn't let you in.",
         "The host closed the game.",
         "Lost the connection to the host.",
@@ -397,8 +397,12 @@ mod tests {
 
     #[test]
     fn an_unreachable_keep_is_never_called_a_missing_code() {
+        use decented_net::{FailReason, JoinStage};
+        let failed = |reason, invite| twang_session::net::join_failure_text(&reason, JoinStage::FindingHost, invite);
+        let (no_code, no_keep) = (failed(FailReason::NoAnswer, false), failed(FailReason::NoAnswer, true));
         for why in [
-            "Code not found (check the code, or the host may have started).",
+            no_code.as_str(),
+            no_keep.as_str(),
             twang_session::net::INVITE_NO_ANSWER,
             twang_session::net::INVITE_NOT_ADMITTED,
             "The host didn't let you in.",
@@ -407,7 +411,7 @@ mod tests {
         ] {
             let text = invite_failure_text(why);
             assert_eq!(text, UNREACHABLE, "{why}");
-            assert!(!text.contains("Code not found"));
+            assert!(!text.to_lowercase().contains("code"));
         }
         // Reasons a Keep and a room share keep their own words.
         for own in [

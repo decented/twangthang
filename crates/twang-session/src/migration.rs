@@ -4686,14 +4686,15 @@ mod bot_runner_tests {
 /// `HostConfig` or `HostAuthority` fails this test. If the layout must change,
 /// bump `SCHEMA` instead of editing the golden. The one byte after the schema
 /// is `PROTO_VERSION` (a checkpoint only restores on its own protocol): it
-/// moved from 13 to 14 with `ToClient::HostKey`, and nothing else did.
+/// moved from 13 to 14 with `ToClient::HostKey` and to 15 with
+/// `LinkKind::Relayed`, and nothing else did.
 #[cfg(test)]
 mod checkpoint_layout_pin {
     use super::*;
     use crate::HostConfig;
 
     const GOLDEN: &str = concat!(
-        "7477616e672f617574686f726974792d636865636b706f696e742f763100000000010e993e090b891bc84954a9840692",
+        "7477616e672f617574686f726974792d636865636b706f696e742f763100000000010f993e090b891bc84954a9840692",
         "5f61086ff4df4d3522788601bce722927874190000000000000000000350696e3f800000400000003c0888893e8f5c29",
         "3d0f5c293e19999a3ca3d70a3f7ae1483ca3d70a3e0f5c293d4ccccd3f19999a3e99999a3f4ccccd3f851eb83e99999a",
         "3f4ccccd3f666666402666663df5c28f3e99999a3df5c28f3d75c28f3f8000003f4ccccd404ccccd3fe6666640800000",

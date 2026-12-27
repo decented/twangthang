@@ -1324,7 +1324,7 @@ fn without_a_signer_every_seat_is_unverified_and_the_match_still_plays() {
 
 #[test]
 fn a_v3_peer_gets_the_version_reject_and_a_v3_host_is_refused() {
-    assert_eq!(proto::PROTO_VERSION, 14);
+    assert_eq!(proto::PROTO_VERSION, 15);
     // v3 client -> v4 host: the old Hello (no nonce), version byte 3.
     let mut l = Lobby::new(true);
     let mut old = l.hub.connect(LoopbackConfig::PERFECT);

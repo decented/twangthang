@@ -70,17 +70,33 @@ pub fn join_invite_with_relay(
 }
 
 /// What a Keep that does not answer an invite join, or turns it away, means
-/// to the player. Fray words those for a code join ("Code not found"); an
-/// invite has no code, and a revoked invite gets no answer at all.
+/// to the player. An invite has no code, and a revoked invite gets no answer
+/// at all, so these never speak of one.
 pub const INVITE_NO_ANSWER: &str = "The Keep didn't answer. The invite may have been revoked, or the Keep is offline.";
 pub const INVITE_NOT_ADMITTED: &str = "The Keep didn't let us in. The invite may have been revoked.";
+/// What a room code nobody answers means to the player.
+pub const CODE_NO_ANSWER: &str = "No game answered that code. Check the code and that the room is still open.";
 
-/// A failed join's text: the reason, then the stage in brackets. `invite`: the
-/// join was by invite, so the two reasons a revoked invite produces are worded
-/// for a Keep; every other reason, and every code join, keeps Fray's words.
+/// Whether a join by code or invite failed because no host answered it,
+/// a relay's refusal to carry the offer included. Fray reports that refusal
+/// only as `Network` text, so the one match on its words is here.
+fn nobody_answered(reason: &FailReason, stage: JoinStage) -> bool {
+    match reason {
+        FailReason::NoAnswer => true,
+        FailReason::Network(detail) => {
+            matches!(stage, JoinStage::FindingHost) && detail.starts_with("A relay rejected a join offer and no host answered.")
+        }
+        _ => false,
+    }
+}
+
+/// A failed join's text: the reason, then the stage in brackets. A join nobody
+/// answered is worded for what was dialled: a Keep (`invite`) or a room code.
+/// A Keep that turns an invite away is worded for a Keep too; every other
+/// reason keeps Fray's words.
 pub fn join_failure_text(reason: &FailReason, stage: JoinStage, invite: bool) -> String {
     match reason {
-        FailReason::NoAnswer if invite => format!("{INVITE_NO_ANSWER} [{stage:?}]"),
+        _ if nobody_answered(reason, stage) => format!("{} [{stage:?}]", if invite { INVITE_NO_ANSWER } else { CODE_NO_ANSWER }),
         FailReason::NotAdmitted if invite => format!("{INVITE_NOT_ADMITTED} [{stage:?}]"),
         _ => format!("{reason} [{stage:?}]"),
     }
@@ -114,7 +130,7 @@ pub struct JoinInfo {
 /// key the link proved, at unix time `now`; `None` if it does not verify.
 fn verified_persona_key(link: &PeerPersona, now: u64) -> Option<[u8; 32]> {
     let json = link.attestation.as_deref()?;
-    let runtime = decented_net::PublicKey::from_slice(&link.pubkey).ok()?;
+    let runtime = nostr::PublicKey::from_byte_array(link.pubkey);
     let info = decented_signet::verify_attestation(APP_TAG, json.as_bytes(), &runtime, now).ok()?;
     Some(info.persona.to_bytes())
 }
@@ -150,9 +166,9 @@ impl QuicHost {
     }
 
     /// Put a gate in front of admission (see [`AdmissionGate`]). The Keep uses
-    /// it to apply its invite rules; the app does not set one. With a gate,
-    /// frames and leaves of a peer the gate refused are dropped here; without
-    /// one nothing changes.
+    /// it to apply its invite rules; the app does not set one, and then every
+    /// peer is let in. Gate or not, frames and leaves of a peer the game never
+    /// saw join (one the gate refused, say) are dropped here.
     pub fn set_admission_gate(&mut self, gate: AdmissionGate) {
         self.gate = Some(gate);
     }
@@ -541,6 +557,15 @@ impl PinnedJoin {
     }
 }
 
+fn link_path(path: PathKind) -> LinkPath {
+    match path {
+        PathKind::Lan => LinkPath::Lan,
+        PathKind::Direct => LinkPath::Direct,
+        PathKind::Virtual => LinkPath::Bluetooth,
+        PathKind::Relayed => LinkPath::Relayed,
+    }
+}
+
 impl HostTransport for QuicHost {
     /// A virtual (Bluetooth) host with Fray's door key on signs every
     /// non-session welcome with its handle's one-time door key.
@@ -555,11 +580,7 @@ impl HostTransport for QuicHost {
                 HostEvent::Ready { .. } => self.ready = true,
                 HostEvent::Failed { reason } => self.failure = Some(reason),
                 HostEvent::PeerJoined { peer, path, pubkey, attestation, inbox_relays, admitted_by, .. } => {
-                    let path = match path {
-                        PathKind::Lan => LinkPath::Lan,
-                        PathKind::Direct => LinkPath::Direct,
-                        PathKind::Virtual => LinkPath::Bluetooth,
-                    };
+                    let path = link_path(path);
                     let persona = PeerPersona { pubkey: pubkey.to_bytes(), attestation, inbox_relays };
                     if let Some(gate) = self.gate.as_mut() {
                         let join = JoinInfo {
@@ -583,20 +604,20 @@ impl HostTransport for QuicHost {
                 HostEvent::PeerLeft { peer, reason } => {
                     let was_admitted = self.admitted.remove(&peer.0).is_some();
                     self.migration_peers.remove(&peer.0);
-                    if self.gate.is_some() && !was_admitted {
-                        continue; // the gate refused it: the game never saw it join
+                    if !was_admitted {
+                        continue; // the game never saw it join
                     }
                     log::info!("[session] {peer} left: {reason:?}");
                     return Some(HostNetEvent::Left { peer: peer.0 });
                 }
                 HostEvent::Reliable { peer, bytes } => {
-                    if self.gate.is_some() && !self.admitted.contains_key(&peer.0) {
+                    if !self.admitted.contains_key(&peer.0) {
                         continue;
                     }
                     return Some(HostNetEvent::Reliable { peer: peer.0, bytes: bytes.to_vec() })
                 }
                 HostEvent::Lossy { peer, bytes } => {
-                    if self.gate.is_some() && !self.admitted.contains_key(&peer.0) {
+                    if !self.admitted.contains_key(&peer.0) {
                         continue;
                     }
                     return Some(HostNetEvent::Lossy { peer: peer.0, bytes: bytes.to_vec() })
@@ -750,11 +771,7 @@ impl ClientTransport for QuicClient {
                 attestation,
                 inbox_relays,
             } => {
-                self.path = Some(match path {
-                    PathKind::Lan => LinkPath::Lan,
-                    PathKind::Direct => LinkPath::Direct,
-                    PathKind::Virtual => LinkPath::Bluetooth,
-                });
+                self.path = Some(link_path(path));
                 self.migration_host = Some(PeerPersona {
                     pubkey: host_pubkey.to_bytes(),
                     attestation: attestation.clone(),
@@ -809,6 +826,30 @@ impl ClientTransport for QuicClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_join_nobody_answered_is_worded_for_a_code_or_an_invite() {
+        // Fray builds this text only inside a join, so it is repeated here.
+        let detail = "A relay rejected a join offer and no host answered. Check that both peers use a relay that accepts Fray room-code events.";
+        for reason in [FailReason::NoAnswer, FailReason::Network(detail.into())] {
+            assert_eq!(join_failure_text(&reason, JoinStage::FindingHost, true), format!("{INVITE_NO_ANSWER} [FindingHost]"));
+            assert_eq!(join_failure_text(&reason, JoinStage::FindingHost, false), format!("{CODE_NO_ANSWER} [FindingHost]"));
+        }
+        // Any other network trouble, and the same words from a later stage, keep Fray's text.
+        for (reason, stage) in [(FailReason::Network("offline".into()), JoinStage::FindingHost), (FailReason::Network(detail.into()), JoinStage::Handshake)] {
+            for invite in [true, false] {
+                assert_eq!(join_failure_text(&reason, stage, invite), format!("{reason} [{stage:?}]"));
+            }
+        }
+    }
+
+    #[test]
+    fn every_join_path_keeps_its_own_label() {
+        assert_eq!(link_path(PathKind::Lan), LinkPath::Lan);
+        assert_eq!(link_path(PathKind::Direct), LinkPath::Direct);
+        assert_eq!(link_path(PathKind::Virtual), LinkPath::Bluetooth);
+        assert_eq!(link_path(PathKind::Relayed), LinkPath::Relayed);
+    }
 
     /// The game's config bounds the lossy send queue, keeps the namespace and
     /// leaves the reliable budget at Fray's default; nearby-only keeps the bound.

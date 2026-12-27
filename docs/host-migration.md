@@ -652,9 +652,10 @@ player application, process kill or recovery timing.
 
 ## Player routes (protocol v13)
 
-`PROTO_VERSION` is 13: armed rooms carry player traffic on Fray player routes.
-A v12 client is refused with the existing `Reject { reason: Version }`, and a
-plain (non-migration) QUIC match still plays at v13.
+Since v13, armed rooms carry player traffic on Fray player routes.
+`PROTO_VERSION` is now 15. A client on any other version is refused with the
+existing `Reject { reason: Version }`, and a plain (non-migration) QUIC match
+still plays.
 
 Once a room is armed the arming runner detaches the ordinary remote links and
 pins the room (`QuicHost::pin_player_routes`): Fray then admits only links that
@@ -666,7 +667,7 @@ connection for `LivePrimary`. Before framing is claimed it reruns the game's
 admission on the actual Identify metadata and refuses the original host's own
 key. Every frame is capped at 1024 bytes, the peer's admission is rechecked,
 only signed player controls are accepted, and an intent or view must decode as
-a v13 `ToHost` before it reaches the `PlayerQueue`. Outputs leave only through
+a current-version `ToHost` before it reaches the `PlayerQueue`. Outputs leave only through
 `publish`, for the just-adopted receipt, as verified `CertifiedOutput`s;
 `HostAuthority` never sends on these connections. A stale or forged record is
 refused before anything is held or sent, and the route stays live. The caller

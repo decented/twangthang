@@ -357,7 +357,7 @@ impl LobbyScreen {
         let guests: Vec<_> = m.lobby().map(|l| l.players.into_iter().filter(|p| !p.bot && p.slot != me).collect()).unwrap_or_default();
         if !guests.is_empty() {
             lines.push(migration::REJOIN.to_string());
-            let away: Vec<String> = guests.iter().filter(|p| p.link == LinkKind::Direct).map(|p| p.name.clone()).collect();
+            let away: Vec<String> = guests.iter().filter(|p| matches!(p.link, LinkKind::Direct | LinkKind::Relayed)).map(|p| p.name.clone()).collect();
             if !away.is_empty() {
                 lines.push(migration::not_on_wifi(&away));
             }
@@ -1174,12 +1174,16 @@ pub fn seat_geometry(p: &egui::Painter, r: egui::Rect, k: SeatKind) -> SeatGeo {
     }
     let label_right = rx;
     let label_w = text_w(link_label(k.link), theme::ui_bold(11.0)).max(ms_w);
-    rx -= label_w + 10.0;
+    // On a narrow host screen RELAYED shares this row with READY and
+    // the kick button. Keep room for the name without shrinking the controls.
+    let narrow = widgets::narrow(r.width() + 32.0);
+    let gap = if narrow && k.link == LinkKind::Relayed { 6.0 } else { 10.0 };
+    rx -= label_w + gap;
     let mut ready = None;
     // My own READY is the big button under the list: no pill on my own seat (it is
     // the row that needs the room, for -/+).
     if k.ready && !k.me && k.link != LinkKind::Local {
-        let pw = if widgets::narrow(r.width() + 32.0) { 46.0 } else { 54.0 };
+        let pw = if narrow { 46.0 } else { 54.0 };
         ready = Some(egui::Rect::from_center_size(Pos2::new(rx - pw * 0.5, cy), egui::vec2(pw, 22.0)));
         rx -= pw + 6.0;
     }
@@ -1243,6 +1247,7 @@ fn link_label(k: LinkKind) -> &'static str {
         LinkKind::Local => "HOST",
         LinkKind::Lan => "LAN",
         LinkKind::Direct => "DIRECT",
+        LinkKind::Relayed => "RELAYED",
         LinkKind::Bluetooth => "BT",
     }
 }
@@ -1831,6 +1836,7 @@ impl Screen for LobbyScreen {
                 let via = match pend.link {
                     LinkKind::Lan => "Confirming · same Wi-Fi",
                     LinkKind::Bluetooth => "Confirming · Bluetooth",
+                    LinkKind::Relayed => "Confirming · via relay",
                     _ => "Confirming · via the internet",
                 };
                 p.text(Pos2::new(r.min.x + 50.0, r.center().y + 10.0), Align2::LEFT_CENTER, via, theme::body(11.5), theme::TEXT_FAINT);
@@ -2467,7 +2473,7 @@ mod presence_tests {
         lobby: LobbyScreen,
         h: Harness,
         sam: Keys,
-        sam_rt: Keys,
+        sam_rt: decented_net::Keys,
         members: Vec<EpochMember>,
         host: Hostile,
     }
@@ -2477,8 +2483,8 @@ mod presence_tests {
     /// its own seat honestly. Sam is one of the viewer's Kin.
     fn ghost_lobby() -> Ghost {
         let mut host = hostile_join(2);
-        let (sam, sam_rt) = (Keys::generate(), Keys::generate());
-        let sam_att = attest(&sam, &sam_rt.public_key(), crate::online::persona::unix_now());
+        let (sam, sam_rt) = (Keys::generate(), decented_net::Keys::generate());
+        let sam_att = attest(&sam, &nostr::PublicKey::from_byte_array(sam_rt.public_key().to_bytes()), crate::online::persona::unix_now());
         let members = vec![
             Hostile::member(0, host.host_rt.public_key().to_bytes(), [7; 32], "Host"),
             Hostile::member(1, sam_rt.public_key().to_bytes(), [8; 32], "Sam"),
@@ -2571,7 +2577,7 @@ mod presence_tests {
     fn a_ghost_seat_shows_no_persona_and_matches_no_contact() {
         let mut g = ghost_lobby();
         // Sam is one of my invited contacts: a ghost must not turn that into "joined".
-        let info = decented_signet::PersonaInfo { persona: g.sam.public_key(), runtime: g.sam_rt.public_key(), valid_from: 0, valid_until: u64::MAX };
+        let info = decented_signet::PersonaInfo { persona: g.sam.public_key(), runtime: nostr::PublicKey::from_byte_array(g.sam_rt.public_key().to_bytes()), valid_from: 0, valid_until: u64::MAX };
         g.lobby.panel.mark_invited(info.persona);
         frames(&mut g.lobby, &mut g.h, 6.5);
         let sam = row(&g.lobby, "Sam");

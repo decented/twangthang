@@ -722,7 +722,7 @@ fn a_joiners_own_seat_row_keeps_room_for_the_name_at_phone_widths() {
     let p = ctx.layer_painter(egui::LayerId::background());
     for w in [320.0f32, 360.0, 412.0] {
         let r = egui::Rect::from_min_size(egui::pos2(16.0, 300.0), egui::vec2(w - 32.0, 48.0));
-        for (link, ready, rtt) in [(LinkKind::Direct, true, Some(999)), (LinkKind::Lan, true, Some(12)), (LinkKind::Direct, false, None), (LinkKind::Bluetooth, true, Some(250))] {
+        for (link, ready, rtt) in [(LinkKind::Relayed, true, Some(999)), (LinkKind::Direct, true, Some(999)), (LinkKind::Lan, true, Some(12)), (LinkKind::Direct, false, None), (LinkKind::Bluetooth, true, Some(250))] {
             let g = seat_geometry(&p, r, SeatKind { me: true, host: false, link, ready, rtt_ms: rtt });
             let at = format!("{w} dp {link:?} ready {ready} rtt {rtt:?}");
             let (minus, plus) = g.stepper.expect("-/+");
@@ -736,7 +736,7 @@ fn a_joiners_own_seat_row_keeps_room_for_the_name_at_phone_widths() {
             assert!(room >= 60.0, "{at}: only {room:.0} left for the name, its mark and the handicap");
         }
         // Another seat, READY, seen by the host (with its kick button): the tightest of those.
-        for (host, link, rtt) in [(true, LinkKind::Direct, Some(999)), (false, LinkKind::Direct, Some(999)), (true, LinkKind::Bluetooth, Some(250))] {
+        for (host, link, rtt) in [(true, LinkKind::Relayed, Some(999)), (true, LinkKind::Direct, Some(999)), (false, LinkKind::Direct, Some(999)), (true, LinkKind::Bluetooth, Some(250))] {
             let g = seat_geometry(&p, r, SeatKind { me: false, host, link, ready: true, rtt_ms: rtt });
             let at = format!("{w} dp other seat, host view {host}, {link:?}");
             let rd = g.ready.expect("READY pill");

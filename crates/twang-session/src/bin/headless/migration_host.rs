@@ -145,7 +145,7 @@ fn admit(
     if standby != Standby::Any || key == own {
         return Ok(());
     }
-    let runtime = decented_net::PublicKey::from_slice(&key).map_err(|e| e.to_string())?;
+    let runtime = nostr::PublicKey::from_byte_array(key);
     decented_signet::attestation::verify_attestation(
         twang_session::net::APP_TAG,
         attestation,
@@ -185,7 +185,7 @@ fn beacon_port(explicit: Option<u16>) -> Result<u16, String> {
 fn host_identity(dir: &std::path::Path, test_identity: bool) -> Result<Identity, String> {
     if test_identity {
         let runtime = Identity::load_or_create(dir).map_err(|e| format!("identity: {e}"))?;
-        let persona = decented_net::Keys::generate();
+        let persona = nostr::Keys::generate();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|e| e.to_string())?
@@ -193,7 +193,7 @@ fn host_identity(dir: &std::path::Path, test_identity: bool) -> Result<Identity,
         let event = decented_signet::attestation::unsigned_attestation(
             twang_session::net::APP_TAG,
             &persona.public_key(),
-            &runtime.pubkey(),
+            &nostr::PublicKey::from_byte_array(runtime.pubkey().to_bytes()),
             now,
         )
         .sign_with_keys(&persona)
@@ -870,7 +870,7 @@ mod tests {
         decented_signet::attestation::verify_attestation(
             twang_session::net::APP_TAG,
             identity.attestation().expect("an attestation"),
-            &identity.pubkey(),
+            &nostr::PublicKey::from_byte_array(identity.pubkey().to_bytes()),
             now,
         )
         .expect("the minted attestation verifies");
