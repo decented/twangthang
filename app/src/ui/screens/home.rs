@@ -3,11 +3,12 @@
 //!
 //! Every button goes through [`HomeScreen::act`]. PLAY SOLO opens the Solo hub
 //! (Climb, Endless, Training, Quick match); PLAY FRIENDS opens the Friends hub
-//! (Host / Join / Nearby / Contacts). Host / Join / Nearby need a
+//! (Host / Join / Nearby / Contacts). Host and Join (by code) need a
 //! My Signet persona: signed out, they open sign-in first and continue after
-//! ([`gate`], shared with the Friends hub).
+//! ([`gate`], shared with the Friends hub). Nearby needs nothing.
 //! Pending invites show as a banner ("Alex invited you — Join?").
-//! First launch opens the welcome / sign-in screen. An invite link the app
+//! First launch goes on to the card that offers How to play, once; nothing
+//! there asks for sign-in. An invite link the app
 //! was opened with (or found on the clipboard at first launch) is offered by
 //! the engine on any screen ("Join invite ABCDEF?"); [`open_link`] is what
 //! "Join" does. System Back on Home quits the app.
@@ -145,7 +146,7 @@ impl HomeScreen {
             HomeAction::Practice => Transition::To(Box::new(PracticeSetupScreen::new())),
             HomeAction::Host => self.gate(After::Host, ctx).unwrap_or_else(|| LobbyScreen::host(ctx)),
             HomeAction::Join => self.gate(After::Join, ctx).unwrap_or_else(|| Transition::To(Box::new(JoinScreen::new()))),
-            HomeAction::Nearby => self.gate(After::Nearby, ctx).unwrap_or_else(|| Transition::To(Box::new(NearbyScreen::new()))),
+            HomeAction::Nearby => Transition::To(Box::new(NearbyScreen::new())),
             HomeAction::HowToPlay => Transition::To(Box::new(AcademyScreen::from_home())),
             HomeAction::MoreGames => Transition::To(Box::new(MoreGamesScreen::new(GamesReturn::Home))),
             HomeAction::Settings => Transition::To(Box::new(SettingsScreen::new())),
@@ -181,11 +182,14 @@ impl HomeScreen {
         }
     }
 
-    /// First frame: first launch → welcome.
+    /// First frame. A first launch (`onboarded` is the only memory of it, set
+    /// and saved here, before the card) → the How to play card, once.
     fn on_enter(&mut self, ctx: &mut Ctx) -> Transition {
         ctx.online.refresh_contacts_if_stale();
         if !ctx.profile.onboarded && !ctx.opts.screenshot.is_some() {
-            return Transition::To(Box::new(SignInScreen::welcome(After::Home)));
+            ctx.profile.onboarded = true;
+            ctx.profile.save(ctx.data_dir);
+            return Transition::To(Box::new(AcademyScreen::offer()));
         }
         Transition::None
     }

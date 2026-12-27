@@ -11,7 +11,7 @@ use decented_net::relay::FakeRelayHub;
 use decented_net::{Identity, Listener, ListenerConfig, NetConfig, RoomInfo};
 use twang_core::Difficulty;
 use twang_session::net::{self, Admission, AdmissionGate, InviteId, JoinInfo, QuicClient, QuicHost};
-use twang_session::transport::{HostNetEvent, PeerKey};
+use twang_session::transport::{HostNetEvent, LinkPath, PeerKey};
 use twang_session::*;
 
 const FRAME_MS: u64 = 10;
@@ -125,6 +125,11 @@ struct Rig {
 impl Rig {
     /// A Keep's room on a fresh listener: a host with no seat, a persona check, `gate` in front.
     fn new(auto_rematch: bool, gate: Option<AdmissionGate>) -> Rig {
+        Self::with(gate, HostConfig { auto_rematch, ..HostConfig::default() })
+    }
+
+    /// As [`Rig::new`], with the rest of the room's settings from `room`.
+    fn with(gate: Option<AdmissionGate>, room: HostConfig) -> Rig {
         let listener = Listener::bind(ListenerConfig { stun: Vec::new(), upnp: false, ..ListenerConfig::new() }).unwrap();
         let hub = FakeRelayHub::new();
         let keep = approved();
@@ -157,7 +162,7 @@ impl Rig {
         let lh = LoopbackHub::new(clock, 7);
         let host = HostAuthority::new_dedicated(
             Box::new(MuxHostTransport::new(lh.host(), Box::new(HostLink(quic.clone(), told.clone())))),
-            HostConfig { seed: Some(7), require_persona: Some(admission()), auto_rematch, ..HostConfig::default() },
+            HostConfig { seed: Some(7), require_persona: Some(admission()), ..room },
             keep.keys(),
         );
         let crew = BotCrew::new(lh, Difficulty::Normal, 7);
@@ -246,6 +251,42 @@ impl Rig {
     fn peer_of(&self, i: usize) -> PeerKey {
         self.host.peer_of_slot(self.clients[i].s.my_slot().unwrap()).unwrap()
     }
+}
+
+/// Real links: in a room that lets guests in, the LAN door takes someone with
+/// no attestation; a code or an invite from the same machine does not, though
+/// that joiner says it is on the LAN too.
+#[test]
+fn only_the_lan_door_lets_a_guest_in() {
+    let mut rig = Rig::with(None, HostConfig { nearby_guests: true, ..HostConfig::default() });
+    let invite_secret = secret(9);
+    rig.listener.add_invite(net::APP_TAG, invite_secret).unwrap();
+    rig.quic.lock().unwrap().handle().unwrap().set_invite_target(true).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+
+    let lan = rig.join_lan(Identity::ephemeral());
+    rig.seated(lan);
+    let slot = rig.clients[lan].s.my_slot().unwrap();
+    assert_eq!(rig.host.persona(slot).unwrap().attestation, None);
+
+    let by_code = rig.join_code(Identity::ephemeral());
+    let by_invite = rig.join_invite(Identity::ephemeral(), &invite_secret);
+    for i in [by_code, by_invite] {
+        assert!(
+            rig.run_until(20_000, |r| matches!(r.clients[i].s.phase(), ClientPhase::Rejected(_) | ClientPhase::Disconnected(_) | ClientPhase::Failed(_))),
+            "client {i}: {:?}",
+            rig.clients[i].s.phase()
+        );
+        assert!(rig.clients[i].s.my_slot().is_none());
+    }
+    assert_eq!(rig.host.player_count(), 1);
+    // Signed in, the code still works.
+    let signed_in = rig.join_code(approved());
+    rig.seated(signed_in);
+    let told = rig.told.lock().unwrap();
+    let joins: Vec<(LinkPath, bool)> = told.iter().filter_map(|e| if let HostNetEvent::Joined { path, nearby, .. } = e { Some((*path, *nearby)) } else { None }).collect();
+    assert_eq!(joins.iter().map(|j| j.1).collect::<Vec<_>>(), [true, false, false, false], "{joins:?}");
+    assert!(joins[1..].iter().any(|j| j.0 == LinkPath::Lan), "one of them claimed the LAN: {joins:?}");
 }
 
 const MAX: usize = twang_session::host::MAX_PLAYERS;

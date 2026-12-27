@@ -1054,6 +1054,104 @@ fn nearby_shows_the_vpn_notice_inside_the_screen_at_320_360_and_412_dp() {
     }
 }
 
+/// The phones a nearby screen is checked on, short ones included.
+const NEARBY_PHONES: [(f32, f32, f32); 5] = [(320.0, 568.0, 2.0), (320.0, 640.0, 2.0), (360.0, 640.0, 3.0), (360.0, 800.0, 3.0), (412.0, 915.0, 2.625)];
+
+fn show(p: &mut shot::Prepared, s: impl super::screens::Screen + 'static) {
+    p.engine.router.apply(super::screens::Transition::To(Box::new(s)));
+}
+
+/// Nearby for a signed-out player: the name field, the games, the Bluetooth
+/// card, "Host a nearby game" and "Join with a code instead" all fit and stay
+/// clear of each other, on short phones too.
+#[test]
+fn nearby_with_its_name_field_and_host_button_fits_320_360_and_412_dp() {
+    let mut problems = Vec::new();
+    for (w, h, ppp) in NEARBY_PHONES {
+        for scene in [ShotScene::Nearby, ShotScene::NearbyEmpty, ShotScene::NearbyBt, ShotScene::NearbyBtPermission] {
+            for empty in [false, true] {
+                let r = render_staged(scene, w, h, ppp, 1.0, |p| {
+                    assert!(p.engine.online.plays_as_guest(), "{scene:?} is staged signed out");
+                    p.engine.profile.name = crate::platform::data_dir::Profile::default().name;
+                    if empty && scene == ShotScene::NearbyBtPermission {
+                        show(p, super::screens::nearby::NearbyScreen::with_rooms(Vec::new()).with_ble(Vec::new(), crate::platform::ble::BleState::NeedsPermission));
+                    }
+                });
+                check_rendered(&r, scene, w, &mut problems);
+                for label in ["Host a nearby game", "Join with a code instead"] {
+                    let b = r.boxed.iter().find(|(l, ..)| l == label).unwrap_or_else(|| panic!("{scene:?} at {w}x{h}: no {label:?}"));
+                    assert!(b.1.max.y <= h, "{scene:?} at {w}x{h}: {label:?} {:?}", b.1);
+                }
+                assert!(r.texts.iter().any(|t| t.s.starts_with("Your name")), "{scene:?} at {w}x{h}: no name field");
+                if !matches!(scene, ShotScene::NearbyEmpty) && !(empty && scene == ShotScene::NearbyBtPermission) {
+                    let join = r.boxed.iter().find(|(l, ..)| l == "Join").unwrap_or_else(|| panic!("{scene:?} at {w}x{h}: no row to join"));
+                    assert!(join.1.height() >= 30.0, "{scene:?} at {w}x{h}: the first game is cut off: {:?}", join.1);
+                }
+            }
+        }
+    }
+    assert!(problems.is_empty(), "layout problems:\n{}", problems.join("\n"));
+}
+
+/// A nearby-only lobby hosted signed out: the quiet line under the card's
+/// wording, "not signed in" on each seat, no code and no warning.
+#[test]
+fn a_signed_out_nearby_lobby_fits_320_360_and_412_dp() {
+    use super::screens::lobby::{LobbyScreen, NEARBY_SIGNED_OUT, NOT_SIGNED_IN};
+    let mut problems = Vec::new();
+    for (w, h, ppp) in [(320.0, 640.0, 2.0), (360.0, 740.0, 2.0), (412.0, 915.0, 2.625)] {
+        // JoinKeypad: any scene staged signed out.
+        let r = render_staged(ShotScene::JoinKeypad, w, h, ppp, 1.0, |p| {
+            assert!(!p.engine.online.signed_in());
+            let m = crate::online::session::OnlineMatch::demo_signed_out_lobby("Bartholomew1", &[("Wilhelmina22", 1), ("Jo", 3)]);
+            show(p, LobbyScreen::with(m).with_demo_nearby());
+        });
+        check_rendered(&r, ShotScene::LobbyNearby, w, &mut problems);
+        let at = format!("at {w}x{h}: {:?}", r.texts.iter().map(|t| &t.s).collect::<Vec<_>>());
+        assert!(r.texts.iter().any(|t| t.s == NEARBY_SIGNED_OUT), "{at}");
+        assert!(r.texts.iter().filter(|t| t.s == NOT_SIGNED_IN).count() >= 2, "{at}");
+        assert!(!r.texts.iter().any(|t| t.s.contains("unverified") || t.s.contains("ROOM CODE")), "{at}");
+    }
+    assert!(problems.is_empty(), "layout problems:\n{}", problems.join("\n"));
+}
+
+/// The question before joining a host who is not signed in, and sign-in with
+/// the way past it that Host and Join offer.
+#[test]
+fn the_guest_host_question_and_the_sign_in_way_past_fit_320_360_and_412_dp() {
+    use super::screens::join::JoinScreen;
+    use super::screens::signin::{After, SignInScreen, WITHOUT_SIGN_IN};
+    let mut problems = Vec::new();
+    for (w, h, ppp) in NEARBY_PHONES {
+        let r = render_staged(ShotScene::JoinKeypad, w, h, ppp, 1.0, |p| show(p, JoinScreen::demo_confirm_guest("Bartholomew1")));
+        // (That card, like every join question, is laid out for 640 dp and up.)
+        if h >= 640.0 {
+            check_rendered(&r, ShotScene::ConfirmHost, w, &mut problems);
+        }
+        assert!(r.texts.iter().any(|t| t.s.eq_ignore_ascii_case("not signed in")));
+        for (then, skip) in [(After::Host, "Play nearby without signing in"), (After::Join, "Play nearby without signing in"), (After::Home, "Not now")] {
+            let r = render_staged(ShotScene::JoinKeypad, w, h, ppp, 1.0, |p| show(p, SignInScreen::welcome(then.clone())));
+            check_rendered(&r, ShotScene::SignIn, w, &mut problems);
+            assert!(r.texts.iter().any(|t| t.s == WITHOUT_SIGN_IN), "{then:?} at {w}x{h}");
+            assert!(r.boxed.iter().any(|(l, ..)| l == skip), "{then:?} at {w}x{h}");
+        }
+    }
+    assert!(problems.is_empty(), "layout problems:\n{}", problems.join("\n"));
+}
+
+/// Settings signed out: the PROFILE card holds the name nearby players see and
+/// the colour, so a new player finds both without signing in.
+#[test]
+fn signed_out_settings_show_the_name_and_colour_at_320_360_and_412_dp() {
+    let mut problems = Vec::new();
+    for (w, h, ppp) in [(320.0, 640.0, 2.0), (360.0, 800.0, 3.0), (412.0, 915.0, 2.625)] {
+        let r = render_staged(ShotScene::SettingsSignedOut, w, h, ppp, 1.0, |p| p.engine.profile.name = crate::platform::data_dir::Profile::default().name);
+        check_rendered(&r, ShotScene::SettingsSignedOut, w, &mut problems);
+        assert!(r.texts.iter().any(|t| t.s.starts_with("Your name")), "at {w}: {:?}", r.texts.iter().map(|t| &t.s).collect::<Vec<_>>());
+    }
+    assert!(problems.is_empty(), "layout problems:\n{}", problems.join("\n"));
+}
+
 /// The Climb's map, its level cards, its intro card and the challenge screens fit a 320 dp
 /// phone as well as the others.
 #[test]

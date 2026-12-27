@@ -269,6 +269,14 @@ fn migration_clock() -> LoopClock {
         self.connect_via(cfg, persona, LinkPath::Local)
     }
 
+    /// The host player's own seat in the room its phone hosts: as
+    /// [`LoopbackHub::connect_as`], and marked `nearby` (it is this very
+    /// phone), so a host who is not signed in can sit in a room that takes
+    /// guests ([`crate::HostConfig::nearby_guests`]).
+    pub fn connect_own(&self, cfg: LoopbackConfig, persona: Option<PeerPersona>) -> LoopbackClient {
+        self.connect_marked(cfg, persona, LinkPath::Local, true)
+    }
+
     /// A bot's link: the host seats it as a bot (no persona, always ready).
     pub fn connect_bot(&self, cfg: LoopbackConfig) -> LoopbackClient {
         self.connect_via(cfg, None, LinkPath::Bot)
@@ -276,7 +284,14 @@ fn migration_clock() -> LoopClock {
 
     /// As [`LoopbackHub::connect_as`], with the host told the link came over
     /// `path` (a test standing in for a Bluetooth joiner at the Accept gate).
+    /// Never marked `nearby`, whatever `path` says.
     pub fn connect_via(&self, cfg: LoopbackConfig, persona: Option<PeerPersona>, path: LinkPath) -> LoopbackClient {
+        self.connect_marked(cfg, persona, path, false)
+    }
+
+    /// As [`LoopbackHub::connect_via`], with the transport's own finding that
+    /// the peer is close by ([`HostNetEvent::Joined`]).
+    pub fn connect_marked(&self, cfg: LoopbackConfig, persona: Option<PeerPersona>, path: LinkPath, nearby: bool) -> LoopbackClient {
         let mut g = self.inner.lock().expect("hub");
         let peer = g.next_peer;
         g.next_peer = g
@@ -296,7 +311,7 @@ fn migration_clock() -> LoopClock {
             g.peers.get_mut(&peer).expect("just inserted").open = false;
         } else {
             let at = g.reliable_at(peer, true).expect("peer exists");
-            g.push_host(at, HostNetEvent::Joined { peer, path, persona });
+            g.push_host(at, HostNetEvent::Joined { peer, path, persona, nearby });
             let back = g.reliable_at(peer, false).expect("peer exists") + cfg.latency_ms as u64;
             g.push_client(peer, back, ClientNetEvent::Connected { host: None });
             if let Some(p) = g.peers.get_mut(&peer) {
@@ -498,7 +513,7 @@ impl MuxHostTransport {
 
 fn shift(ev: HostNetEvent) -> HostNetEvent {
     match ev {
-        HostNetEvent::Joined { peer, path, persona } => HostNetEvent::Joined { peer: peer + LOCAL_BASE, path, persona },
+        HostNetEvent::Joined { peer, path, persona, nearby } => HostNetEvent::Joined { peer: peer + LOCAL_BASE, path, persona, nearby },
         HostNetEvent::Left { peer } => HostNetEvent::Left { peer: peer + LOCAL_BASE },
         HostNetEvent::Reliable { peer, bytes } => HostNetEvent::Reliable { peer: peer + LOCAL_BASE, bytes },
         HostNetEvent::Lossy { peer, bytes } => HostNetEvent::Lossy { peer: peer + LOCAL_BASE, bytes },
@@ -677,9 +692,9 @@ mod tests {
         let hub = LoopbackHub::new(clock, 1);
         let stray = LOCAL_BASE + 1;
         let events = [
-            HostNetEvent::Joined { peer: stray, path: LinkPath::Direct, persona: None },
+            HostNetEvent::Joined { peer: stray, path: LinkPath::Direct, persona: None, nearby: false },
             HostNetEvent::Reliable { peer: stray, bytes: vec![1] },
-            HostNetEvent::Joined { peer: 5, path: LinkPath::Direct, persona: None },
+            HostNetEvent::Joined { peer: 5, path: LinkPath::Direct, persona: None, nearby: false },
             HostNetEvent::Lossy { peer: stray, bytes: vec![2] },
             HostNetEvent::Reliable { peer: 5, bytes: vec![3] },
             HostNetEvent::Left { peer: stray },
@@ -690,7 +705,7 @@ mod tests {
         assert_eq!(
             got,
             [
-                HostNetEvent::Joined { peer: 5, path: LinkPath::Direct, persona: None },
+                HostNetEvent::Joined { peer: 5, path: LinkPath::Direct, persona: None, nearby: false },
                 HostNetEvent::Reliable { peer: 5, bytes: vec![3] },
             ]
         );

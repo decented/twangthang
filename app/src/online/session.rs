@@ -73,9 +73,14 @@ pub enum Seat {
     /// against contacts. Merely unproven: the attestation was not even looked at.
     Unproven,
     /// Proven present, but the attestation does not verify for the seat's
-    /// key (missing, expired, forged, for another key): the plain `Hello` name
+    /// key (expired, forged, for another key): the plain `Hello` name
     /// and an "unverified" mark; never matched against contacts.
     Unverified(String),
+    /// Proven present, and it presented no attestation: a guest, playing nearby
+    /// without signing in. The plain `Hello` name and a neutral "not signed
+    /// in"; no tick, no warning, never matched against contacts and never
+    /// recorded.
+    Guest,
     /// One of the host's bots: a bot name and a robot badge, no
     /// persona, no tick, no warning, never matched against contacts and never
     /// recorded. The host's say-so; it carries no identity, so it cannot lend one.
@@ -117,8 +122,10 @@ impl Clock {
 pub enum Who {
     /// The attestation verifies for the key the link proved.
     Verified(PersonaInfo),
-    /// It doesn't (or there is none): only the proven runtime key is known.
+    /// It doesn't: only the proven runtime key is known.
     Unverified { npub: String },
+    /// There is none: a guest, known only by the name it typed.
+    Guest,
 }
 
 /// One Bluetooth joiner waiting for Accept or Kick.
@@ -260,14 +267,18 @@ pub struct HostPersonas {
     pub own: Option<PeerPersona>,
     /// Refuse joiners whose attestation doesn't verify (real rooms).
     pub require: bool,
+    /// ...except people close by, over the LAN or Bluetooth door, who play as
+    /// guests (`HostConfig::nearby_guests`; rooms a phone hosts).
+    pub nearby_guests: bool,
 }
 
 impl OnlineMatch {
     /// Host a real room over the QUIC host: `own` is this install's runtime
     /// key and attestation, `keys` the runtime keys (they sign this seat's
-    /// presence); joiners without a valid attestation are refused.
+    /// presence); joiners without a valid attestation are refused, unless they
+    /// are close by (the LAN or Bluetooth door): those play as guests.
     pub fn host(link: HostLink, own: PeerPersona, keys: &Keys, room_name: &str, my_name: &str, style: Style, tunables: Tunables) -> OnlineMatch {
-        let personas = HostPersonas { own: Some(own), require: true };
+        let personas = HostPersonas { own: Some(own), require: true, nearby_guests: true };
         Self::host_on(Clock::Real(Instant::now()), Box::new(link.clone()), Some(link), personas, Some(keys), room_name, my_name, style, tunables)
     }
 
@@ -300,9 +311,10 @@ impl OnlineMatch {
             first_ball_to: None,
             // A phone host rematches on its own when everyone is ready.
             auto_rematch: true,
+            nearby_guests: personas.nearby_guests,
         };
         let mut host = HostAuthority::new(Box::new(mux), cfg);
-        let mut me = ClientSession::new(Box::new(hub.connect_as(LoopbackConfig::PERFECT, personas.own)), my_name, style);
+        let mut me = ClientSession::new(Box::new(hub.connect_own(LoopbackConfig::PERFECT, personas.own)), my_name, style);
         if let Some((attestation, relays)) = &own_link {
             // The host seat's name and relays are in its epoch entry too.
             me.set_own_inbox_relays(attestation.as_deref(), relays);
@@ -527,13 +539,31 @@ impl OnlineMatch {
         }
     }
 
+    /// A nearby lobby where nobody is signed in: names typed on each phone, no attestations.
+    pub fn demo_signed_out_lobby(my_name: &str, guests: &[(&str, u8)]) -> OnlineMatch {
+        let clock = Clock::Manual(Arc::new(AtomicU64::new(1)));
+        let demo = LoopbackHub::new(clock.loop_clock(), 77);
+        let remote = Box::new(DemoRemote { inner: demo.host() });
+        let (host_keys, host_persona) = signed_out(demo_persona());
+        let host_key = host_persona.pubkey;
+        let personas = HostPersonas { own: Some(host_persona), require: false, nearby_guests: false };
+        let mut m = Self::host_on(clock, remote, None, personas, Some(&host_keys), my_name, my_name, Style::palette(0), Tunables::default());
+        m.demo_host_key = Some(host_key);
+        for (i, (name, colour)) in guests.iter().enumerate() {
+            m.add_guest_as(&demo, DemoGuest { name, style: Style::palette(*colour), signs: true, handicap: 10 }, i, signed_out(demo_persona()));
+        }
+        m.run_for(PRESENCE_SETTLE_MS);
+        m._demo_hub = Some(demo);
+        m
+    }
+
     fn demo_lobby(my_name: &str, style: Style, guests: &[DemoGuest], pending: usize) -> OnlineMatch {
         let clock = Clock::Manual(Arc::new(AtomicU64::new(1)));
         let demo = LoopbackHub::new(clock.loop_clock(), 77);
         let remote = Box::new(DemoRemote { inner: demo.host() });
         let (host_keys, host_persona) = demo_persona();
         let host_key = host_persona.pubkey;
-        let personas = HostPersonas { own: Some(host_persona), require: false };
+        let personas = HostPersonas { own: Some(host_persona), require: false, nearby_guests: false };
         let mut m = Self::host_on(clock, remote, None, personas, Some(&host_keys), my_name, my_name, style, Tunables::default());
         m.demo_host_key = Some(host_key);
         for (i, g) in guests.iter().enumerate() {
@@ -553,7 +583,10 @@ impl OnlineMatch {
     /// A loopback guest with its own throwaway runtime key and genuine
     /// attestation. `signs: false` makes a seat that cannot prove presence.
     fn add_guest(&mut self, demo: &LoopbackHub, g: DemoGuest, i: usize) {
-        let (keys, persona) = demo_persona();
+        self.add_guest_as(demo, g, i, demo_persona());
+    }
+
+    fn add_guest_as(&mut self, demo: &LoopbackHub, g: DemoGuest, i: usize, (keys, persona): (Keys, PeerPersona)) {
         let link = demo.connect_as(LoopbackConfig { latency_ms: 10 + 15 * i as u32, jitter_ms: 2, lossy_loss: 0.0 }, Some(persona.clone()));
         let mut session = ClientSession::new(Box::new(link), g.name, g.style);
         session.set_handicap(g.handicap);
@@ -638,6 +671,7 @@ impl OnlineMatch {
             SeatPresenceState::Bot => Seat::Bot,
             SeatPresenceState::Checking => Seat::Checking,
             SeatPresenceState::Unverified => Seat::Unproven,
+            SeatPresenceState::Present if self.me().verified_persona(slot).is_some_and(|p| p.attestation.is_none()) => Seat::Guest,
             SeatPresenceState::Present => match self.book.status(slot) {
                 PeerStatus::Verified(info) => Seat::Present(info),
                 PeerStatus::Unverified(why) => Seat::Unverified(why),
@@ -660,6 +694,14 @@ impl OnlineMatch {
             return true;
         }
         false
+    }
+
+    /// Host: someone in the room (this player included) plays as a guest, with
+    /// no attestation. Such a room can't be protected: the switch to the
+    /// backup checks every person again.
+    pub fn has_guests(&self) -> bool {
+        let Some(host) = self.authority() else { return false };
+        host.lobby().players.iter().any(|p| !p.bot && host.persona(p.slot).is_none_or(|q| q.attestation.is_none()))
     }
 
     /// Personas of the other seats that are proven present and verified (not
@@ -873,6 +915,7 @@ impl OnlineMatch {
             .into_iter()
             .map(|r| {
                 let who = match r.persona.as_ref().and_then(|p| Some((PublicKey::from_slice(&p.pubkey).ok()?, p))) {
+                    Some((_, p)) if p.attestation.is_none() => Who::Guest,
                     Some((pk, p)) => match verify_peer(p.attestation.as_deref().map(str::as_bytes), &pk, unix_now()) {
                         PeerStatus::Verified(info) => Who::Verified(info),
                         PeerStatus::Unverified(_) => Who::Unverified { npub: short_npub(&pk) },
@@ -1204,6 +1247,11 @@ fn demo_persona() -> (Keys, PeerPersona) {
     (runtime, peer)
 }
 
+/// The same key with nothing that says who holds it.
+fn signed_out((runtime, peer): (Keys, PeerPersona)) -> (Keys, PeerPersona) {
+    (runtime, PeerPersona { attestation: None, inbox_relays: Vec::new(), ..peer })
+}
+
 /// Demo remote: a loopback host that reports LAN / Direct paths and
 /// plausible round-trip times, so a demo lobby looks like a real one.
 struct DemoRemote {
@@ -1213,8 +1261,8 @@ struct DemoRemote {
 impl HostTransport for DemoRemote {
     fn poll(&mut self) -> Option<HostNetEvent> {
         self.inner.poll().map(|ev| match ev {
-            HostNetEvent::Joined { peer, persona, .. } => {
-                HostNetEvent::Joined { peer, path: if peer.is_multiple_of(2) { LinkPath::Direct } else { LinkPath::Lan }, persona }
+            HostNetEvent::Joined { peer, persona, nearby, .. } => {
+                HostNetEvent::Joined { peer, path: if peer.is_multiple_of(2) { LinkPath::Direct } else { LinkPath::Lan }, persona, nearby }
             }
             other => other,
         })

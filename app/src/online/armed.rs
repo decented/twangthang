@@ -2542,6 +2542,7 @@ mod tests {
                 super::super::HostPersonas {
                     own: Some(own),
                     require: true,
+                    nearby_guests: true,
                 },
                 Some(host_id.keys()),
                 "Armed",

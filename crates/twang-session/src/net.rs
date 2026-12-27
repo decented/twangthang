@@ -566,6 +566,16 @@ fn link_path(path: PathKind) -> LinkPath {
     }
 }
 
+/// Whether an admission proves the peer is on this network
+/// ([`HostNetEvent::Joined`]'s `nearby`). Only the LAN door does: decented-net
+/// reports it when the joiner proved the LAN token from a local source
+/// address. A code or an invite works from anywhere, so those say nothing,
+/// whatever path the joiner claims. A Bluetooth host's peers are admitted as
+/// `Other` too: the owner of that host, which knows what it is, marks them.
+fn admitted_nearby(by: Admission) -> bool {
+    by == Admission::Lan
+}
+
 impl HostTransport for QuicHost {
     /// A virtual (Bluetooth) host with Fray's door key on signs every
     /// non-session welcome with its handle's one-time door key.
@@ -599,7 +609,7 @@ impl HostTransport for QuicHost {
                     }
                     self.admitted.insert(peer.0, admitted_by);
                     self.migration_peers.insert(peer.0, persona.clone());
-                    return Some(HostNetEvent::Joined { peer: peer.0, path, persona: Some(persona) });
+                    return Some(HostNetEvent::Joined { peer: peer.0, path, persona: Some(persona), nearby: admitted_nearby(admitted_by) });
                 }
                 HostEvent::PeerLeft { peer, reason } => {
                     let was_admitted = self.admitted.remove(&peer.0).is_some();
@@ -863,6 +873,16 @@ mod tests {
         assert_eq!(cfg.app_tag, APP_TAG);
         assert_eq!(cfg.outbound_queue_bytes, plain.outbound_queue_bytes);
         assert_eq!(cfg.lan_only().lossy_send_queue_bytes, LOSSY_SEND_QUEUE_BYTES);
+    }
+
+    /// Only the LAN door proves a peer is close by: a code or an invite works
+    /// from anywhere, and `Other` is every way in that proved neither.
+    #[test]
+    fn only_a_lan_admission_is_nearby() {
+        assert!(admitted_nearby(Admission::Lan));
+        assert!(!admitted_nearby(Admission::Code));
+        assert!(!admitted_nearby(Admission::Invite(InviteId::of(&[7; 32]))));
+        assert!(!admitted_nearby(Admission::Other));
     }
 
     /// Only the switch's join retries a handshake-stage `RoomClosed` or

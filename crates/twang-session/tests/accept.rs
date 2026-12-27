@@ -24,7 +24,15 @@ struct Rec(Arc<Mutex<Calls>>);
 impl Rec {
     fn join(&self, peer: PeerKey, path: LinkPath, key: Option<u8>) {
         let persona = key.map(|k| PeerPersona { pubkey: [k; 32], attestation: None, inbox_relays: Vec::new() });
-        self.0.lock().unwrap().inbox.push_back(HostNetEvent::Joined { peer, path, persona });
+        self.0.lock().unwrap().inbox.push_back(HostNetEvent::Joined { peer, path, persona, nearby: false });
+    }
+    /// A peer the transport marks `nearby` (or not), with this attestation.
+    fn join_marked(&self, peer: PeerKey, path: LinkPath, nearby: bool, attestation: Option<&str>) {
+        let persona = Some(PeerPersona { pubkey: [peer as u8; 32], attestation: attestation.map(Into::into), inbox_relays: vec!["wss://relay.example".into()] });
+        self.0.lock().unwrap().inbox.push_back(HostNetEvent::Joined { peer, path, persona, nearby });
+    }
+    fn refused(&self, peer: PeerKey) -> bool {
+        self.got(peer, |m| matches!(m, ToClient::Reject { reason: RejectReason::Unverified })) && self.0.lock().unwrap().disconnected.contains(&peer)
     }
     fn hello(&self, peer: PeerKey) {
         self.hello_v(peer, proto::PROTO_VERSION);
@@ -122,6 +130,88 @@ fn a_bluetooth_peer_is_not_seated_until_the_host_accepts_but_a_lan_peer_is() {
     assert!(l.pending.is_empty());
     assert!(l.players.iter().any(|p| p.link == LinkKind::Bluetooth), "shown as Bluetooth, not LAN");
     assert!(l.players.iter().any(|p| p.link == LinkKind::Lan));
+}
+
+/// A room that checks attestations ("good" is the valid one).
+fn checking_host(rec: &Rec, nearby_guests: bool) -> HostAuthority {
+    let check = PersonaCheck::new(|p| if p.attestation.as_deref() == Some("good") { Ok(()) } else { Err("expired".into()) });
+    HostAuthority::new(Box::new(rec.clone()), HostConfig { seed: Some(1), require_persona: Some(check), nearby_guests, ..HostConfig::default() })
+}
+
+fn attestation_of(h: &HostAuthority, peer: PeerKey) -> Option<String> {
+    h.lobby().players.iter().map(|p| p.slot).filter_map(|s| h.persona(s)).find(|p| p.pubkey == [peer as u8; 32]).expect("seated").attestation.clone()
+}
+
+#[test]
+fn a_guest_close_by_is_seated_and_an_attestation_that_fails_is_dropped() {
+    let rec = Rec::default();
+    let mut h = checking_host(&rec, true);
+    rec.join_marked(1, LinkPath::Lan, true, None);
+    rec.join_marked(2, LinkPath::Lan, true, Some("expired one"));
+    rec.join_marked(3, LinkPath::Lan, true, Some("good"));
+    (1..=3).for_each(|p| rec.hello(p));
+    h.update(10);
+    assert_eq!(h.player_count(), 3);
+    assert!((1..=3).all(|p| rec.welcomed(p) && !rec.refused(p)));
+    assert!(h.take_refusals().is_empty(), "nobody was turned away");
+    assert_eq!(attestation_of(&h, 1), None);
+    assert_eq!(attestation_of(&h, 2), None, "one that failed is never kept, forwarded or shown");
+    assert_eq!(attestation_of(&h, 3).as_deref(), Some("good"));
+    // Nobody was sent a byte of the failed one.
+    let sent = rec.0.lock().unwrap();
+    let parts: Vec<u8> = sent.sent.iter().filter_map(|(_, m)| if let ToClient::Persona { bytes, .. } = m { Some(bytes.clone()) } else { None }).flatten().collect();
+    assert!(!String::from_utf8_lossy(&parts).contains("expired"));
+}
+
+/// `path` is the joiner's own word, so a claimed LAN path opens nothing.
+#[test]
+fn a_joiner_that_only_claims_the_lan_is_refused() {
+    let rec = Rec::default();
+    let mut h = checking_host(&rec, true);
+    rec.join_marked(1, LinkPath::Lan, false, None);
+    rec.join_marked(2, LinkPath::Lan, false, Some("expired one"));
+    rec.join_marked(3, LinkPath::Direct, false, None);
+    rec.join_marked(4, LinkPath::Bluetooth, false, None);
+    rec.join_marked(5, LinkPath::Direct, false, Some("good"));
+    (1..=5).for_each(|p| rec.hello(p));
+    h.update(10);
+    assert!((1..=4).all(|p| rec.refused(p) && !rec.welcomed(p)));
+    assert!(rec.welcomed(5), "signed in, from anywhere");
+    assert_eq!(h.player_count(), 1);
+    assert_eq!(h.take_refusals().len(), 4);
+}
+
+#[test]
+fn a_room_that_did_not_opt_in_refuses_guests_from_anywhere() {
+    assert!(!HostConfig::default().nearby_guests);
+    let rec = Rec::default();
+    let mut h = checking_host(&rec, false);
+    rec.join_marked(1, LinkPath::Lan, true, None);
+    rec.join_marked(2, LinkPath::Bluetooth, true, None);
+    // Not even a peer with no proven key gets by in a room that did.
+    let rec2 = Rec::default();
+    let mut open = checking_host(&rec2, true);
+    rec2.0.lock().unwrap().inbox.push_back(HostNetEvent::Joined { peer: 1, path: LinkPath::Lan, persona: None, nearby: true });
+    h.update(10);
+    open.update(10);
+    assert!(rec.refused(1) && rec.refused(2) && rec2.refused(1));
+}
+
+#[test]
+fn a_bluetooth_guest_still_waits_for_the_accept() {
+    let rec = Rec::default();
+    let mut h = checking_host(&rec, true);
+    rec.join_marked(1, LinkPath::Bluetooth, true, Some("expired one"));
+    rec.hello(1);
+    h.update(10);
+    assert_eq!(h.player_count(), 0);
+    assert!(!rec.welcomed(1) && !rec.refused(1));
+    let asked = h.join_requests();
+    assert_eq!((asked.len(), asked[0].hello_name.as_str()), (1, "P1"));
+    assert_eq!(asked[0].persona.as_ref().and_then(|p| p.attestation.clone()), None, "the prompt is not given one that failed");
+    assert!(h.accept_pending(1));
+    assert_eq!(h.player_count(), 1);
+    assert!(rec.welcomed(1));
 }
 
 #[test]

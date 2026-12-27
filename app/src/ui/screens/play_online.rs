@@ -118,7 +118,7 @@ pub struct PlayOnlineScreen {
 
 /// The fixed copy.
 pub const TITLE: &str = "PLAY ONLINE";
-pub const DENIED_TEXT: &str = "Not allowed this time. You can still play solo.";
+pub const DENIED_TEXT: &str = "Not allowed this time. You can still play solo or nearby.";
 pub const TIMED_OUT_TEXT: &str =
     "No answer yet. Ask again, then keep My Signet open until it's approved.";
 /// My Signet refuses a request whose time is more than 300 seconds off, so a

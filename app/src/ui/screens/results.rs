@@ -276,6 +276,21 @@ impl ResultsScreen {
         match a {
             ResultsAction::AcceptInvite => {
                 let Some(inv) = ctx.online.invites().first().cloned() else { return Transition::None };
+                // An invite is online play. After a nearby game this player may not be ready for it.
+                let link = crate::online::invite_link::InviteLink { code: inv.payload.code.clone() };
+                match super::home::gate(super::signin::After::Invite(link), super::play_online::Return::Home, ctx) {
+                    super::home::Gate::Ready => {}
+                    super::home::Gate::Toast(why) => {
+                        self.toast = Some((why.into(), 3.2));
+                        return Transition::None;
+                    }
+                    super::home::Gate::Redirect(t) => {
+                        if let Some(mut m) = self.m.take() {
+                            m.leave();
+                        }
+                        return t;
+                    }
+                }
                 ctx.online.dismiss_invite(&inv.id);
                 if let Some(mut m) = self.m.take() {
                     m.leave();

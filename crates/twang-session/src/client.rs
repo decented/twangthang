@@ -849,6 +849,16 @@ impl ClientSession {
         presence::info_hash(&self.name, &self.own_relays)
     }
 
+    /// Whether `info` is what I told the host: my name with my relays. In a
+    /// room that lets guests in ([`crate::HostConfig::nearby_guests`]) the host
+    /// may seat me without the attestation I sent (its clock is off, say), and
+    /// then forwards no relays either. It has told me so by now
+    /// ([`ToClient::Persona`] for my own seat), so my name alone is right too.
+    fn is_own_info(&self, me: Slot, my_key: [u8; 32], info: &[u8; 32]) -> bool {
+        let as_guest = self.personas.get(&me).is_some_and(|p| p.pubkey == my_key && p.attestation.is_none());
+        *info == self.own_info() || (as_guest && *info == presence::info_hash(&self.name, &[]))
+    }
+
     /// The digest of what the host showed us for `slot`: its lobby name and the
     /// relays of its persona. `None` until both are known.
     fn shown_info(&self, slot: Slot) -> Option<[u8; 32]> {
@@ -1296,7 +1306,7 @@ impl ClientSession {
         // ... and the name and relays I sent.
         let mine = members.iter().filter(|m| m.slot == me).count() == 1
             && my_nonce_born.is_some()
-            && mine_entry.is_some_and(|m| m.info == self.own_info());
+            && mine_entry.is_some_and(|m| self.is_own_info(me, my_key, &m.info));
         let own_ok = shaped && mine;
         // Young enough to vouch for anyone, or to be signed: under 15 s old.
         let fresh_until = if own_ok { my_nonce_born.map_or(0, |t| t.saturating_add(presence::EPOCH_TTL_MS)) } else { 0 };

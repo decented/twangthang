@@ -1,7 +1,8 @@
 //! The Friends hub (PLAY FRIENDS on Home): Host a game, Join with a code,
 //! Nearby games, and Friends (the people you've played with). These are the entry points Home used to carry
-//! itself; they behave the same (a My Signet persona is needed, so signed out
-//! they open sign-in first and carry on afterwards: [`super::home::gate`]).
+//! itself; they behave the same (hosting and joining with a code need a My
+//! Signet persona, so signed out they open sign-in first and carry on
+//! afterwards: [`super::home::gate`]; Nearby needs none).
 
 use super::friends_list::FriendsListScreen;
 use super::home::{gate, Gate, HomeScreen};
@@ -76,7 +77,7 @@ impl FriendsScreen {
         match a {
             FriendsAction::Host => self.online(After::Host, ctx, LobbyScreen::host),
             FriendsAction::Join => self.online(After::Join, ctx, |_| Transition::To(Box::new(JoinScreen::new()))),
-            FriendsAction::Nearby => self.online(After::Nearby, ctx, |_| Transition::To(Box::new(NearbyScreen::new()))),
+            FriendsAction::Nearby => Transition::To(Box::new(NearbyScreen::new())),
             // My Keeps lists local files; Join and Paste invite there ask for sign-in.
             FriendsAction::Keeps => Transition::To(Box::new(KeepsScreen::new())),
             FriendsAction::Friends => Transition::To(Box::new(FriendsListScreen::new())),

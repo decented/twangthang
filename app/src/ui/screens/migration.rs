@@ -180,6 +180,10 @@ pub fn plain_reason(reason: &str) -> String {
             format!("{name} joined by Bluetooth. {wifi}")
         };
     }
+    if let Some(who) = reason.strip_prefix("Arming needs everyone signed in: ").and_then(|r| r.strip_suffix(" is not.")) {
+        let who = if who == "a joiner" { "Someone joining" } else { who };
+        return format!("{who} isn't signed in. Everyone in a protected room needs My Signet.");
+    }
     if reason.contains("over a Bluetooth link") {
         return format!("This phone joined by Bluetooth. {wifi}");
     }
@@ -1630,6 +1634,8 @@ mod tests {
             ("Arming is LAN-only: this room was opened with an online code.", "This room has an online code. Only a room on one Wi-Fi can have a backup."),
             ("Arming is refused while Bluetooth players are in the room (Kim).", "Kim joined by Bluetooth. A backup needs everyone on the same Wi-Fi."),
             ("Arming is refused while Bluetooth players are in the room (a joiner).", "Someone is joining by Bluetooth. A backup needs everyone on the same Wi-Fi."),
+            ("Arming needs everyone signed in: Kim is not.", "Kim isn't signed in. Everyone in a protected room needs My Signet."),
+            ("Arming needs everyone signed in: a joiner is not.", "Someone joining isn't signed in. Everyone in a protected room needs My Signet."),
             ("Arming is refused over a Bluetooth link.", "This phone joined by Bluetooth. A backup needs everyone on the same Wi-Fi."),
             ("Arming is LAN-only: Kim did not join over the local network.", "Kim isn't on the same Wi-Fi."),
             ("Arming is LAN-only: this device did not join over the local network.", "This phone isn't on the host's Wi-Fi."),

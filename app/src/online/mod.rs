@@ -440,7 +440,7 @@ impl Online {
         self.signet.is_signed_in() && self.signet.attestation_json().is_some()
     }
 
-    /// The player is about to go online (Host, Join, Nearby, an invite). Asks
+    /// The player is about to go online (Host, Join by code, a Keep, an invite). Asks
     /// My Signet for a fresh attestation when the stored one is missing, and
     /// quietly renews one that is running out. This is the only place the
     /// app asks; launching or resuming never does.
@@ -464,25 +464,41 @@ impl Online {
         }
     }
 
-    /// Nearby play (LAN or Bluetooth) needs a persona and a stored attestation
-    /// that is still valid, and nothing else: no network is needed, so an
-    /// attestation with under 7 days left is **not** refreshed here (that
-    /// would be a doomed relay request off-grid) and never gates play. Only a
-    /// missing or expired one asks My Signet, and blocks.
-    pub fn prepare_offgrid(&mut self) -> OnlinePrep {
-        if !self.signet.is_signed_in() {
-            return OnlinePrep::SignedOut;
+    /// Nearby play (LAN or Bluetooth) needs no sign-in and never asks for
+    /// one. A player with a stored, still valid attestation shows it there as
+    /// online; anyone else (signed out, not approved yet, or run out) plays as
+    /// a guest: the name set on this phone, and no attestation.
+    pub fn plays_as_guest(&self) -> bool {
+        !self.stored_attestation_valid()
+    }
+
+    /// The name others see in a nearby game: a guest's is the one set on this
+    /// phone (`fallback`), never a persona's name nobody could check.
+    pub fn nearby_name(&self, fallback: &str) -> String {
+        if self.plays_as_guest() {
+            persona::wire_name(fallback)
+        } else {
+            self.play_name(fallback)
         }
-        if !self.signet.has_signer() {
-            return if self.stored_attestation_valid() { OnlinePrep::Ready } else { OnlinePrep::NeedsPermission };
+    }
+
+    /// What this phone sends about its player in a nearby game: the
+    /// attestation and the inbox relays, or for a guest neither.
+    pub fn nearby_proof(&self) -> (Option<String>, Vec<String>) {
+        if self.plays_as_guest() {
+            (None, Vec::new())
+        } else {
+            (self.attestation_json(), self.inbox_relays())
         }
-        if self.stored_attestation_valid() {
-            return OnlinePrep::Ready;
+    }
+
+    /// The runtime identity for a nearby game, with [`Online::nearby_proof`]'s
+    /// attestation attached.
+    fn nearby_identity(&self) -> Identity {
+        match self.nearby_proof().0 {
+            Some(a) => self.identity.clone().with_attestation(a),
+            None => self.identity.clone(),
         }
-        if self.attest_task.is_none() {
-            self.attest_task = Some(self.signet.refresh_attestation());
-        }
-        OnlinePrep::NeedsConfirm
     }
 
     /// This device's clock in unix seconds (tests can set it ahead).
@@ -979,10 +995,13 @@ impl Online {
         }
     }
 
-    /// The configuration of a nearby-only room: no relays and no STUN, so
-    /// the room has no online code and only phones on the same Wi-Fi reach it.
+    /// The configuration of nearby play, hosting or joining: no relays and no
+    /// STUN, so nothing here reaches the internet and a room has no online
+    /// code. A guest names no inbox relays either.
     pub fn nearby_net_config(&self) -> NetConfig {
-        self.net_config().lan_only()
+        let mut c = self.net_config().lan_only();
+        c.inbox_relays = self.nearby_proof().1;
+        c
     }
 
     /// Start hosting a nearby-only room (the room a host protects: arming is
@@ -990,7 +1009,7 @@ impl Online {
     pub fn host_room_nearby(&self, name: &str) -> HostHandle {
         let cfg = self.nearby_net_config();
         let room = RoomInfo { name: name.to_string(), max_players: decented_net::MAX_PLAYERS };
-        decented_net::host_with_relay(&cfg, &self.identity_for_play(), room, None)
+        decented_net::host_with_relay(&cfg, &self.nearby_identity(), room, None)
     }
 
     pub fn join_code(&self, code: &str) -> ClientHandle {
@@ -1016,7 +1035,7 @@ impl Online {
     }
 
     pub fn join_lan(&self, room: &LanRoom) -> ClientHandle {
-        decented_net::join_lan(&self.net_config(), &self.identity_for_play(), room)
+        decented_net::join_lan(&self.nearby_net_config(), &self.nearby_identity(), room)
     }
 
     /// Whether the radio can do anything for this player right now.
@@ -1045,13 +1064,13 @@ impl Online {
         room_id.copy_from_slice(&nostr::Keys::generate().public_key().to_bytes()[..4]);
         let advert = BleAdvert::new(room_id, colour % 8);
         let links = self.ble.start_advertising(advert)?;
-        let mut cfg = self.net_config();
+        let mut cfg = self.nearby_net_config();
         // Every opening signs its welcomes with its own one-time door key: a
         // stranger in range never learns the game key. A joiner gets it only
         // after Accept, bound to the door key (`ToClient::HostKey`).
         cfg.virtual_door_key = true;
         let room = RoomInfo { name: bluetooth_room_name(&advert), max_players: decented_net::MAX_PLAYERS };
-        let handle = decented_net::host_virtual(&cfg, &self.identity_for_play(), room, links);
+        let handle = decented_net::host_virtual(&cfg, &self.nearby_identity(), room, links);
         if let Err(e) = link.start_bluetooth(handle, Arc::clone(&self.ble), advert) {
             self.ble.stop_advertising();
             return Err(e);
@@ -1063,11 +1082,12 @@ impl Online {
     /// failed connect shows as a failed join.
     pub fn join_ble(&self, seen: &BleSeen) -> Result<ClientHandle, String> {
         let link = self.ble.connect(&seen.device_id)?;
-        Ok(decented_net::join_virtual(&self.net_config(), &self.identity_for_play(), link))
+        Ok(decented_net::join_virtual(&self.nearby_net_config(), &self.nearby_identity(), link))
     }
 
+    /// Join a room by its LAN address and token, as [`Online::join_lan`] does.
     pub fn join_addr(&self, addr: std::net::SocketAddr, token: &str) -> ClientHandle {
-        decented_net::join_addr(&self.net_config(), &self.identity_for_play(), addr, token)
+        decented_net::join_addr(&self.nearby_net_config(), &self.nearby_identity(), addr, token)
     }
 
     // ── Contacts and invites ──
@@ -1439,7 +1459,7 @@ impl Online {
     /// [`Online::arming_setup`] for a nearby-only room: the armed room it
     /// opens stays off the relays too.
     pub fn arming_setup_nearby(&self) -> session::ArmingSetup {
-        session::ArmingSetup { cfg: self.nearby_net_config(), ..self.arming_setup() }
+        session::ArmingSetup { cfg: self.nearby_net_config(), identity: self.nearby_identity(), ..self.arming_setup() }
     }
 
     pub fn tick(&mut self, dt: f32) {

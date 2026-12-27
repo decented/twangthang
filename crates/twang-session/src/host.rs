@@ -244,6 +244,16 @@ pub struct HostConfig {
     /// host is always `true`, so a restored host reads the default.
     #[serde(skip, default = "default_auto_rematch")]
     pub auto_rematch: bool,
+    /// Let people who are close by play without signing in: a peer the
+    /// transport marks `nearby` ([`HostNetEvent::Joined`]) that fails
+    /// `require_persona` is seated as a guest, with no attestation, instead of
+    /// being refused. Everyone else still needs a valid one. Only a room a
+    /// phone hosts sets it; default `false`.
+    ///
+    /// Not part of the migration checkpoint (`skip`): the layout stays as it
+    /// was, and a restored host lets no guests in.
+    #[serde(skip)]
+    pub nearby_guests: bool,
 }
 
 fn default_auto_rematch() -> bool {
@@ -261,6 +271,7 @@ impl Default for HostConfig {
             initial_balls: None,
             first_ball_to: None,
             auto_rematch: true,
+            nearby_guests: false,
         }
     }
 }
@@ -2014,12 +2025,20 @@ impl HostAuthority {
 
     fn on_net(&mut self, ev: HostNetEvent) {
         match ev {
-            HostNetEvent::Joined { peer, path, persona } => {
+            HostNetEvent::Joined { peer, path, persona, nearby } => {
                 // A bot is the host's own loopback client: it has no persona to check (and gets none).
-                let persona = if path == LinkPath::Bot { None } else { persona };
+                let mut persona = if path == LinkPath::Bot { None } else { persona };
                 let require = if path == LinkPath::Bot { None } else { self.cfg.require_persona.clone() };
                 if let Some(check) = require {
-                    if let Err(why) = check.check(persona.as_ref()) {
+                    let checked = check.check(persona.as_ref());
+                    // Close by, in a room that lets guests in: seated by the key the link
+                    // proved. An attestation that failed goes no further than here.
+                    let guest = persona.as_mut().filter(|_| checked.is_err() && self.cfg.nearby_guests && nearby);
+                    if let Some(p) = guest {
+                        log::info!("[host] peer {peer} plays as a guest");
+                        p.attestation = None;
+                        p.inbox_relays.clear();
+                    } else if let Err(why) = checked {
                         log::info!("[host] refusing peer {peer}: {why}");
                         self.refusals.push(why);
                         if self.refusals.len() > 16 {
@@ -3123,7 +3142,7 @@ mod tests {
     }
 
     fn joined(peer: PeerKey, path: LinkPath) -> HostNetEvent {
-        HostNetEvent::Joined { peer, path, persona: None }
+        HostNetEvent::Joined { peer, path, persona: None, nearby: false }
     }
     fn guest_hello(peer: PeerKey) -> HostNetEvent {
         let msg = ToHost::Hello { name: format!("Guest {peer}"), style: Style::palette(0), nonce: [peer as u8; 32] };
@@ -3209,7 +3228,7 @@ mod tests {
             bytes: proto::encode(&ToHost::Hello { name: "Ava".into(), style: Style::palette(0), nonce: [1; 32] }).unwrap(),
         };
         for peer in [7, 8] {
-            host.on_net(HostNetEvent::Joined { peer, path: LinkPath::Lan, persona: None });
+            host.on_net(HostNetEvent::Joined { peer, path: LinkPath::Lan, persona: None, nearby: false });
         }
         host.on_net(hello(7));
         assert!(host.peer_slot.contains_key(&7) && host.pending.contains_key(&8));
@@ -3251,7 +3270,7 @@ mod tests {
         let mut host = HostAuthority::new(Box::new(calls.clone()), HostConfig::default());
         let msg = |peer: PeerKey, m: &ToHost| HostNetEvent::Reliable { peer, bytes: proto::encode(m).unwrap() };
         for peer in [7, 8] {
-            host.on_net(HostNetEvent::Joined { peer, path: LinkPath::Lan, persona: None });
+            host.on_net(HostNetEvent::Joined { peer, path: LinkPath::Lan, persona: None, nearby: false });
             host.on_net(msg(peer, &ToHost::Hello { name: "Ava".into(), style: Style::palette(0), nonce: [1; 32] }));
         }
         let pongs = |calls: &Calls, peer: PeerKey| {
@@ -3288,7 +3307,7 @@ mod tests {
         let msg = |peer: PeerKey, m: &ToHost| HostNetEvent::Reliable { peer, bytes: proto::encode(m).unwrap() };
         for peer in [7, 8] {
             let persona = PeerPersona { pubkey: [peer as u8; 32], attestation: None, inbox_relays: Vec::new() };
-            host.on_net(HostNetEvent::Joined { peer, path: LinkPath::Lan, persona: Some(persona) });
+            host.on_net(HostNetEvent::Joined { peer, path: LinkPath::Lan, persona: Some(persona), nearby: false });
             host.on_net(msg(peer, &ToHost::Hello { name: "Ava".into(), style: Style::palette(0), nonce: [1; 32] }));
         }
         host.migration_revalidate_security([3; 32], 100).unwrap();
@@ -3316,7 +3335,7 @@ mod tests {
     #[test]
     fn a_seat_handicap_out_of_range_is_refused_in_a_checkpoint() {
         let mut host = HostAuthority::new(Box::new(Calls::default()), HostConfig::default());
-        host.on_net(HostNetEvent::Joined { peer: 7, path: LinkPath::Lan, persona: None });
+        host.on_net(HostNetEvent::Joined { peer: 7, path: LinkPath::Lan, persona: None, nearby: false });
         let hello = ToHost::Hello { name: "Ava".into(), style: Style::palette(0), nonce: [1; 32] };
         host.on_net(HostNetEvent::Reliable { peer: 7, bytes: proto::encode(&hello).unwrap() });
         let slot = host.peer_slot[&7];
@@ -3338,7 +3357,7 @@ mod tests {
     fn a_kick_releases_the_seat_as_a_leave_does() {
         let mut host = HostAuthority::new(Box::new(Calls::default()), HostConfig::default());
         for peer in 1..=MAX_PLAYERS as PeerKey {
-            host.on_net(HostNetEvent::Joined { peer, path: LinkPath::Lan, persona: None });
+            host.on_net(HostNetEvent::Joined { peer, path: LinkPath::Lan, persona: None, nearby: false });
             let hello = ToHost::Hello { name: format!("P{peer}"), style: Style::palette(0), nonce: [1; 32] };
             host.on_net(HostNetEvent::Reliable { peer, bytes: proto::encode(&hello).unwrap() });
         }
@@ -3358,7 +3377,7 @@ mod tests {
     fn a_long_reason_is_cut_and_control_characters_are_dropped() {
         let calls = Calls::default();
         let mut host = HostAuthority::new(Box::new(calls.clone()), HostConfig::default());
-        host.on_net(HostNetEvent::Joined { peer: 7, path: LinkPath::Lan, persona: None });
+        host.on_net(HostNetEvent::Joined { peer: 7, path: LinkPath::Lan, persona: None, nearby: false });
         let long = format!("a\u{0}b\n{}", "z".repeat(500));
         assert!(host.remove_peer(7, &long));
         let c = calls.0.lock().unwrap();
@@ -3381,6 +3400,7 @@ mod tests {
             peer: 7,
             path: LinkPath::Lan,
             persona: None,
+            nearby: false,
         });
         host.on_net(msg(
             7,
@@ -3395,6 +3415,7 @@ mod tests {
             peer: 9,
             path: LinkPath::Lan,
             persona: None,
+            nearby: false,
         });
         let sends = wire.0.lock().unwrap().1.len();
         let before = migration::encode_component(&host).unwrap();
@@ -3453,6 +3474,7 @@ mod tests {
                 peer,
                 path: LinkPath::Lan,
                 persona: None,
+                nearby: false,
             });
             host.on_net(msg(
                 peer,
@@ -3645,6 +3667,7 @@ mod tests {
                 peer: 8,
                 path: LinkPath::Lan,
                 persona: None,
+                nearby: false,
             });
             host.on_hello(8, "Lan", Style::palette(1), [8; 32]);
             assert_eq!(host.peer_slot.contains_key(&8), !armed);

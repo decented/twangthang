@@ -7,6 +7,7 @@ pub mod hud;
 pub mod keyboard;
 #[cfg(test)]
 mod layout_tests;
+pub mod name_field;
 pub mod painter;
 pub mod pairing;
 pub mod result_sharing;

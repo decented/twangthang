@@ -11,7 +11,10 @@
 //! when the host is one of the viewer's own contacts, and is then my label for
 //! it; any other host is the name it typed, plain. Failures get friendly copy and "Try Nearby Games on the same
 //! Wi-Fi". Also entered from an invite (link or gift-wrapped), a LAN room or
-//! a Bluetooth game, which skip the keypad. A Bluetooth host's advert has no
+//! a Bluetooth game, which skip the keypad. Those last two are nearby play:
+//! nobody has to be signed in, and a host who isn't is asked about as "Not
+//! signed in". Every other join is online and stops at a host whose sign-in
+//! does not check out. A Bluetooth host's advert has no
 //! name and its welcome carries no persona attestation and names the room only by its
 //! radio id (`bluetooth_room_name`): the confirm step reads "Bluetooth
 //! game · colour · room 1A2B — Join?", and the host's verified persona
@@ -21,7 +24,7 @@ use super::lobby::LobbyScreen;
 use super::nearby::NearbyScreen;
 use super::{Ctx, Screen, ScreenKind, Transition};
 use crate::audio::Sfx;
-use crate::online::persona::{unix_now, verify_peer, PeerStatus, HOST_UNVERIFIED_TEXT, REFUSED_TEXT};
+use crate::online::persona::{unix_now, verify_peer, PeerStatus, HOST_UNVERIFIED_TEXT, NEARBY_REFUSED_TEXT, REFUSED_TEXT};
 use crate::keeps::{self, KeepInvite};
 use crate::online::invite_link::InviteLink;
 use crate::online::session::{CommandKey, CommandKind, OnlineMatch};
@@ -57,12 +60,28 @@ pub enum Target {
     Ble(BleSeen),
 }
 
+impl Target {
+    /// This phone dials the game straight over Bluetooth or the local network:
+    /// nearby play, which needs no sign-in from either side. Never true for a
+    /// room code, an invite or a Keep, even when that room turns out to be on
+    /// this Wi-Fi: those are online joins and keep every online check.
+    pub fn is_nearby(&self) -> bool {
+        match self {
+            Target::Ble(_) => true,
+            Target::Lan(r) => decented_net::nat::candidates::is_lan_ip(r.addr.ip()),
+            Target::Addr(a, _) => decented_net::nat::candidates::is_lan_ip(a.ip()),
+            Target::Code(_) | Target::Keep(_) => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum JoinStage {
     Entry,
     Connecting { step: usize, text: String },
-    /// `verified`: the host's attestation checks out (it always does here:
-    /// otherwise the join fails closed). `contact`: the host is one of my
+    /// `verified`: the host's attestation checks out. It always does on an
+    /// online join (otherwise the join fails closed); on a nearby one the host
+    /// may not be signed in, and is then only the name it typed. `contact`: the host is one of my
     /// contacts; the only thing that earns the tick.
     Confirm { host: HostIdentity, key_prefix: String, verified: bool, contact: Option<SeatContact> },
     /// "Bluetooth game · colour · room 1A2B — Join?": no host name is known yet.
@@ -177,12 +196,26 @@ fn disconnected_text(why: &str) -> Option<String> {
     })
 }
 
-fn rejected(r: &RejectReason) -> String {
+fn rejected(target: Option<&Target>, r: &RejectReason) -> String {
     match r {
         RejectReason::Full => "Room full. Ask the host to make space, or start your own game.".into(),
         RejectReason::InProgress => "That game has already started. Wait for the next round.".into(),
         RejectReason::Version => "This room is on a different version of the game. Update Twang Thang, and ask the others to update too.".into(),
+        RejectReason::Unverified if target.is_some_and(Target::is_nearby) => NEARBY_REFUSED_TEXT.into(),
         RejectReason::Unverified => REFUSED_TEXT.into(),
+    }
+}
+
+/// The chip under a nearby host's name that no sign-in vouches for.
+pub const NOT_SIGNED_IN: &str = "Not signed in";
+
+/// The line under "Join <name>'s game?". `presented`: the host sent a sign-in
+/// (which did not check out, unless `verified`).
+pub fn confirm_note(verified: bool, presented: bool) -> &'static str {
+    match (verified, presented) {
+        (true, _) => "Signed in with My Signet. If you know their key, check it matches.",
+        (false, false) => "They typed this name themselves. Join if you know whose phone it is.",
+        (false, true) => "Their My Signet sign-in couldn't be checked. Join only if you know whose phone it is.",
     }
 }
 
@@ -275,9 +308,24 @@ impl JoinScreen {
         s
     }
 
+    /// Treat this join as one begun by `code` (which may well find its host on the same Wi-Fi).
+    #[cfg(test)]
+    pub fn pretend_by_code(&mut self, code: &str) {
+        self.target = Some(Target::Code(code.into()));
+    }
+
     /// Show the confirm step without a network (screenshots).
     pub fn demo_confirm(host_name: &str, key_prefix: &str) -> JoinScreen {
         Self::demo_confirm_as(host_name, key_prefix, None)
+    }
+
+    /// The confirm step for a nearby host who is not signed in (layout tests, screenshots).
+    pub fn demo_confirm_guest(host_name: &str) -> JoinScreen {
+        let mut s = Self::demo_confirm_as(host_name, "", None);
+        if let JoinStage::Confirm { verified, .. } = &mut s.stage {
+            *verified = false;
+        }
+        s
     }
 
     /// As [`JoinScreen::demo_confirm`], with the host a contact of mine or not.
@@ -330,7 +378,10 @@ impl JoinScreen {
             Target::Keep(_) => (0, "Finding the Keep…"),
             _ => (1, "Connecting…"),
         };
-        let name = ctx.online.play_name(&ctx.profile.name);
+        // Nearby, a player who is not signed in is a guest: the name set on this
+        // phone, no attestation and no relays. Online it is always the persona.
+        let nearby = target.is_nearby();
+        let name = if nearby { ctx.online.nearby_name(&ctx.profile.name) } else { ctx.online.play_name(&ctx.profile.name) };
         // Host migration: the device can be asked to arm when it joined over
         // the LAN. A Nearby join knows the room code and the LAN address and
         // token the armed switch re-dials; an address join knows the address
@@ -344,7 +395,8 @@ impl JoinScreen {
             Target::Addr(a, t) => (None, Some((*a, t.clone()))),
             Target::Ble(_) => (None, None),
         };
-        let mut m = OnlineMatch::join_quic(client, &name, ctx.profile.style, ctx.online.runtime_keys(), ctx.online.arming_setup(), code, rejoin);
+        let arming = if nearby && ctx.online.plays_as_guest() { ctx.online.arming_setup_nearby() } else { ctx.online.arming_setup() };
+        let mut m = OnlineMatch::join_quic(client, &name, ctx.profile.style, ctx.online.runtime_keys(), arming, code, rejoin);
         // Dialed over Bluetooth: the welcome is signed with the door's one-time
         // key, and the host's own key comes bound to it after Accept.
         if matches!(target, Target::Ble(_)) {
@@ -361,7 +413,7 @@ impl JoinScreen {
             client.set_grip(grip)
         });
         // My presence signature covers my name and the relays my link sent.
-        let (attestation, relays) = (ctx.online.attestation_json(), ctx.online.inbox_relays());
+        let (attestation, relays) = if nearby { ctx.online.nearby_proof() } else { (ctx.online.attestation_json(), ctx.online.inbox_relays()) };
         m.client_command(move |client| client.set_own_inbox_relays(attestation.as_deref(), &relays));
         m.set_played_with(ctx.online.played_with());
         // A Keep that lets this player in may send a pass: it goes to My Keeps.
@@ -470,7 +522,9 @@ impl JoinScreen {
                 if let Some(mut m) = self.m.take() {
                     m.leave();
                 }
-                if matches!(self.target, Some(Target::Ble(_))) {
+                // Back to the list it came from. Never the code keypad: that is an
+                // online join, and this player may not be signed in.
+                if self.target.as_ref().is_some_and(|t| !matches!(t, Target::Code(_) | Target::Keep(_))) {
                     return Transition::To(Box::new(NearbyScreen::new()));
                 }
                 if matches!(self.target, Some(Target::Keep(_))) {
@@ -545,13 +599,24 @@ impl JoinScreen {
             }
             ClientPhase::ConfirmHost(host) => {
                 // The host's attestation, checked here against the key that
-                // signed its welcome. No valid persona: don't join (fail closed).
+                // signed its welcome. No valid persona: an online join stops here
+                // (fail closed). A nearby one, which this phone dialled itself over
+                // the local network, goes on to the question with no name vouched for.
                 let status = match nostr::PublicKey::from_hex(&host.pubkey) {
                     Ok(pk) => verify_peer(host.attestation.as_deref().map(str::as_bytes), &pk, unix_now()),
                     Err(_) => PeerStatus::Unverified("bad host key".into()),
                 };
                 let persona = match status {
                     PeerStatus::Verified(info) => info,
+                    PeerStatus::Unverified(why) if self.target.as_ref().is_some_and(Target::is_nearby) => {
+                        log::info!("[join] nearby host without a valid persona: {why}");
+                        self.host_name = Some(host.name.clone());
+                        if !matches!(self.stage, JoinStage::Confirm { .. }) {
+                            ctx.audio.play(Sfx::Beat { go: false });
+                        }
+                        self.set_stage(JoinStage::Confirm { host, key_prefix: String::new(), verified: false, contact: None });
+                        return Transition::None;
+                    }
                     PeerStatus::Unverified(why) => {
                         log::info!("[join] host persona rejected: {why}");
                         self.fail(HOST_UNVERIFIED_TEXT.into());
@@ -592,7 +657,7 @@ impl JoinScreen {
                 return Transition::To(Box::new(LobbyScreen::joined(m)));
             }
             ClientPhase::Failed(why) => self.fail(failure_text(self.target.as_ref(), &why, crate::platform::no_network_access)),
-            ClientPhase::Rejected(r) => self.fail(rejected(&r)),
+            ClientPhase::Rejected(r) => self.fail(rejected(self.target.as_ref(), &r)),
             ClientPhase::HostLeft => {
                 // A Keep that closes on a joiner before a seat looks like one that is not there.
                 let text = "The host closed the game.";
@@ -663,8 +728,12 @@ impl JoinScreen {
         let span = |n: f32| n * kw + (n - 1.0) * kgap;
         let paste = Rect::from_min_size(Vec2::new(gx, ry), Vec2::new(span(6.0), kh));
         keys.push((None, Rect::from_min_size(Vec2::new(gx + span(6.0) + kgap, ry), Vec2::new(span(3.0), kh))));
-        let center = Vec2::new(w * 0.5, top + 300.0);
         let primary = rect_cs(Vec2::new(w * 0.5, h - 200.0), Vec2::new(bw, 60.0));
+        let mut center = Vec2::new(w * 0.5, top + 300.0);
+        if matches!(self.stage, JoinStage::Confirm { .. } | JoinStage::ConfirmBluetooth { .. }) {
+            // The question, its chip and its note (two lines each on a narrow phone) end above Join.
+            center.y = center.y.min((primary.min.y - 204.0).max(title_y + 84.0));
+        }
         let secondary = rect_cs(Vec2::new(w * 0.5, h - 132.0), Vec2::new(bw, 52.0));
         let tertiary = rect_cs(Vec2::new(w * 0.5, h - 72.0), Vec2::new(bw, 46.0));
         Layout { title_y, slots, submit, keys, paste, center, primary, secondary, tertiary }
@@ -936,18 +1005,18 @@ impl Screen for JoinScreen {
                     None => center_text(&p, l.center.y + 44.0, &format!("Join {}'s game?", host.name), theme::ui_bold(24.0), theme::TEXT),
                 };
                 let ky = l.center.y + 44.0 + qh + 26.0;
-                let key = format!("npub1 {key_prefix}");
-                let g = p.layout_no_wrap(key.clone(), theme::numbers(15.0), theme::ACCENT);
-                let kw = g.size().x;
-                let chip = egui::Rect::from_center_size(Pos2::new(w * 0.5, ky), egui::vec2(kw + 28.0, 34.0));
-                p.rect(chip, 17.0, theme::PANEL, Stroke::new(1.0_f32, theme::ACCENT.gamma_multiply(0.5)), StrokeKind::Inside);
-                let kx = chip.min.x + 14.0;
-                p.text(Pos2::new(kx, ky), Align2::LEFT_CENTER, theme::digits(&key), theme::numbers(15.0), theme::ACCENT);
-                let note = if verified {
-                    "Signed in with My Signet. If you know their key, check it matches."
+                // A key means something only with a sign-in behind it: without one,
+                // say that instead.
+                let (key, font, col) = if verified {
+                    (theme::digits(&format!("npub1 {key_prefix}")), theme::numbers(15.0), theme::ACCENT)
                 } else {
-                    "Check this is who you expect before joining."
+                    (NOT_SIGNED_IN.into(), theme::ui_medium(14.0), theme::TEXT_DIM)
                 };
+                let g = p.layout_no_wrap(key, font, col);
+                let chip = egui::Rect::from_center_size(Pos2::new(w * 0.5, ky), egui::vec2(g.size().x + 28.0, 34.0));
+                p.rect(chip, 17.0, theme::PANEL, Stroke::new(1.0_f32, col.gamma_multiply(0.5)), StrokeKind::Inside);
+                p.galley(chip.center() - g.size() * 0.5, g, col);
+                let note = confirm_note(verified, host.attestation.is_some());
                 center_text(&p, ky + 30.0, note, theme::body(13.0), theme::TEXT_DIM);
                 widgets::screen_area(egui, "join-confirm", |ui| {
                     if widgets::neon_button(ui, l.primary.to_egui(), "confirm", "Join", None, ButtonStyle::Primary(theme::ACCENT), true).clicked() {
@@ -1003,11 +1072,13 @@ impl Screen for JoinScreen {
                     if widgets::neon_button(ui, l.primary.to_egui(), "retry", "Try again", None, ButtonStyle::Primary(theme::ACCENT), true).clicked() {
                         act = Some(JoinAction::Retry);
                     }
-                    // A Keep has no code to change and is not on the Wi-Fi next door.
+                    // A Keep is not on the Wi-Fi next door.
                     if !keep && widgets::neon_button(ui, l.secondary.to_egui(), "nearby", "Try Nearby Games", Some("on the same Wi-Fi"), ButtonStyle::Secondary(Color32::from_rgb(0x6d, 0x7c, 0xff)), true).clicked() {
                         act = Some(JoinAction::Nearby);
                     }
-                    if !keep && widgets::neon_button(ui, l.tertiary.to_egui(), "edit", "Enter a different code", None, ButtonStyle::Ghost, true).clicked() {
+                    // Only a typed code can be changed (a Keep has none, and a nearby join
+                    // never leads to the keypad, which is online play).
+                    if matches!(self.target, Some(Target::Code(_))) && widgets::neon_button(ui, l.tertiary.to_egui(), "edit", "Enter a different code", None, ButtonStyle::Ghost, true).clicked() {
                         act = Some(JoinAction::Decline);
                     }
                 });
@@ -1041,7 +1112,7 @@ mod timeout_tests {
     /// The joiner's own app may be the old one, so the text names it first.
     #[test]
     fn a_version_refusal_asks_everyone_to_update() {
-        assert_eq!(rejected(&RejectReason::Version), "This room is on a different version of the game. Update Twang Thang, and ask the others to update too.");
+        assert_eq!(rejected(None, &RejectReason::Version), "This room is on a different version of the game. Update Twang Thang, and ask the others to update too.");
     }
 
     /// A Keep that does not answer, or turns a joiner away, is never called a

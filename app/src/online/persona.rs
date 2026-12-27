@@ -25,7 +25,10 @@ pub const SIGNIN_CALLBACK: &str = "twangthang://signin";
 pub const PERMISSION_REASON: &str = "Twang Thang shows the other players in a game that it's really you.";
 
 /// What a joiner is told when the host refuses its persona.
-pub const REFUSED_TEXT: &str = "The host only lets in players signed in with My Signet, and couldn't confirm yours.";
+pub const REFUSED_TEXT: &str = "To join online you need to be signed in with My Signet, and the host couldn't confirm that you are.";
+/// The same refusal on a nearby join: only a host on an older version, which
+/// lets in nobody without a sign-in, says it there.
+pub const NEARBY_REFUSED_TEXT: &str = "This host only lets in players signed in with My Signet. Ask them to update Twang Thang.";
 /// What a joiner shows when the host's own persona doesn't verify.
 pub const HOST_UNVERIFIED_TEXT: &str = "Couldn't confirm who the host is, so we didn't join.";
 /// A verified seat is re-checked this often (attestations expire).

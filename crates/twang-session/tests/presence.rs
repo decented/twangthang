@@ -1048,6 +1048,71 @@ fn a_real_host_lists_each_seats_name_and_relays_and_the_seat_signs_them() {
     assert!(l.sessions[2].host_problem(), "the epoch lists relays this session never sent");
 }
 
+/// A joiner whose attestation the host does not accept (their clocks differ,
+/// say) plays as a guest: the host forwards neither the attestation nor the
+/// relays, and the joiner still signs, so its seat is proven and nobody is
+/// told that something is wrong with the host.
+#[test]
+fn a_joiner_seated_as_a_guest_still_proves_its_seat() {
+    let (hk, host_sign) = signer_from_keys(&Keys::generate());
+    let (clock, t) = LoopClock::manual();
+    let hub = LoopbackHub::new(clock, 5);
+    let cfg = HostConfig { seed: Some(5), require_persona: Some(PersonaCheck::new(|p| if p.attestation.as_deref() == Some("good") { Ok(()) } else { Err("expired".into()) })), host_pubkey: Some(hk), nearby_guests: true, ..HostConfig::default() };
+    let mut host = HostAuthority::new(Box::new(hub.host()), cfg);
+    host.set_presence_signer(hk, host_sign);
+    let relays = vec!["wss://relay.ava.example/v1".to_string()];
+    let mut sessions: Vec<ClientSession> = Vec::new();
+    for (i, (name, attestation)) in [("Ava", Some("stale")), ("Ben", Some("good")), ("Cat", None)].into_iter().enumerate() {
+        let (pk, sign) = signer_from_keys(&Keys::generate());
+        let persona = PeerPersona { pubkey: pk, attestation: attestation.map(Into::into), inbox_relays: if attestation.is_some() { relays.clone() } else { Vec::new() } };
+        let mut s = ClientSession::new(Box::new(hub.connect_marked(LoopbackConfig::PERFECT, Some(persona), LinkPath::Lan, true)), name, i as u8);
+        s.set_host_pubkey(hk);
+        s.set_presence_signer(pk, sign);
+        s.set_own_inbox_relays(attestation, &relays);
+        sessions.push(s);
+    }
+    for now in (10..3_000).step_by(10) {
+        t.store(now, std::sync::atomic::Ordering::Relaxed);
+        host.update(now);
+        for s in &mut sessions {
+            s.update(now);
+        }
+    }
+    for s in &sessions {
+        assert!(!s.host_problem());
+        for other in &sessions {
+            assert_eq!(s.seat_presence(other.my_slot().unwrap()), SeatPresenceState::Present);
+        }
+        let shown = |i: usize| s.verified_persona(sessions[i].my_slot().unwrap()).cloned().unwrap();
+        assert_eq!(shown(0).attestation, None, "the failed attestation goes no further than the host");
+        assert!(shown(0).inbox_relays.is_empty());
+        assert_eq!((shown(1).attestation.as_deref(), shown(1).inbox_relays), (Some(&b"good"[..]), relays.clone()));
+        assert_eq!(shown(2).attestation, None);
+    }
+}
+
+/// Only a host that seated me as a guest may leave my relays out: while it
+/// shows my attestation, leaving them out is still a host problem.
+#[test]
+fn a_host_that_drops_my_relays_but_not_my_attestation_gets_no_signature() {
+    let (hk, host_sign) = signer_from_keys(&Keys::generate());
+    for guest in [false, true] {
+        let (bob_pk, bob_sign) = bob_pk_and_signer();
+        let mut v = Viewer::new(hk, bob_pk, Some(bob_sign));
+        v.bob.set_own_inbox_relays(Some("att"), &["wss://relay.bob.example/v1".to_string()]);
+        v.seat(1, &[(0, hk), (1, bob_pk)], Some(0));
+        let bytes = if guest { Vec::new() } else { b"att".to_vec() };
+        v.send(ToClient::Persona { slot: 1, pubkey: Some(bob_pk), part: 0, parts: !guest as u8, bytes, inbox_relays: Vec::new() });
+        let members = vec![member(0, hk, [1; 32]), member(1, bob_pk, v.nonce)];
+        let d = presence::digest(&hk, 2, &members);
+        v.send(ToClient::Epoch { epoch_id: 2, members });
+        v.send(ToClient::SeatPresence { slot: 0, epoch_id: 2, sig: host_sign(&d) });
+        v.run(100);
+        assert_eq!(v.presences_sent(), guest as usize, "guest {guest}");
+        assert_eq!(v.bob.host_problem(), !guest, "guest {guest}");
+    }
+}
+
 /// The seat the lobby calls the host's must carry the key the transport
 /// proved, whoever signed for it.
 #[test]

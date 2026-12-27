@@ -1051,6 +1051,24 @@ pub(super) fn remote_humans(
         .collect()
 }
 
+/// A person in the room (the host's own player and anyone still on the
+/// confirm screen included) who has no valid attestation, by name.
+fn not_signed_in(host: &HostAuthority) -> Option<String> {
+    let check = host.cfg.require_persona.as_ref()?;
+    let seated = host
+        .players
+        .values()
+        .filter(|p| !p.bot)
+        .find(|p| check.check(p.persona.as_ref()).is_err())
+        .map(|p| p.name.clone());
+    seated.or_else(|| {
+        host.pending
+            .values()
+            .any(|p| p.path != LinkPath::Bot && check.check(p.persona.as_ref()).is_err())
+            .then(|| "a joiner".to_owned())
+    })
+}
+
 /// Why the host may not arm this room now, if it may not.
 fn arming_refusal(
     host: &HostAuthority,
@@ -1101,6 +1119,10 @@ fn arming_refusal(
             "Arming is LAN-only: {} did not join over the local network.",
             h.2
         ));
+    }
+    // The switch checks every person again, so a guest could never cross it.
+    if let Some(name) = not_signed_in(host) {
+        return Some(format!("Arming needs everyone signed in: {name} is not."));
     }
     if !remote.iter().any(|h| h.0 == selected) {
         return Some("The chosen backup is not a player in this room.".into());
@@ -2735,6 +2757,7 @@ mod tests {
             peer,
             path: LinkPath::Lan,
             persona: None,
+            nearby: false,
         }
     }
     fn frame(peer: PeerKey, len: usize) -> HostNetEvent {
@@ -2995,7 +3018,27 @@ mod tests {
         let slot = host.peer_slot[&seated];
         let name = host.players[&slot].name.clone();
         host.players.get_mut(&slot).unwrap().link = LinkKind::Lan;
+        host.players.get_mut(&slot).unwrap().persona = Some(crate::PeerPersona {
+            pubkey: [7; 32],
+            attestation: Some("signed in".into()),
+            inbox_relays: Vec::new(),
+        });
         assert_eq!(arming_refusal(&host, &bots, &network, seated), None);
+        // A guest anywhere in the room (seated, or still on the confirm
+        // screen) refuses it: the switch could never seat them again.
+        host.cfg.require_persona = Some(crate::PersonaCheck::new(|_| Err("not signed in".into())));
+        assert_eq!(
+            arming_refusal(&host, &bots, &network, seated),
+            Some(format!("Arming needs everyone signed in: {name} is not."))
+        );
+        host.cfg.require_persona = Some(crate::PersonaCheck::new(|_| Ok(())));
+        assert_eq!(arming_refusal(&host, &bots, &network, seated), None);
+        host.pending.insert(99, super::super::super::Pending { path: LinkPath::Lan, since: 0, persona: None, needs_accept: false, accepted: false, hello: None });
+        assert_eq!(
+            arming_refusal(&host, &bots, &network, seated),
+            Some("Arming needs everyone signed in: a joiner is not.".into())
+        );
+        host.pending.clear();
         host.players.get_mut(&slot).unwrap().link = LinkKind::Relayed;
         assert_eq!(
             arming_refusal(&host, &bots, &network, seated),
@@ -3025,6 +3068,7 @@ mod tests {
                 peer: 9,
                 path: LinkPath::Bluetooth,
                 persona: None,
+                nearby: false,
             }),
             Ok(None)
         ));

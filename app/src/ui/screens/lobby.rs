@@ -14,14 +14,21 @@
 //! players are ready, and holding the button for a second starts the match now (2+ players)
 //! with everyone seated, ready or not. Duel or Party follows from the count.
 //!
+//! **Nearby only:** a room hosted from Nearby has no online code, so none of
+//! the code, QR and invite parts: friends join from their own Nearby screen.
+//! Nobody in it has to be signed in. A guest's seat is the plain typed name
+//! and a neutral "not signed in", with no tick and no warning; the same goes
+//! for a guest who joins an online room over its LAN or Bluetooth door.
+//!
 //! **Bluetooth:** a host with Bluetooth ready also advertises over BLE; the
 //! same room is then reachable both ways (`HostLink`). The card says so and
 //! walks the player through permission / switching Bluetooth on. A Bluetooth
 //! joiner who confirmed is *not* seated: a "Someone nearby wants to join" row
 //! names it by the viewer's contact label with the tick when it is a contact,
 //! else by the name it typed with a dim "verified key · npub…" line, or its
-//! short npub and "unverified" when it can't be proven (never the radio's
-//! label), with Accept and Kick.
+//! typed name and "not signed in" when it is a guest, or its short npub and
+//! "unverified" when its sign-in can't be proven (never the radio's label),
+//! with Accept and Kick.
 //!
 //! **Bots:** under the invite buttons the host has "Bots: - N +" and one
 //! Easy / Normal / Hard choice for all of them (people plus bots are at most 8; a
@@ -32,7 +39,7 @@
 //!
 //! **Joiner:** the same list, "Waiting for everyone to be ready", and Ready.
 //!
-//! Personas: the host admits only joiners whose attestation
+//! Personas: the host admits online only joiners whose attestation
 //! verifies for their proven key, but that proves who a key belongs to, not
 //! that its owner is in this lobby now. A seat shows a contact label, the
 //! verified mark and the tier only when the session proved the player present
@@ -143,7 +150,8 @@ pub struct PromptIdentity {
     /// `name` is my label for them, and the mark and tier are drawn.
     pub contact: Option<SeatContact>,
     /// Drawn after the name, dim and never ticked: the "verified key · npub…"
-    /// line of a proven non-contact, or what an unverified joiner typed.
+    /// line of a proven non-contact, a guest's "not signed in", or what an
+    /// unverified joiner typed.
     pub aside: Option<String>,
 }
 
@@ -203,6 +211,9 @@ pub struct LobbyScreen {
     demo_code: Option<String>,
     /// Screenshots and tests: show the room as nearby-only.
     demo_nearby: bool,
+    /// This screen opened the room without an online code: nothing about one
+    /// is ever offered, not even while the room is still opening.
+    nearby_room: bool,
     /// Seats already flagged as unverified (one notice each).
     warned: std::collections::HashSet<Slot>,
     /// When (`t`) each listed seat was first seen: no warning before it settles.
@@ -280,6 +291,11 @@ impl LobbyScreen {
         Transition::To(Box::new(Self::new_host(ctx)))
     }
 
+    /// Host a nearby-only room: no online code, and no sign-in needed.
+    pub fn host_nearby(ctx: &mut Ctx) -> Transition {
+        Transition::To(Box::new(Self::new_host_in(ctx, true)))
+    }
+
     pub fn host_with_invites(ctx: &mut Ctx, selected: Vec<nostr::PublicKey>) -> Transition {
         let mut s = Self::new_host(ctx);
         s.panel = FriendsPanel::with_selected(selected);
@@ -289,7 +305,12 @@ impl LobbyScreen {
     }
 
     fn new_host(ctx: &mut Ctx) -> Self {
-        let mut s = Self::with(Self::host_match(ctx, false));
+        Self::new_host_in(ctx, false)
+    }
+
+    fn new_host_in(ctx: &mut Ctx, nearby: bool) -> Self {
+        let mut s = Self::with(Self::host_match(ctx, nearby));
+        s.nearby_room = nearby;
         // Bluetooth is a choice the host made earlier on this device, never a
         // default: off until turned on in the lobby.
         s.bt_want = ctx.profile.bluetooth_host;
@@ -300,15 +321,19 @@ impl LobbyScreen {
     /// A new hosted room: with an online code, or `nearby` only (no relays,
     /// the only kind a backup can protect).
     fn host_match(ctx: &mut Ctx, nearby: bool) -> OnlineMatch {
-        let full = ctx.online.display_name().unwrap_or_else(|| ctx.profile.name.clone());
+        // Nearby, a host without a valid sign-in is a guest like anyone else:
+        // the name set on this phone, no attestation, no relays.
+        let guest = nearby && ctx.online.plays_as_guest();
+        let full = ctx.online.display_name().filter(|_| !guest).unwrap_or_else(|| ctx.profile.name.clone());
         let room_name: String = full.chars().take(24).collect();
-        let play = ctx.online.play_name(&ctx.profile.name);
+        let play = if nearby { ctx.online.nearby_name(&ctx.profile.name) } else { ctx.online.play_name(&ctx.profile.name) };
+        let (attestation, inbox_relays) = if nearby { ctx.online.nearby_proof() } else { (ctx.online.attestation_json(), ctx.online.inbox_relays()) };
         let handle = if nearby { ctx.online.host_room_nearby(&room_name) } else { ctx.online.host_room(&room_name) };
         let link = HostLink::new(handle);
         let own = twang_session::PeerPersona {
             pubkey: ctx.online.runtime_pubkey().to_bytes(),
-            attestation: ctx.online.attestation_json(),
-            inbox_relays: ctx.online.inbox_relays(),
+            attestation,
+            inbox_relays,
         };
         ctx.online.platform.set_multicast_lock(true);
         let keys = ctx.online.runtime_keys().clone();
@@ -335,7 +360,7 @@ impl LobbyScreen {
     /// The host's open room has no relays (the room a host protects): its
     /// code, QR and invites can't reach anyone, and friends join from Nearby.
     pub fn nearby_only(&self) -> bool {
-        self.demo_nearby || self.m.as_ref().and_then(|m| m.link()).is_some_and(|l| l.is_ready() && l.relays().1 == 0)
+        self.demo_nearby || self.nearby_room || self.m.as_ref().and_then(|m| m.link()).is_some_and(|l| l.is_ready() && l.relays().1 == 0)
     }
 
     /// "Protect this room?" is up (tests).
@@ -387,6 +412,7 @@ impl LobbyScreen {
         log::info!("[lobby] the room reopened nearby-only to be protected ({bots} bots)");
         let colour = self.bt_colour;
         *self = Self::with(m);
+        self.nearby_room = true;
         self.bt_colour = colour;
     }
 
@@ -408,7 +434,7 @@ impl LobbyScreen {
 
     /// A lobby over any match (demos, tests).
     pub fn with(m: OnlineMatch) -> LobbyScreen {
-        LobbyScreen { m: Some(m), t: 0.0, toast: None, sheet_open: false, panel: FriendsPanel::new(), invite_on_open: false, opened_at: crate::online::persona::unix_now(), sheet_t: 0.0, demo_code: None, demo_nearby: false, warned: Default::default(), seat_since: HashMap::new(), warn_toast: None, back_arm: Default::default(), scroll: 0.0, problem: false, room_failure: None, seat_contacts: Vec::new(), contacts_t: f32::MAX, present: HashMap::new(), bt_want: false, bt_colour: None, pairing: PairingDriver::new(), last_update: None, pause_until: None, relays_were_up: 0, hold: Hold::default(), last_beat: None, last_end: None, go: false, picker: None, protect_sheet: false, mig_delay: Default::default() }
+        LobbyScreen { m: Some(m), t: 0.0, toast: None, sheet_open: false, panel: FriendsPanel::new(), invite_on_open: false, opened_at: crate::online::persona::unix_now(), sheet_t: 0.0, demo_code: None, demo_nearby: false, nearby_room: false, warned: Default::default(), seat_since: HashMap::new(), warn_toast: None, back_arm: Default::default(), scroll: 0.0, problem: false, room_failure: None, seat_contacts: Vec::new(), contacts_t: f32::MAX, present: HashMap::new(), bt_want: false, bt_colour: None, pairing: PairingDriver::new(), last_update: None, pause_until: None, relays_were_up: 0, hold: Hold::default(), last_beat: None, last_end: None, go: false, picker: None, protect_sheet: false, mig_delay: Default::default() }
     }
 
     pub fn with_demo_code(mut self, code: &str) -> LobbyScreen {
@@ -528,6 +554,8 @@ impl LobbyScreen {
         let can = show_protect
             && m.is_host()
             && m.lobby().is_some()
+            // A backup can only take over people who are signed in.
+            && !m.has_guests()
             && matches!(
                 state,
                 MigrationState::Idle
@@ -593,7 +621,8 @@ impl LobbyScreen {
     /// proven joiner is the name it typed in its Hello, plain, with no tick
     /// (any stranger with a free persona can type "Mum"), and the dim
     /// "verified key · npub…" line after it (its short npub alone when it
-    /// typed nothing). A joiner whose attestation doesn't verify is its proven
+    /// typed nothing). A guest (no attestation) is the name it typed and "not
+    /// signed in", neutral. A joiner whose attestation doesn't verify is its proven
     /// key's short npub and "unverified", no mark, with the typed name as a
     /// dim aside. Never the radio's label.
     pub fn prompt_identity(&self, pr: &JoinPrompt) -> PromptIdentity {
@@ -606,6 +635,9 @@ impl LobbyScreen {
                 let aside = if pr.hello_name.is_empty() { None } else { s.key_line };
                 PromptIdentity { name: s.name, colour: theme::TEXT, contact: s.contact, aside }
             }
+            // A guest has only a typed name: shown as that, in the plain dim colour,
+            // and never looked up among my contacts.
+            Who::Guest => PromptIdentity { name: twang_session::proto::clean_name(&pr.hello_name), colour: theme::TEXT_DIM, contact: None, aside: Some(NOT_SIGNED_IN.into()) },
             Who::Unverified { npub } => PromptIdentity { name: format!("{npub} · unverified"), colour: theme::DANGER, contact: None, aside: says() },
         }
     }
@@ -619,7 +651,7 @@ impl LobbyScreen {
 
     /// The room as the Friends list needs it (host only, once the room has a code).
     pub fn host_info(&self, ctx: &Ctx) -> Option<HostInfo> {
-        if !self.is_host() {
+        if !self.is_host() || self.nearby_only() {
             return None;
         }
         let code = self.code()?;
@@ -667,6 +699,10 @@ impl LobbyScreen {
     }
 
     pub fn act(&mut self, a: LobbyAction, ctx: &mut Ctx) -> Transition {
+        // A nearby-only room has nothing to send, and nobody online to send it to.
+        if self.nearby_only() && matches!(a, LobbyAction::Share | LobbyAction::Copy | LobbyAction::OpenInvites | LobbyAction::ConnectContacts | LobbyAction::Friends(_)) {
+            return Transition::None;
+        }
         match a {
             LobbyAction::Leave => {
                 self.room_failure = None;
@@ -935,6 +971,12 @@ impl LobbyScreen {
 
 /// A nearby-only room's card: how friends join, in place of the code.
 pub const NEARBY_ONLY_LINE: &str = "Same Wi-Fi only — friends join from Nearby";
+/// ...and while its Bluetooth is on.
+pub const NEARBY_ONLY_LINE_BT: &str = "Wi-Fi or Bluetooth here — friends join from Nearby";
+/// Under it, for a host who is signed out.
+pub const NEARBY_SIGNED_OUT: &str = "Nearby only. Sign in to play online.";
+/// A guest's mark, on a seat and at the Accept prompt.
+pub const NOT_SIGNED_IN: &str = "not signed in";
 
 struct Layout {
     card: Rect,
@@ -975,7 +1017,7 @@ impl LobbyScreen {
         // below it can use the card's whole width.
         let narrow = widgets::narrow(w);
         // A joiner's card carries one more line when the room has a protection state.
-        let card_h = if !host { 112.0 + if migration::client_note(&mig).is_some() { 24.0 } else { 0.0 } } else if nearby { 156.0 } else if narrow { 204.0 } else { 198.0 };
+        let card_h = if !host { 112.0 + if migration::client_note(&mig).is_some() { 24.0 } else { 0.0 } } else if nearby { if ctx.online.signed_in() { 156.0 } else { 180.0 } } else if narrow { 204.0 } else { 198.0 };
         let card = Rect::from_min_size(Vec2::new(16.0, top + 56.0), Vec2::new(w - 32.0, card_h));
         let qs = if !host { card_h - 28.0 } else if narrow { 112.0 } else { 144.0 };
         let qr = Rect::from_min_size(Vec2::new(card.max.x - 14.0 - qs, card.min.y + 14.0), Vec2::new(qs, qs));
@@ -1442,7 +1484,8 @@ impl Screen for LobbyScreen {
                         }
                     }
                     // A bot is the host's own: nothing to prove, nothing to warn about.
-                    Seat::Checking | Seat::Bot => {}
+                    // Nor about a guest: it claims nothing beyond its typed name.
+                    Seat::Checking | Seat::Bot | Seat::Guest => {}
                     // Once per seat per connection: a seat that warned stays warned
                     // (it clears only when the player leaves the seat).
                     Seat::Unproven | Seat::Unverified(_) if age >= SEAT_SETTLE_SECS => {
@@ -1465,7 +1508,7 @@ impl Screen for LobbyScreen {
         }
         let refused = m.take_refusals();
         if !refused.is_empty() {
-            self.toast = Some(("Someone tried to join without a My Signet sign-in, so they weren't let in.".into(), 3.4));
+            self.toast = Some(("Someone tried to join online without a My Signet sign-in, so they weren't let in.".into(), 3.4));
         }
         if let Some(link) = m.link() {
             let peers = m.verified_personas().len();
@@ -1566,9 +1609,14 @@ impl Screen for LobbyScreen {
         if host && nearby {
             // No relays: the code and QR reach nobody. Say how friends join.
             widgets::section(&p, Pos2::new(card.min.x + 18.0, card.min.y + 22.0), "NEARBY ONLY");
-            let g = p.layout(NEARBY_ONLY_LINE.to_string(), theme::ui_bold(17.0), theme::TEXT, card.width() - 34.0);
+            let line = if matches!(self.bt_status(), BtStatus::On { .. }) { NEARBY_ONLY_LINE_BT } else { NEARBY_ONLY_LINE };
+            let g = p.layout(line.to_string(), theme::ui_bold(17.0), theme::TEXT, card.width() - 34.0);
             probe.nearby = egui::Rect::from_min_size(Pos2::new(card.min.x + 16.0, card.min.y + 40.0), g.size());
             p.galley(probe.nearby.min, g, theme::TEXT);
+            if !ctx.online.signed_in() {
+                let at = Pos2::new(card.min.x + 16.0, card.max.y - 84.0);
+                widgets::text_choice(&p, at, &[NEARBY_SIGNED_OUT], theme::body(12.5), theme::TEXT_DIM, card.width() - 32.0);
+            }
         }
         if host && !nearby {
             widgets::section(&p, Pos2::new(card.min.x + 18.0, card.min.y + 22.0), "ROOM CODE");
@@ -1729,10 +1777,12 @@ impl Screen for LobbyScreen {
             }
             // Only a seat proven present shows its persona; every other seat
             // shows the plain `Hello` name, dimmed, with a spinner (checking)
-            // or the "unverified" mark.
+            // or the "unverified" mark. A guest's typed name is plain, with a
+            // quiet "not signed in" where there is room for it.
             let shown = seat.map(|s| s.shown_name()).unwrap_or(&pl.name);
             let present = seat.is_some_and(|s| s.seat.is_present()) || is_bot;
-            let key_line = seat.and_then(|s| s.shown.key_line.as_deref());
+            let guest = seat.is_some_and(|s| s.seat == Seat::Guest);
+            let key_line = if guest { Some(NOT_SIGNED_IN) } else { seat.and_then(|s| s.shown.key_line.as_deref()) };
             let ny = if key_line.is_some() { r.center().y - 7.0 } else { r.center().y };
             // What follows the name on its line: the seat mark, then the handicap.
             let name_font = theme::ui_bold(16.0);
@@ -1749,11 +1799,12 @@ impl Screen for LobbyScreen {
                     Some(Seat::Present(_)) => (if seat.is_some_and(|s| s.tick()) { 12.0 } else { -6.0 }) + tier_w,
                     Some(Seat::Checking) => 18.0,
                     Some(Seat::Bot) => 24.0,
+                    Some(Seat::Guest) => -6.0,
                     _ => text_w("unverified", &unv_font) + 6.0,
                 };
             let room = geo.name_right - name_x - after_name - hc_w - 6.0;
             let shown = widgets::fit_text(&p, shown, name_font.clone(), room.max(18.0));
-            let nr = p.text(Pos2::new(name_x, ny), Align2::LEFT_CENTER, &shown, name_font, if present { theme::TEXT } else { theme::TEXT_DIM });
+            let nr = p.text(Pos2::new(name_x, ny), Align2::LEFT_CENTER, &shown, name_font, if present || guest { theme::TEXT } else { theme::TEXT_DIM });
             if let Some(k) = key_line {
                 let k = widgets::fit_text(&p, k, theme::body(10.5), geo.name_right - name_x);
                 p.text(Pos2::new(name_x, r.center().y + 11.0), Align2::LEFT_CENTER, k, theme::body(10.5), theme::TEXT_FAINT);
@@ -1782,6 +1833,8 @@ impl Screen for LobbyScreen {
                     robot_badge(&p, Pos2::new(x + 8.0, ny), theme::TEXT_DIM);
                     x += 24.0;
                 }
+                // Said under the name, like a key line.
+                Some(Seat::Guest) => x -= 6.0,
                 _ => {
                     let ur = p.text(Pos2::new(x - 2.0, r.center().y + 1.0), Align2::LEFT_CENTER, "unverified", unv_font, theme::DANGER);
                     x = ur.max.x + 8.0;
@@ -2143,12 +2196,12 @@ impl Screen for LobbyScreen {
 pub const SEAT_SETTLE_SECS: f32 = twang_session::presence::CHECKING_MS as f32 / 1000.0;
 
 /// The one-time lobby warning for a seat that is not verified, or `None` for
-/// a seat that needs none. A seat that merely never proved it is in this lobby
+/// a seat that needs none (a guest's among them). A seat that merely never proved it is in this lobby
 /// gets the plain one; a seat whose attestation fails verification keeps the
 /// stronger wording.
 pub fn seat_warning(name: &str, seat: &Seat) -> Option<String> {
     match seat {
-        Seat::Present(_) | Seat::Checking | Seat::Bot => None,
+        Seat::Present(_) | Seat::Checking | Seat::Bot | Seat::Guest => None,
         Seat::Unproven => Some(format!("{name} isn't verified \u{2014} they might not be who they say.")),
         Seat::Unverified(_) => Some(format!("{name}'s My Signet persona couldn't be verified. Leave if you don't trust this game.")),
     }
