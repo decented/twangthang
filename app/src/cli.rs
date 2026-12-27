@@ -98,6 +98,14 @@ pub enum ShotScene {
     LobbyHandicap,
     /// The host lobby of a nearby-only (protected) room: no code, QR or invites.
     LobbyNearby,
+    /// Signed out: Home, the first launch's How to play card, the sign-in page
+    /// as Host opens it, and a nearby lobby where nobody is signed in.
+    HomeSignedOut,
+    FirstLaunch,
+    SignInHost,
+    LobbySignedOut,
+    /// A nearby game's results, the others in it not signed in.
+    ResultsSignedOut,
     /// Nearby with Bluetooth ready and two Bluetooth games in range.
     NearbyBt,
     /// Nearby with Bluetooth permission still to ask for (the card).
@@ -265,6 +273,11 @@ impl ShotScene {
             "lobby-bt" => ShotScene::LobbyBt,
             "lobby-handicap" => ShotScene::LobbyHandicap,
             "lobby-nearby" => ShotScene::LobbyNearby,
+            "home-signed-out" => ShotScene::HomeSignedOut,
+            "first-launch" => ShotScene::FirstLaunch,
+            "signin-host" | "sign-in-host" => ShotScene::SignInHost,
+            "lobby-signed-out" => ShotScene::LobbySignedOut,
+            "results-signed-out" => ShotScene::ResultsSignedOut,
             "nearby-bt" => ShotScene::NearbyBt,
             "nearby-bt-permission" => ShotScene::NearbyBtPermission,
             "settings" => ShotScene::Settings,

@@ -1115,6 +1115,23 @@ fn a_signed_out_nearby_lobby_fits_320_360_and_412_dp() {
     assert!(problems.is_empty(), "layout problems:\n{}", problems.join("\n"));
 }
 
+/// The screens a signed-out player meets, as `--scene` stages them; the results
+/// say "not signed in" on every guest's row.
+#[test]
+fn the_signed_out_scenes_fit_320_360_and_412_dp() {
+    let mut problems = Vec::new();
+    for (w, h, ppp) in [(320.0, 640.0, 2.0), (360.0, 740.0, 2.0), (412.0, 915.0, 2.625)] {
+        for scene in [ShotScene::HomeSignedOut, ShotScene::FirstLaunch, ShotScene::SignInHost, ShotScene::LobbySignedOut, ShotScene::ResultsSignedOut] {
+            let r = render_staged(scene, w, h, ppp, 1.0, |p| assert!(!p.engine.online.signed_in(), "{scene:?}"));
+            check_rendered(&r, scene, w, &mut problems);
+            let said = r.texts.iter().filter(|t| t.s == super::screens::lobby::NOT_SIGNED_IN).count();
+            let seats = if matches!(scene, ShotScene::LobbySignedOut | ShotScene::ResultsSignedOut) { 3 } else { 0 };
+            assert_eq!(said, seats, "{scene:?} at {w}x{h}: {:?}", r.texts.iter().map(|t| &t.s).collect::<Vec<_>>());
+        }
+    }
+    assert!(problems.is_empty(), "layout problems:\n{}", problems.join("\n"));
+}
+
 /// The question before joining a host who is not signed in, and sign-in with
 /// the way past it that Host and Join offer.
 #[test]
