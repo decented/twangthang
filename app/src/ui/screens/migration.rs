@@ -149,7 +149,7 @@ pub fn view(state: &MigrationState, is_host: bool) -> View {
 /// A "Name: reason" line of who a protected room left out, in plain words.
 fn plain_line(line: &str) -> String {
     match line.split_once(": ") {
-        Some((name, reason)) => format!("{name}: {}", plain_reason(reason)),
+        Some((name, reason)) => format!("{}: {}", crate::ui::who::plain(name), plain_reason(reason)),
         None => plain_reason(line),
     }
 }
@@ -159,6 +159,8 @@ fn plain_line(line: &str) -> String {
 /// logs; only what is drawn changes. Unknown reasons with technical words
 /// read as a plain failure; plain ones are kept.
 pub fn plain_reason(reason: &str) -> String {
+    // It may name a player, by the name they typed.
+    let reason = &crate::ui::who::without_marks(reason);
     let reason = reason.trim();
     // A switch that failed and fell back to the lobby: the cause, then where it went.
     if let Some(cause) = reason.strip_suffix(" Rejoining the lobby unarmed.") {
@@ -179,6 +181,10 @@ pub fn plain_reason(reason: &str) -> String {
         } else {
             format!("{name} joined by Bluetooth. {wifi}")
         };
+    }
+    if let Some(who) = reason.strip_prefix("Arming needs everyone signed in: ").and_then(|r| r.strip_suffix(" is not.")) {
+        let who = if who == "a joiner" { "Someone joining" } else { who };
+        return format!("{who} isn't signed in. Everyone in a protected room needs My Signet.");
     }
     if reason.contains("over a Bluetooth link") {
         return format!("This phone joined by Bluetooth. {wifi}");
@@ -1001,7 +1007,7 @@ pub fn candidates(lobby: &LobbyView, me: Slot) -> Vec<Candidate> {
         .filter(|p| !p.bot && p.slot != me && Some(p.slot) != lobby.host_slot)
         .map(|p| Candidate {
             slot: p.slot,
-            name: p.name.clone(),
+            name: crate::ui::who::plain(&p.name),
             style: p.style,
         })
         .collect()
@@ -1012,7 +1018,7 @@ pub fn host_name(lobby: &LobbyView) -> String {
     lobby
         .host_slot
         .and_then(|h| lobby.players.iter().find(|p| p.slot == h))
-        .map_or_else(|| "The host".to_string(), |p| p.name.clone())
+        .map_or_else(|| "The host".to_string(), |p| crate::ui::who::plain(&p.name))
 }
 
 /// What the picker reports.
@@ -1630,6 +1636,8 @@ mod tests {
             ("Arming is LAN-only: this room was opened with an online code.", "This room has an online code. Only a room on one Wi-Fi can have a backup."),
             ("Arming is refused while Bluetooth players are in the room (Kim).", "Kim joined by Bluetooth. A backup needs everyone on the same Wi-Fi."),
             ("Arming is refused while Bluetooth players are in the room (a joiner).", "Someone is joining by Bluetooth. A backup needs everyone on the same Wi-Fi."),
+            ("Arming needs everyone signed in: Kim is not.", "Kim isn't signed in. Everyone in a protected room needs My Signet."),
+            ("Arming needs everyone signed in: a joiner is not.", "Someone joining isn't signed in. Everyone in a protected room needs My Signet."),
             ("Arming is refused over a Bluetooth link.", "This phone joined by Bluetooth. A backup needs everyone on the same Wi-Fi."),
             ("Arming is LAN-only: Kim did not join over the local network.", "Kim isn't on the same Wi-Fi."),
             ("Arming is LAN-only: this device did not join over the local network.", "This phone isn't on the host's Wi-Fi."),

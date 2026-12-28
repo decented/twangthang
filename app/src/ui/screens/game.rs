@@ -495,7 +495,7 @@ fn kept_roster(old: &StyledRoster, mut fresh: StyledRoster) -> StyledRoster {
 
 /// Names and colours from the lobby (falls back to slot colours).
 fn roster_of(m: &MatchDriver) -> StyledRoster {
-    let players = m.me().lobby().map(|l| l.players.iter().map(|p| (p.slot, p.name.clone(), p.style)).collect()).unwrap_or_default();
+    let players = m.me().lobby().map(|l| l.players.iter().map(|p| (p.slot, crate::ui::who::plain(&p.name), p.style)).collect()).unwrap_or_default();
     StyledRoster { players }
 }
 

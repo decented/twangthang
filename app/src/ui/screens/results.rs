@@ -201,7 +201,7 @@ impl ResultsScreen {
     /// The seated players (not me) who are not ready yet, from the host's roster.
     fn not_ready_names(&self) -> Vec<String> {
         let me = self.me;
-        self.m.as_ref().and_then(|m| m.me().lobby()).map(|l| l.players.iter().filter(|p| p.slot != me && !p.ready).map(|p| p.name.clone()).collect()).unwrap_or_default()
+        self.m.as_ref().and_then(|m| m.me().lobby()).map(|l| l.players.iter().filter(|p| p.slot != me && !p.ready).map(|p| who::plain(&p.name)).collect()).unwrap_or_default()
     }
 
     /// How many players the host's roster holds (me included).
@@ -276,6 +276,21 @@ impl ResultsScreen {
         match a {
             ResultsAction::AcceptInvite => {
                 let Some(inv) = ctx.online.invites().first().cloned() else { return Transition::None };
+                // An invite is online play. After a nearby game this player may not be ready for it.
+                let link = crate::online::invite_link::InviteLink { code: inv.payload.code.clone() };
+                match super::home::gate(super::signin::After::Invite(link), super::play_online::Return::Home, ctx) {
+                    super::home::Gate::Ready => {}
+                    super::home::Gate::Toast(why) => {
+                        self.toast = Some((why.into(), 3.2));
+                        return Transition::None;
+                    }
+                    super::home::Gate::Redirect(t) => {
+                        if let Some(mut m) = self.m.take() {
+                            m.leave();
+                        }
+                        return t;
+                    }
+                }
                 ctx.online.dismiss_invite(&inv.id);
                 if let Some(mut m) = self.m.take() {
                     m.leave();
@@ -647,7 +662,11 @@ impl Screen for ResultsScreen {
             let hc_txt = crate::util::handicap_text(pl.handicap);
             let hc_w = p.layout_no_wrap(hc_txt.clone(), hc_font.clone(), egui::Color32::WHITE).size().x;
             p.text(Pos2::new(right, y + 1.0), Align2::RIGHT_CENTER, hc_txt, hc_font, if pl.handicap == twang_core::HANDICAP_DEFAULT { theme::TEXT_FAINT } else { theme::GOLD });
-            name_cell(&p, shown, me, x_of(0.02) + 16.0, y, right - hc_w - HANDICAP_GAP);
+            // A guest's row says so, quietly, where a second line fits.
+            let guest = self.m.as_ref().and_then(|m| m.online()).is_some_and(|o| o.seat(pl.slot) == Seat::Guest);
+            let (x, name_right) = (x_of(0.02) + 16.0, right - hc_w - HANDICAP_GAP);
+            let two_lines = guest && l.row_h >= 26.0 && guest_line(&p, x, y, name_right);
+            name_cell(&p, shown, me, x, if two_lines { y - 5.0 } else { y }, name_right);
             let vals = [pl.goals, pl.stats.power_shots, pl.stats.catches, pl.stats.longest_rally];
             for ((_, f), v) in cols.iter().zip(vals) {
                 p.text(Pos2::new(x_of(*f), y), Align2::CENTER_CENTER, v.to_string(), theme::stat(15.0), if v > 0 { theme::TEXT } else { theme::TEXT_FAINT });
@@ -676,7 +695,7 @@ impl Screen for ResultsScreen {
         let table_win = egui::Rect::from_min_max(Pos2::new(0.0, l.table_top + 30.0), Pos2::new(w, l.table_top + 30.0 + l.table_h));
         let ready = self.is_ready();
         let alone = self.player_count() < 2;
-        let invite = ctx.online.invites().first().map(|i| (i.display_sender(), invite_banner_sub(i.from_contact())));
+        let invite = ctx.online.invites().first().map(|i| (who::sender(i), invite_banner_sub(i.from_contact())));
         let online_host = self.is_online_host();
         let waiting = if online_host { hold::waiting_line(&self.not_ready_names()) } else { None };
         widgets::screen_area(egui, "results", |ui| {
@@ -820,6 +839,17 @@ fn name_cell(p: &egui::Painter, shown: &Shown, me: &str, x: f32, y: f32, right: 
         }
     }
     covered
+}
+
+/// "not signed in" under a guest's name, left edge at `x`. False, and nothing
+/// drawn, when it would not end by `right`.
+fn guest_line(p: &egui::Painter, x: f32, y: f32, right: f32) -> bool {
+    let g = p.layout_no_wrap(super::lobby::NOT_SIGNED_IN.into(), theme::body(9.0), theme::TEXT_FAINT);
+    let fits = x + g.size().x <= right;
+    if fits {
+        p.galley(Pos2::new(x, y + 7.5 - g.size().y * 0.5), g, theme::TEXT_FAINT);
+    }
+    fits
 }
 
 /// The banner's second line: a name from the played-with book is a stranger's

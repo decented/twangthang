@@ -15,6 +15,7 @@ use crate::render::Canvas;
 use crate::ui::widgets::{self, ButtonStyle};
 use nostr_release_kit::{UpdateTone, UpdateView};
 use crate::ui::colour_picker::{ColourPicker, Outcome};
+use crate::ui::name_field::{self, NameField};
 use crate::ui::theme;
 use crate::ui::pairing::PairingDriver;
 use crate::ui::result_sharing::PublicProfileAccess;
@@ -196,6 +197,8 @@ pub struct SettingsScreen {
     press: f32,
     /// What is typed in the "Add a relay" field.
     relay_input: String,
+    /// Signed out: the name nearby players see.
+    name: NameField,
     /// The "using defaults" notice has been toasted (once per time it appears).
     notice_shown: bool,
     /// The Last crash card: the newest report's title and how many are kept
@@ -234,6 +237,7 @@ impl SettingsScreen {
             sign_out_armed: 0.0,
             press: 0.0,
             relay_input: String::new(),
+            name: NameField::default(),
             notice_shown: false,
             crash: None,
             picker: None,
@@ -698,6 +702,9 @@ impl Screen for SettingsScreen {
         let highlight = self.highlight;
         let mut scroll_to_contacts = std::mem::take(&mut self.scroll_to_contacts);
         let mut relay_input = std::mem::take(&mut self.relay_input);
+        let mut name_input = std::mem::take(&mut self.name);
+        let profile_name = ctx.profile.name.clone();
+        let mut typed_name: Option<String> = None;
         let mut scroll_to_relays = std::mem::take(&mut self.scroll_to_relays);
         let mut scroll_to_saved = std::mem::take(&mut self.scroll_to_saved);
         let armed = self.sign_out_armed > 0.0;
@@ -758,9 +765,11 @@ impl Screen for SettingsScreen {
 
                 // ── Persona ──
                 label(ui, "PROFILE");
-                let r = row(ui, if signed_in { 118.0 } else { 96.0 });
+                let r = row(ui, if signed_in { 118.0 } else { 92.0 + name_field::HEIGHT + 14.0 });
+                // Signed out, the name others see nearby goes under the rest.
+                let cy = if signed_in { r.center().y } else { r.min.y + 46.0 };
                 widgets::card(ui.painter(), r, theme::PANEL_EDGE);
-                let orb = Pos2::new(r.min.x + 40.0, r.center().y);
+                let orb = Pos2::new(r.min.x + 40.0, cy);
                 widgets::style_disc(ui.painter(), orb, 22.0, &my_color);
                 widgets::style_ring(ui.painter(), orb, 26.0, 1.5, &my_color, 0.6);
                 let initial: String = name.as_deref().and_then(|n| n.chars().next()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
@@ -791,13 +800,16 @@ impl Screen for SettingsScreen {
                         act = Some(SettingsAction::SignOut);
                     }
                 } else {
-                    ui.painter().text(Pos2::new(r.min.x + 76.0, r.center().y - 11.0), Align2::LEFT_CENTER, "Not signed in", theme::ui_bold(18.0), theme::TEXT);
-                    let b = egui::Rect::from_center_size(Pos2::new(r.max.x - 66.0, r.center().y), egui::vec2(108.0, 42.0));
+                    let b = egui::Rect::from_center_size(Pos2::new(r.max.x - 66.0, cy), egui::vec2(108.0, 42.0));
                     let room = b.min.x - 8.0 - (r.min.x + 76.0);
-                    widgets::text_choice(ui.painter(), Pos2::new(r.min.x + 76.0, r.center().y + 13.0), &["Online play needs My Signet", "Online needs My Signet", "Needs My Signet"], theme::body(13.0), theme::TEXT_DIM, room);
+                    let (font, line) = widgets::fit_line(ui.painter(), "Not signed in", theme::ui_bold, 18.0, 12.0, room);
+                    ui.painter().text(Pos2::new(r.min.x + 76.0, cy - 11.0), Align2::LEFT_CENTER, line, font, theme::TEXT);
+                    widgets::text_choice(ui.painter(), Pos2::new(r.min.x + 76.0, cy + 13.0), &["Online play needs My Signet", "Online needs My Signet", "Needs My Signet", "To play online"], theme::body(13.0), theme::TEXT_DIM, room);
                     if widgets::neon_button(ui, b, "signin", "Sign in", None, ButtonStyle::Primary(theme::ACCENT), true).clicked() {
                         act = Some(SettingsAction::SignIn);
                     }
+                    let field = egui::Rect::from_min_max(Pos2::new(r.min.x + 16.0, r.max.y - 14.0 - name_field::HEIGHT), Pos2::new(r.max.x - 16.0, r.max.y - 14.0));
+                    typed_name = name_input.show(ui, field, &profile_name);
                 }
 
                 // ── Online play, with no bunker: the approval and its date ──
@@ -1191,6 +1203,11 @@ impl Screen for SettingsScreen {
             }
         });
         self.relay_input = relay_input;
+        self.name = name_input;
+        if let Some(t) = typed_name {
+            name_field::set(ctx.profile, &t);
+            ctx.profile.save(ctx.data_dir);
+        }
         // Long-press timing.
         if pressing {
             self.press += ctx.dt;

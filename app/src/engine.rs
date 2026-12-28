@@ -60,6 +60,10 @@ pub struct Engine {
     pub frames: u64,
     /// System Back was pressed; handled at the start of the next frame.
     back_requested: bool,
+    /// This is the install's first launch, as the profile said when the app
+    /// started: Home marks it handled (`onboarded`) as soon as it opens, which
+    /// may be before or after the window gets focus.
+    first_launch: bool,
     /// The first-launch clipboard check has run (once per launch).
     clipboard_checked: bool,
     /// A short message over any screen (e.g. an invite link that isn't valid).
@@ -97,6 +101,7 @@ impl Engine {
         let egui = egui::Context::default();
         theme::install(&egui);
         Engine {
+            first_launch: !profile.onboarded,
             router: Router::new(first),
             thumbs: Thumbs::new(),
             audio,
@@ -140,7 +145,7 @@ impl Engine {
         if std::mem::replace(&mut self.clipboard_checked, true) {
             return;
         }
-        if self.profile.onboarded {
+        if !self.first_launch {
             return;
         }
         let Some(clip) = self.online.platform.read_clipboard() else { return };
@@ -330,6 +335,10 @@ impl Engine {
         self.frames += 1;
         self.backdrop.update(dt);
         self.online.tick(dt);
+        // Only the sign-in screen runs one, and it closes its own when that ends.
+        if self.router.kind() != ScreenKind::SignIn {
+            self.online.close_if_signed_out();
+        }
         let invites = self.online.invites();
         self.announced_invites.retain(|id| invites.iter().any(|invite| &invite.id == id));
         let mut new_invite = false;
@@ -469,7 +478,7 @@ impl Engine {
             if let Some(invite) = foreground_invite {
                 if reviewing {
                     let note = if self.router.screen().holds_link_prompts() || self.router.screen().pauses_for_invite() { Some(crate::ui::screens::LEAVE_NOTE) } else { self.router.screen().link_prompt_note() };
-                    let question = format!("Join {}'s game?", invite.display_sender());
+                    let question = format!("Join {}'s game?", crate::ui::who::sender(&invite));
                     let marked = invite_note(note, invite.from_contact());
                     if let Some(join) = widgets::invite_question(&self.egui, screen, &question, marked.as_deref()) {
                         t = self.answer_in_app_invite(join, screen, ppp);
@@ -479,7 +488,7 @@ impl Engine {
                     let mut action = None;
                     egui::Area::new(egui::Id::new("foreground-invite")).fixed_pos(banner.min).order(egui::Order::Foreground).show(&self.egui, |ui| {
                         ui.set_min_size(banner.size());
-                        action = widgets::invite_banner_action(ui, banner, &invite.display_sender(), &invite_banner_sub(invite.from_contact()), "View");
+                        action = widgets::invite_banner_action(ui, banner, &crate::ui::who::sender(&invite), &invite_banner_sub(invite.from_contact()), "View");
                     });
                     match action {
                         Some(true) => self.review_invite(&invite.id),

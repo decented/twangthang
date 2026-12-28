@@ -46,6 +46,15 @@ pub enum HostNetEvent {
         peer: PeerKey,
         path: LinkPath,
         persona: Option<PeerPersona>,
+        /// The host's own finding that this peer is close by: it proved the
+        /// room's LAN token from an address on the local network, or it came
+        /// through the host's Bluetooth door. Never the joiner's word: `path`
+        /// can say `Lan` for a joiner that only claims to be there.
+        /// [`crate::HostConfig::nearby_guests`] goes by this and nothing else.
+        /// `false` whenever the producer does not know. Not serialised, so a
+        /// checkpoint keeps its layout and a restored event reads `false`.
+        #[serde(skip)]
+        nearby: bool,
     },
     Left {
         peer: PeerKey,

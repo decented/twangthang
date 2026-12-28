@@ -393,7 +393,7 @@ impl Recorder {
         self.0.lock().unwrap().inbox.push_back(ev);
     }
     fn join(&self, peer: PeerKey) {
-        self.push(HostNetEvent::Joined { peer, path: LinkPath::Lan, persona: None });
+        self.push(HostNetEvent::Joined { peer, path: LinkPath::Lan, persona: None, nearby: false });
     }
     fn hello(&self, peer: PeerKey) {
         let bytes = proto::encode(&ToHost::Hello { name: format!("P{peer}"), style: twang_session::Style::palette(0), nonce: [peer as u8; 32] }).unwrap();

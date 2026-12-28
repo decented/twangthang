@@ -105,6 +105,7 @@ pub mod legacy {
             initial_balls: Some(2),
             first_ball_to: None,
             auto_rematch: true,
+            nearby_guests: false,
         }
     }
     fn message(peer: PeerKey, m: ToHost) -> HostNetEvent {
@@ -147,6 +148,7 @@ pub mod legacy {
                             attestation: Some("synthetic fixture".into()),
                             inbox_relays: vec![],
                         }),
+                        nearby: false,
                     });
                 }
             }

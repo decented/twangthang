@@ -1048,6 +1048,108 @@ fn a_real_host_lists_each_seats_name_and_relays_and_the_seat_signs_them() {
     assert!(l.sessions[2].host_problem(), "the epoch lists relays this session never sent");
 }
 
+/// A joiner whose attestation the host does not accept (their clocks differ,
+/// say) plays as a guest: the host forwards neither the attestation nor the
+/// relays, and the joiner still signs, so its seat is proven and nobody is
+/// told that something is wrong with the host.
+#[test]
+fn a_joiner_seated_as_a_guest_still_proves_its_seat() {
+    let (hk, host_sign) = signer_from_keys(&Keys::generate());
+    let (clock, t) = LoopClock::manual();
+    let hub = LoopbackHub::new(clock, 5);
+    let cfg = HostConfig { seed: Some(5), require_persona: Some(PersonaCheck::new(|p| if p.attestation.as_deref() == Some("good") { Ok(()) } else { Err("expired".into()) })), host_pubkey: Some(hk), nearby_guests: true, ..HostConfig::default() };
+    let mut host = HostAuthority::new(Box::new(hub.host()), cfg);
+    host.set_presence_signer(hk, host_sign);
+    let relays = vec!["wss://relay.ava.example/v1".to_string()];
+    let mut sessions: Vec<ClientSession> = Vec::new();
+    for (i, (name, attestation)) in [("Ava", Some("stale")), ("Ben", Some("good")), ("Cat", None)].into_iter().enumerate() {
+        let (pk, sign) = signer_from_keys(&Keys::generate());
+        let persona = PeerPersona { pubkey: pk, attestation: attestation.map(Into::into), inbox_relays: if attestation.is_some() { relays.clone() } else { Vec::new() } };
+        let mut s = ClientSession::new(Box::new(hub.connect_marked(LoopbackConfig::PERFECT, Some(persona), LinkPath::Lan, true)), name, i as u8);
+        s.set_host_pubkey(hk);
+        s.set_presence_signer(pk, sign);
+        s.set_own_inbox_relays(attestation, &relays);
+        s.dialled_nearby();
+        sessions.push(s);
+    }
+    for now in (10..3_000).step_by(10) {
+        t.store(now, std::sync::atomic::Ordering::Relaxed);
+        host.update(now);
+        for s in &mut sessions {
+            s.update(now);
+        }
+    }
+    for s in &sessions {
+        assert!(!s.host_problem());
+        for other in &sessions {
+            assert_eq!(s.seat_presence(other.my_slot().unwrap()), SeatPresenceState::Present);
+        }
+        let shown = |i: usize| s.verified_persona(sessions[i].my_slot().unwrap()).cloned().unwrap();
+        assert_eq!(shown(0).attestation, None, "the failed attestation goes no further than the host");
+        assert!(shown(0).inbox_relays.is_empty());
+        assert_eq!((shown(1).attestation.as_deref(), shown(1).inbox_relays), (Some(&b"good"[..]), relays.clone()));
+        assert_eq!(shown(2).attestation, None);
+    }
+}
+
+/// Only a host I dialled nearby, and that seated me as a guest, may leave my
+/// relays out: online, or while it shows my attestation, it is a host problem.
+#[test]
+fn a_host_that_drops_my_relays_but_not_my_attestation_gets_no_signature() {
+    let (hk, host_sign) = signer_from_keys(&Keys::generate());
+    for (guest, nearby) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (bob_pk, bob_sign) = bob_pk_and_signer();
+        let mut v = Viewer::new(hk, bob_pk, Some(bob_sign));
+        v.bob.set_own_inbox_relays(Some("att"), &["wss://relay.bob.example/v1".to_string()]);
+        if nearby {
+            v.bob.dialled_nearby();
+        }
+        v.seat(1, &[(0, hk), (1, bob_pk)], Some(0));
+        let bytes = if guest { Vec::new() } else { b"att".to_vec() };
+        v.send(ToClient::Persona { slot: 1, pubkey: Some(bob_pk), part: 0, parts: !guest as u8, bytes, inbox_relays: Vec::new() });
+        let members = vec![member(0, hk, [1; 32]), member(1, bob_pk, v.nonce)];
+        let d = presence::digest(&hk, 2, &members);
+        v.send(ToClient::Epoch { epoch_id: 2, members });
+        v.send(ToClient::SeatPresence { slot: 0, epoch_id: 2, sig: host_sign(&d) });
+        v.run(100);
+        assert_eq!(v.presences_sent(), (guest && nearby) as usize, "guest {guest}, nearby {nearby}");
+        assert_eq!(v.bob.host_problem(), !(guest && nearby), "guest {guest}, nearby {nearby}");
+    }
+}
+
+/// An online host that tells Bob "you are a guest" and the others "here is
+/// Bob's attestation, and he has no relays". Bob finds it out and does not
+/// sign, so nobody sees his seat proven with his relays missing.
+#[test]
+fn an_online_host_cannot_drop_my_relays_by_calling_me_a_guest() {
+    let (hk, host_sign) = signer_from_keys(&Keys::generate());
+    let (bob_pk, bob_sign) = bob_pk_and_signer();
+    let (ben_pk, ben_sign) = bob_pk_and_signer();
+    let mut bob = Viewer::new(hk, bob_pk, Some(bob_sign));
+    bob.bob.set_own_inbox_relays(Some("att"), &["wss://relay.bob.example/v1".to_string()]);
+    let mut ben = Viewer::new(hk, ben_pk, Some(ben_sign));
+    let seats = [(0, hk), (1, bob_pk), (2, ben_pk)];
+    bob.seat(1, &seats, Some(0)); // the persona it shows Bob for his own seat has no attestation
+    ben.seat(2, &seats, Some(0));
+    ben.send(ToClient::Persona { slot: 1, pubkey: Some(bob_pk), part: 0, parts: 1, bytes: b"att".to_vec(), inbox_relays: Vec::new() });
+    ben.run(20);
+    // (Every viewer here plays under the name "Bob".)
+    let bens = EpochMember { info: presence::info_hash("Bob", &[]), ..member(2, ben_pk, ben.nonce) };
+    let members = vec![member(0, hk, [1; 32]), member(1, bob_pk, bob.nonce), bens];
+    let d = presence::digest(&hk, 2, &members);
+    for v in [&mut bob, &mut ben] {
+        v.send(ToClient::Epoch { epoch_id: 2, members: members.clone() });
+        v.send(ToClient::SeatPresence { slot: 0, epoch_id: 2, sig: host_sign(&d) });
+        v.run(100);
+    }
+    assert!(bob.bob.host_problem(), "Bob is told");
+    assert_eq!(bob.presences_sent(), 0, "and signs nothing the host could pass on");
+    assert!(!ben.bob.host_problem());
+    ben.run(6_000);
+    assert_ne!(ben.bob.seat_presence(1), SeatPresenceState::Present);
+    assert!(ben.bob.verified_persona(1).is_none());
+}
+
 /// The seat the lobby calls the host's must carry the key the transport
 /// proved, whoever signed for it.
 #[test]

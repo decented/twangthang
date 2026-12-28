@@ -59,14 +59,14 @@ fn signed_in_harness(name: &str) -> Harness {
 // ─── Gating and Home ────────────────────────────────────────────────────────
 
 #[test]
-fn signed_out_online_buttons_go_to_sign_in_and_practice_does_not() {
+fn signed_out_online_buttons_go_to_sign_in_and_nearby_and_practice_do_not() {
     let mut h = Harness::new();
     h.profile.onboarded = true;
     assert!(!h.online.signed_in());
     for (a, want) in [
         (HomeAction::Host, ScreenKind::SignIn),
         (HomeAction::Join, ScreenKind::SignIn),
-        (HomeAction::Nearby, ScreenKind::SignIn),
+        (HomeAction::Nearby, ScreenKind::Nearby),
         (HomeAction::Practice, ScreenKind::PracticeSetup),
         (HomeAction::HowToPlay, ScreenKind::Academy),
         (HomeAction::Settings, ScreenKind::Settings),
@@ -79,18 +79,104 @@ fn signed_out_online_buttons_go_to_sign_in_and_practice_does_not() {
     let Transition::To(mut s) = HomeScreen::new().act(HomeAction::Host, &mut h.ctx(0.0, 0.0)) else { panic!() };
     let si = s.as_any_mut().downcast_mut::<SignInScreen>().unwrap();
     assert_eq!(si.then, After::Host);
-    // "Not now" goes home without signing in.
+    // From Host (or Join) the way past is nearby play; Back still goes home.
+    assert_eq!(si.skip(), ("Play nearby without signing in", SignInAction::PlayNearby));
+    let t = si.act(SignInAction::PlayNearby, &mut h.ctx(0.0, 0.0));
+    assert_eq!(kind_of(&t), Some(ScreenKind::Nearby));
     let t = si.act(SignInAction::Skip, &mut h.ctx(0.0, 0.0));
     assert_eq!(kind_of(&t), Some(ScreenKind::Home));
     assert!(!h.online.signed_in());
+    // Reached any other way it is a plain "Not now", home.
+    for then in [After::Home, After::Settings] {
+        assert_eq!(SignInScreen::welcome(then).skip(), ("Not now", SignInAction::Skip));
+    }
 }
 
+/// Frame `e` until it settles on `want`, and return every screen seen on the way.
+fn screens_until(e: &mut Engine, want: ScreenKind) -> Vec<ScreenKind> {
+    let mut seen = vec![e.kind()];
+    for _ in 0..1200 {
+        frame(e);
+        if seen.last() != Some(&e.kind()) {
+            seen.push(e.kind());
+        }
+        if e.kind() == want {
+            // Long enough for a first frame's redirect, if there were one.
+            for _ in 0..30 {
+                frame(e);
+                if seen.last() != Some(&e.kind()) {
+                    seen.push(e.kind());
+                }
+            }
+            return seen;
+        }
+    }
+    panic!("never reached {want:?}: {seen:?}");
+}
+
+/// The app as launched on a signed-out phone, with this profile and clipboard.
+fn launched(tag: &str, profile: Profile, clipboard: Option<String>) -> Engine {
+    let mut o = online(tag, &FakeNetwork::new(), None);
+    o.platform = Box::new(crate::platform::os::RecordingPlatform { clipboard, ..Default::default() });
+    let dir = o.net_config().data_dir.clone();
+    Engine::new(Box::new(crate::ui::screens::splash::SplashScreen::new()), Audio::silent(), Box::new(NoHaptics::default()), profile, dir, Options::default(), o)
+}
+
+/// A first launch is Splash, the How to play card, Home: never sign-in,
+/// whichever way the card is answered, and never again.
 #[test]
-fn first_launch_opens_the_welcome_screen() {
-    let mut h = Harness::new();
-    assert!(!h.profile.onboarded);
-    let t = HomeScreen::new().update(&mut h.ctx(1.0 / 60.0, 0.0));
-    assert_eq!(kind_of(&t), Some(ScreenKind::SignIn));
+fn a_first_launch_never_asks_for_sign_in() {
+    for (tag, action, then) in [("fresh-skip", AcademyAction::Skip, ScreenKind::Home), ("fresh-learn", AcademyAction::Begin, ScreenKind::Academy)] {
+        let mut e = launched(tag, Profile::default(), None);
+        let mut seen = screens_until(&mut e, ScreenKind::Academy);
+        assert!(e.router.screen().as_any_mut().downcast_mut::<AcademyScreen>().unwrap().is_offer());
+        // Handled the moment Home saw it: killed on the card, the next launch is an ordinary one.
+        assert!(e.profile.onboarded);
+        assert!(Profile::load(&e.data_dir).onboarded, "saved before the card shows");
+        e.with_screen::<AcademyScreen>(|s, ctx| s.act(action.clone(), ctx));
+        assert_eq!(e.kind(), then, "{action:?}");
+        if then == ScreenKind::Academy {
+            // Out of the lessons and home, by Back.
+            for _ in 0..6 {
+                if e.kind() == ScreenKind::Home {
+                    break;
+                }
+                e.with_screen::<AcademyScreen>(|s, ctx| s.back(ctx));
+                seen.push(e.kind());
+            }
+        }
+        seen.extend(screens_until(&mut e, ScreenKind::Home));
+        assert!(!seen.contains(&ScreenKind::SignIn), "{action:?}: {seen:?}");
+        // The next launch goes straight home.
+        let saved = Profile::load(&e.data_dir);
+        let mut again = launched(&format!("{tag}-again"), saved, None);
+        assert_eq!(screens_until(&mut again, ScreenKind::Home), [ScreenKind::Splash, ScreenKind::Home]);
+    }
+}
+
+/// An invite on the clipboard at the first launch is still offered, whether
+/// focus comes before or after Home has marked the launch handled, and is
+/// still online play: accepting it asks for sign-in.
+#[test]
+fn a_first_launch_invite_on_the_clipboard_is_offered_and_goes_through_sign_in() {
+    for focus_first in [true, false] {
+        let mut e = launched(&format!("fresh-clip-{focus_first}"), Profile::default(), Some(format!("join me! {GOOD_LINK}")));
+        if focus_first {
+            e.on_focus_gained();
+        }
+        let seen = screens_until(&mut e, ScreenKind::Academy);
+        assert!(!seen.contains(&ScreenKind::SignIn), "{seen:?}");
+        if !focus_first {
+            assert!(e.profile.onboarded && e.online.pending_link.is_none());
+            e.on_focus_gained();
+            frame(&mut e);
+        }
+        assert!(e.link_prompt_showing(), "focus first: {focus_first}");
+        let t = e.answer_link_prompt(true, twang_core::Vec2::new(450.0, 900.0), 1.0);
+        let Transition::To(mut s) = t else { panic!("the invite was dropped") };
+        let si = s.as_any_mut().downcast_mut::<SignInScreen>().expect("sign-in first");
+        assert!(matches!(si.then, After::Invite(_)));
+    }
 }
 
 #[test]
@@ -133,7 +219,6 @@ fn sign_in_flows_from_welcome_to_colour_to_hosting() {
     let _ = s.act(SignInAction::Color(5), &mut h.ctx(0.0, 0.0));
     assert_eq!(h.profile.color, 5);
     let t = s.act(SignInAction::Continue, &mut h.ctx(0.0, 0.0));
-    assert!(h.profile.onboarded);
     assert_eq!(kind_of(&t), Some(ScreenKind::Lobby), "continues to hosting");
     // The persona name came from the handle My Signet shared.
     assert_eq!(h.online.display_name().as_deref(), Some("Ada"));
@@ -174,7 +259,10 @@ fn a_persona_with_no_bunker_is_signed_in_with_a_plain_note_and_no_tick() {
     assert_eq!(crate::online::NO_BUNKER_TEXT, "Signed in. To play online, ask My Signet from the Play online screen.");
     // Online play needs My Signet's approval first, and nothing asks by itself.
     assert_eq!(h.online.prepare_online(), crate::online::OnlinePrep::NeedsPermission);
-    assert_eq!(h.online.prepare_offgrid(), crate::online::OnlinePrep::NeedsPermission);
+    // Nearby it is a guest: its own typed name, nothing it can't prove.
+    assert!(h.online.plays_as_guest());
+    assert_eq!(h.online.nearby_proof(), (None, Vec::new()));
+    assert_eq!(h.online.nearby_name("Ria"), "Ria");
     assert!(!h.online.attesting());
     // Continue goes home, not into hosting.
     let t = s.act(SignInAction::Continue, &mut h.ctx(0.0, 0.0));
@@ -197,7 +285,10 @@ fn a_persona_with_no_bunker_is_sent_to_play_online_and_its_stages_follow_the_ask
     });
     assert_eq!(s.stage(), &Stage::DoneNoTick);
 
-    // The gates: Home's Host, and Nearby's off-grid join, open the screen.
+    // The gates: Home's Host and Nearby's "Join with a code" open the screen; Nearby itself does not.
+    assert_eq!(kind_of(&HomeScreen::new().act(HomeAction::Nearby, &mut h.ctx(0.0, 0.0))), Some(ScreenKind::Nearby));
+    let t = NearbyScreen::new().act(NearbyAction::JoinWithCode, &mut h.ctx(0.0, 0.0));
+    assert_eq!(kind_of(&t), Some(ScreenKind::PlayOnline));
     let t = HomeScreen::new().act(HomeAction::Host, &mut h.ctx(0.0, 0.0));
     assert_eq!(kind_of(&t), Some(ScreenKind::PlayOnline));
     let t = SettingsScreen::new().act(SettingsAction::AskOnline, &mut h.ctx(0.0, 0.0));
@@ -938,23 +1029,21 @@ fn the_watch_lessons_have_a_demo_and_end_by_themselves() {
 
 #[test]
 fn first_launch_offers_how_to_play_once() {
-    // After the name and colour: Continue, or "Not now", offers it.
+    let mut h = Harness::new();
+    assert!(!h.profile.onboarded);
+    let t = HomeScreen::new().update(&mut h.ctx(1.0 / 60.0, 0.0));
+    assert_eq!(kind_of(&t), Some(ScreenKind::Academy));
+    assert!(h.profile.onboarded, "the one flag that remembers it");
+    let Transition::To(mut s) = t else { unreachable!() };
+    assert!(s.as_any_mut().downcast_mut::<AcademyScreen>().unwrap().is_offer());
+    // Not again.
+    assert!(HomeScreen::new().update(&mut h.ctx(1.0 / 60.0, 0.0)).is_none());
+    // Sign-in, opened by choice, never leads there.
     for action in [SignInAction::Continue, SignInAction::Skip] {
         let mut h = Harness::new();
-        assert!(!h.profile.onboarded);
         let t = SignInScreen::welcome(After::Home).act(action, &mut h.ctx(0.0, 0.0));
-        assert_eq!(kind_of(&t), Some(ScreenKind::Academy), "{action:?}");
-        assert!(h.profile.onboarded, "the one flag that remembers it");
-        let Transition::To(mut s) = t else { unreachable!() };
-        assert!(s.as_any_mut().downcast_mut::<AcademyScreen>().unwrap().is_offer());
-        // Not again on a later launch.
-        let t = SignInScreen::welcome(After::Home).act(action, &mut h.ctx(0.0, 0.0));
-        assert_eq!(kind_of(&t), Some(ScreenKind::Home), "{action:?} once onboarded");
+        assert_eq!(kind_of(&t), Some(ScreenKind::Home), "{action:?}");
     }
-    // Someone who came to host is taken there, not interrupted.
-    let mut h = Harness::new();
-    let t = SignInScreen::welcome(After::Host).act(SignInAction::Skip, &mut h.ctx(0.0, 0.0));
-    assert_eq!(kind_of(&t), Some(ScreenKind::Home));
 }
 
 #[test]
@@ -1409,25 +1498,424 @@ pub(crate) fn lobby_lan(a: &mut Engine) -> (std::net::SocketAddr, String) {
     }
 }
 
+fn join_stage(e: &mut Engine) -> Option<JoinStage> {
+    e.router.screen().as_any_mut().downcast_mut::<JoinScreen>().map(|j| j.stage.clone())
+}
+
+fn on_lobby<R>(e: &mut Engine, f: impl FnOnce(&mut LobbyScreen) -> R) -> Option<R> {
+    e.router.screen().as_any_mut().downcast_mut::<LobbyScreen>().map(f)
+}
+
+/// What each seat's owner is, as this engine's lobby shows it.
+fn seats(e: &mut Engine) -> Vec<crate::online::session::Seat> {
+    use crate::online::session::Seat;
+    on_lobby(e, |l| {
+        let m = l.session().unwrap();
+        let slots: Vec<_> = m.lobby().map(|l| l.players.iter().map(|p| p.slot).collect()).unwrap_or_default();
+        slots.into_iter().map(|s| m.seat(s)).collect::<Vec<Seat>>()
+    })
+    .unwrap_or_default()
+}
+
+fn signed_out_engine(tag: &str, name: &str) -> Engine {
+    let mut e = engine_for(online(tag, &FakeNetwork::new(), None), Box::new(HomeScreen::new()));
+    e.profile.name = name.into();
+    e
+}
+
+/// `b` opens Nearby with `a`'s room on the list and taps it, as far as the question.
+fn tap_nearby_room(a: &mut Engine, b: &mut Engine, code: &str) {
+    let (addr, token) = lobby_lan(a);
+    let room = decented_net::LanRoom { name: "Host".into(), code: code.into(), player_count: 1, max_players: 8, addr, token };
+    assert!(b.with_screen::<HomeScreen>(|s, ctx| s.act(HomeAction::Nearby, ctx)));
+    assert_eq!(b.kind(), ScreenKind::Nearby, "Nearby opens with no sign-in");
+    assert!(b.with_screen::<NearbyScreen>(|_, _| Transition::To(Box::new(NearbyScreen::with_rooms(vec![room])))));
+    assert!(b.with_screen::<NearbyScreen>(|s, ctx| s.act(NearbyAction::Join(0), ctx)));
+    run_both(a, b, T, "the join question", |_, b| matches!(join_stage(b), Some(JoinStage::Confirm { .. } | JoinStage::Failed { .. })));
+}
+
+/// Signed out, a player joins a signed-in host's room over the same Wi-Fi:
+/// a guest under its typed name, on both phones, with no warning; and with a
+/// guest seated the room can't be protected.
 #[test]
-fn a_joiner_without_a_persona_is_refused_at_the_lobby() {
+fn a_signed_out_player_joins_a_signed_in_hosts_room_over_the_lan_as_a_guest() {
+    use crate::online::session::Seat;
     let net = FakeNetwork::new();
     let mut a = signed_in_engine("host2", &net, "Ria");
-    // Signed out: no attestation at all.
-    let mut b = engine_for(online("anon", &net, None), Box::new(HomeScreen::new()));
-    let (addr, token) = host_from_home(&mut a);
-    assert!(b.with_screen::<HomeScreen>(|_, ctx| Transition::To(Box::new(JoinScreen::addr(ctx, addr, &token)))));
-    run_both(&mut a, &mut b, T, "refusal", |_, b| {
-        b.router.screen().as_any_mut().downcast_mut::<JoinScreen>().is_some_and(|j| matches!(j.stage, JoinStage::Failed { .. }))
-    });
-    let reason = match &b.router.screen().as_any_mut().downcast_mut::<JoinScreen>().unwrap().stage {
-        JoinStage::Failed { reason } => reason.clone(),
-        _ => unreachable!(),
+    let mut b = signed_out_engine("anon", "Pip");
+    let _ = host_from_home(&mut a);
+    tap_nearby_room(&mut a, &mut b, "ABCDEF");
+    let Some(JoinStage::Confirm { host, verified, .. }) = join_stage(&mut b) else { panic!("{:?}", join_stage(&mut b)) };
+    assert!(verified && host.name == "Ria", "the host is signed in and shows it");
+    assert!(b.with_screen::<JoinScreen>(|s, ctx| s.act(JoinAction::Confirm, ctx)));
+    run_both(&mut a, &mut b, T, "the guest in the lobby", |a, b| b.kind() == ScreenKind::Lobby && lobby_players(a) == 2 && lobby_players(b) == 2);
+    run_both(&mut a, &mut b, T, "both rosters settled", |a, b| [a, b].into_iter().all(|e| matches!(seats(e)[..], [Seat::Present(_), Seat::Guest])));
+    let names = on_lobby(&mut a, |l| l.session().unwrap().lobby().unwrap().players.iter().map(|p| p.name.clone()).collect::<Vec<_>>()).unwrap();
+    assert_eq!(names, ["Ria", "Pip"]);
+    assert!(!on_lobby(&mut b, |l| l.session().unwrap().me().host_problem()).unwrap());
+    // Never in the played-with book, on either phone.
+    assert!(a.online.played_with().unwrap().list().is_empty());
+    assert!(b.online.played_with().is_none_or(|p| p.list().is_empty()));
+    // With a guest seated, "Protect this room" is not offered.
+    assert!(on_lobby(&mut a, |l| l.session().unwrap().has_guests()).unwrap());
+}
+
+/// Both approvals run out while two signed-in players share a room. Each sees
+/// the other of a nearby game as a guest, with no warning; a player who joined
+/// by code is unverified, as before, on both phones. The host's own seat goes by
+/// the room: neutral when it is nearby only, unverified when it is online.
+#[test]
+fn approvals_that_run_out_in_a_live_room_are_quiet_only_nearby() {
+    use crate::online::session::{Seat, SEAT_CLOCK_AHEAD};
+    for (nearby, online_room) in [(true, true), (true, false), (false, true)] {
+        let net = FakeNetwork::new();
+        let hub = decented_net::relay::FakeRelayHub::new();
+        let mut a = signed_in_engine(&format!("lapse-host-{nearby}-{online_room}"), &net, "Ria");
+        let mut b = signed_in_engine(&format!("lapse-join-{nearby}-{online_room}"), &net, "Pip");
+        for e in [&mut a, &mut b] {
+            e.online.rendezvous = crate::online::Rendezvous::Fake(hub.clone());
+        }
+        if online_room {
+            let _ = host_from_home(&mut a);
+        } else {
+            assert!(a.with_screen::<HomeScreen>(|_, ctx| LobbyScreen::host_nearby(ctx)));
+        }
+        if nearby {
+            tap_nearby_room(&mut a, &mut b, "ABCDEF");
+        } else {
+            run_both(&mut a, &mut b, T, "the code", |a, _| on_lobby(a, |l| l.code().is_some()).unwrap());
+            let code = on_lobby(&mut a, |l| l.code()).flatten().unwrap();
+            let link = crate::online::invite_link::InviteLink { code };
+            assert!(b.with_screen::<HomeScreen>(|_, ctx| JoinScreen::from_link(ctx, &link)));
+            run_both(&mut a, &mut b, T, "the join question", |_, b| matches!(join_stage(b), Some(JoinStage::Confirm { .. })));
+        }
+        assert!(b.with_screen::<JoinScreen>(|s, ctx| s.act(JoinAction::Confirm, ctx)));
+        run_both(&mut a, &mut b, T, "both rosters proven", |a, b| [a, b].into_iter().all(|e| e.kind() == ScreenKind::Lobby && matches!(seats(e)[..], [Seat::Present(_), Seat::Present(_)])));
+        SEAT_CLOCK_AHEAD.with(|s| s.set(decented_signet::attestation::VALIDITY_SECS + 60));
+        for _ in 0..30 {
+            frame(&mut a);
+            frame(&mut b);
+        }
+        let (on_a, on_b) = (seats(&mut a), seats(&mut b));
+        SEAT_CLOCK_AHEAD.with(|s| s.set(0));
+        if nearby {
+            assert_eq!((&on_a[1], &on_b[..]), (&Seat::Guest, &[Seat::Guest, Seat::Guest][..]));
+        } else {
+            assert!(matches!(on_a[1], Seat::Unverified(_)), "{on_a:?}");
+            assert!(on_b.iter().all(|s| matches!(s, Seat::Unverified(_))), "{on_b:?}");
+        }
+        assert_eq!(matches!(on_a[0], Seat::Unverified(_)), online_room, "the host's own seat: {on_a:?}");
+        assert_eq!(on_a[0] == Seat::Guest, !online_room, "the host's own seat: {on_a:?}");
+        for e in [&mut a, &mut b] {
+            let toast = on_lobby(e, |l| l.toast_text().map(str::to_owned)).unwrap();
+            assert!(!nearby || toast.is_none(), "{toast:?}");
+            assert!(!on_lobby(e, |l| l.session().unwrap().host_problem()).unwrap());
+        }
+    }
+}
+
+/// Nobody signed in at all: one hosts from Nearby, the other joins over the
+/// Wi-Fi. No relay is named by either, and the room has no online code.
+#[test]
+fn two_signed_out_players_host_and_join_nearby_with_no_relay() {
+    use crate::online::session::Seat;
+    let mut a = signed_out_engine("anon-host", "Hal");
+    let mut b = signed_out_engine("anon-join", "Pip");
+    for e in [&a, &b] {
+        let cfg = e.online.nearby_net_config();
+        assert!(cfg.relays.is_empty() && cfg.inbox_relays.is_empty() && cfg.stun.is_empty(), "nothing to dial");
+    }
+    assert!(a.with_screen::<HomeScreen>(|s, ctx| s.act(HomeAction::Nearby, ctx)));
+    assert!(a.with_screen::<NearbyScreen>(|s, ctx| s.act(NearbyAction::Host, ctx)));
+    assert_eq!(a.kind(), ScreenKind::Lobby);
+    tap_nearby_room(&mut a, &mut b, "");
+    let Some(JoinStage::Confirm { host, verified, key_prefix, contact }) = join_stage(&mut b) else { panic!("{:?}", join_stage(&mut b)) };
+    assert_eq!((host.name.as_str(), verified, key_prefix.as_str(), contact), ("Hal", false, "", None), "a name, and no claim beyond it");
+    assert!(b.with_screen::<JoinScreen>(|s, ctx| s.act(JoinAction::Confirm, ctx)));
+    run_both(&mut a, &mut b, T, "both in the lobby", |a, b| [a, b].into_iter().all(|e| e.kind() == ScreenKind::Lobby && seats(e)[..] == [Seat::Guest, Seat::Guest]));
+    // Nothing about an online code: none to show, share or invite with.
+    assert_eq!(on_lobby(&mut a, |l| l.nearby_only()), Some(true));
+    for act in [LobbyAction::Share, LobbyAction::Copy, LobbyAction::OpenInvites, LobbyAction::ConnectContacts] {
+        a.with_screen::<LobbyScreen>(|s, ctx| {
+            assert!(s.act(act.clone(), ctx).is_none(), "{act:?}");
+            Transition::None
+        });
+        frame(&mut a);
+        assert_eq!((a.kind(), on_lobby(&mut a, |l| l.toast_text().is_none())), (ScreenKind::Lobby, Some(true)), "{act:?}");
+    }
+    let rec = a.online.platform.recorded().unwrap();
+    assert!(rec.shared.is_empty() && rec.copied.is_empty());
+}
+
+/// A fake relay network that counts the times it is dialled.
+struct CountedDials {
+    net: FakeNetwork,
+    dials: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl decented_signet::relay::Connector for CountedDials {
+    fn connect(&self, urls: &[String]) -> std::sync::Arc<dyn decented_signet::relay::Relay> {
+        if !urls.is_empty() {
+            self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.net.connect(urls)
+    }
+}
+
+/// An engine at Home on `dir`, with the count of every dial its My Signet services make.
+fn counted_engine(dir: &std::path::Path, persona: &str) -> (Engine, impl Fn() -> usize + use<>) {
+    let net = FakeNetwork::new();
+    let dials = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let connector = std::sync::Arc::new(CountedDials { net: net.clone(), dials: dials.clone() });
+    let mut o = Online::with_fake_connector(dir, net, connector, Some(persona), Box::new(crate::platform::os::RecordingPlatform::default()));
+    o.fake_delay = 0.0;
+    o.offline_net = true;
+    o.lan_port = 0;
+    (engine_for(o, Box::new(HomeScreen::new())), move || dials.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+impl Engine {
+    /// The sign-in screen has its link and waits for the player's approval.
+    fn awaiting_approval(&mut self) -> bool {
+        let approve = Stage::Waiting { status: crate::ui::screens::signin::Status::Approve };
+        self.router.screen().as_any_mut().downcast_mut::<SignInScreen>().is_some_and(|s| *s.stage() == approve)
+    }
+}
+
+fn frames_of(e: &mut Engine, n: usize) {
+    for _ in 0..n {
+        frame(e);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Signed out, nothing dials My Signet's relays: not the launch, a solo game,
+/// Settings, or a nearby game, hosting or joining. Nor does opening the sign-in page.
+#[test]
+fn signed_out_play_never_dials_my_signets_relays() {
+    use crate::online::session::Seat;
+    let (mut a, a_dials) = counted_engine(&temp_dir("quiet-host"), "Hal");
+    let (mut b, b_dials) = counted_engine(&temp_dir("quiet-join"), "Pip");
+    frames_of(&mut a, 20);
+    frames_of(&mut b, 20);
+    assert_eq!((a_dials(), b_dials()), (0, 0), "launch");
+
+    let solo = crate::ui::screens::solo_game::SoloGameScreen::climb(1, "Max", b.profile.style, 10, twang_core::Tunables::default(), &b.opts);
+    b.router.apply(Transition::To(Box::new(solo)));
+    frames_of(&mut b, 60);
+    b.router.apply(Transition::To(Box::new(SettingsScreen::new())));
+    b.on_resume();
+    frames_of(&mut b, 5);
+    b.router.apply(Transition::To(Box::new(HomeScreen::new())));
+    assert_eq!(b_dials(), 0, "solo and Settings");
+
+    assert!(a.with_screen::<HomeScreen>(|s, ctx| s.act(HomeAction::Nearby, ctx)));
+    assert!(a.with_screen::<NearbyScreen>(|s, ctx| s.act(NearbyAction::Host, ctx)));
+    tap_nearby_room(&mut a, &mut b, "");
+    assert!(b.with_screen::<JoinScreen>(|s, ctx| s.act(JoinAction::Confirm, ctx)));
+    run_both(&mut a, &mut b, T, "both in the lobby", |a, b| [a, b].into_iter().all(|e| e.kind() == ScreenKind::Lobby && seats(e)[..] == [Seat::Guest, Seat::Guest]));
+    frames_of(&mut a, 20);
+    frames_of(&mut b, 20);
+    assert_eq!((a_dials(), b_dials()), (0, 0), "a nearby game");
+
+    b.router.apply(Transition::To(Box::new(HomeScreen::new())));
+    assert!(b.with_screen::<HomeScreen>(|s, ctx| s.act(HomeAction::Host, ctx)));
+    assert_eq!(b.kind(), ScreenKind::SignIn);
+    frames_of(&mut b, 10);
+    assert_eq!(b_dials(), 0, "the page alone asks for nothing");
+}
+
+/// Either way of signing in dials when it starts. Cancelling it, or leaving
+/// its screen, closes the connection; the next try dials again.
+#[test]
+fn a_sign_in_dials_when_it_starts_and_hangs_up_when_it_is_cancelled() {
+    let (mut e, dials) = counted_engine(&temp_dir("sign-in-dials"), "Pip");
+    e.online.fake_delay = 60.0;
+    for (begin, leave) in [(SignInAction::Begin, false), (SignInAction::BeginOther, false), (SignInAction::BeginOther, true), (SignInAction::Begin, true)] {
+        let before = dials();
+        e.router.apply(Transition::To(Box::new(SignInScreen::welcome(After::Home))));
+        frames_of(&mut e, 3);
+        assert_eq!(dials(), before, "{begin:?}");
+        e.with_screen::<SignInScreen>(|s, ctx| s.act(begin, ctx));
+        let deadline = Instant::now() + T;
+        while dials() == before || !e.awaiting_approval() {
+            assert!(Instant::now() < deadline, "{begin:?} never dialled");
+            frames_of(&mut e, 1);
+        }
+        assert_eq!(e.online.signet_line_open(), begin == SignInAction::BeginOther, "the main connection carries the pairing only");
+        if leave {
+            e.router.apply(Transition::To(Box::new(HomeScreen::new())));
+            frames_of(&mut e, 1);
+        } else {
+            e.with_screen::<SignInScreen>(|s, ctx| s.act(SignInAction::Cancel, ctx));
+        }
+        assert!(!e.online.signet_line_open() && !e.online.signed_in(), "{begin:?} leave {leave}");
+        let after = dials();
+        frames_of(&mut e, 20);
+        assert_eq!(dials(), after, "and stays quiet");
+    }
+    e.online.fake_delay = 0.0;
+    assert!(e.online.sign_in_blocking(T), "a sign-in after all that");
+    frames_of(&mut e, 5);
+    assert!(e.online.signet_line_open(), "signed in, it stays");
+}
+
+/// The app is killed part way through a sign-in: the next launch is quiet, and
+/// a sign-in there works (on a new key). Signed in, a launch dials; signed
+/// out again, it is quiet again, and one can sign in once more.
+#[test]
+fn a_sign_in_cut_short_a_relaunch_and_a_sign_out_dial_only_when_they_should() {
+    let dir = temp_dir("cut-short");
+    let key = {
+        let (mut e, dials) = counted_engine(&dir, "Pip");
+        e.online.fake_delay = 60.0;
+        e.router.apply(Transition::To(Box::new(SignInScreen::welcome(After::Home))));
+        e.with_screen::<SignInScreen>(|s, ctx| s.act(SignInAction::BeginOther, ctx));
+        let deadline = Instant::now() + T;
+        while !e.awaiting_approval() {
+            assert!(Instant::now() < deadline);
+            frames_of(&mut e, 1);
+        }
+        assert!(dials() > 0);
+        e.online.runtime_pubkey()
     };
-    assert_eq!(reason, crate::online::persona::REFUSED_TEXT);
-    assert_eq!(lobby_players(&mut a), 1, "never admitted");
-    let l = a.router.screen().as_any_mut().downcast_mut::<LobbyScreen>().unwrap();
-    assert!(l.session().unwrap().lobby().unwrap().pending.is_empty(), "not even pending");
+    {
+        let (mut e, dials) = counted_engine(&dir, "Pip");
+        frames_of(&mut e, 20);
+        assert_eq!((dials(), e.online.signed_in(), e.online.runtime_pubkey()), (0, false, key));
+        assert!(e.online.sign_in_blocking(T));
+        assert!(dials() > 0 && e.online.inbox_running());
+    }
+    let (mut e, dials) = counted_engine(&dir, "Pip");
+    frames_of(&mut e, 20);
+    assert!(e.online.signed_in() && e.online.inbox_running() && dials() > 0, "signed in: as before");
+    e.online.sign_out();
+    frames_of(&mut e, 5);
+    let out = dials();
+    assert!(!e.online.signed_in() && !e.online.signet_line_open());
+    frames_of(&mut e, 20);
+    assert_eq!(dials(), out, "signed out: quiet");
+    assert!(e.online.sign_in_blocking(T), "and in again");
+    assert!(dials() > out);
+}
+
+/// The shipped services on a real socket: opening them signed out, or changing
+/// the relays in Settings, connects to nothing; starting a sign-in does.
+#[test]
+fn the_live_services_connect_to_no_relay_until_a_sign_in_starts() {
+    let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    relay.set_nonblocking(true).unwrap();
+    let url = format!("ws://{}", relay.local_addr().unwrap());
+    let knocked = |wait: Duration| {
+        let until = Instant::now() + wait;
+        while Instant::now() < until {
+            if let Ok((s, _)) = relay.accept() {
+                return Some(s);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    };
+    let platform = Box::new(crate::platform::os::RecordingPlatform::default());
+    let mut o = Online::new(&temp_dir("live-quiet"), vec![url.clone()], 0, platform);
+    // (The update check is its own thing, and not what is measured here.)
+    o.updates.enabled = false;
+    o.tick(0.1);
+    assert!(knocked(Duration::from_millis(400)).is_none(), "launch");
+    o.set_relays(vec![format!("{url}/two")]);
+    o.tick(0.1);
+    assert!(knocked(Duration::from_millis(400)).is_none(), "a changed relay list");
+    let si = o.sign_in();
+    let held = knocked(T);
+    assert!(held.is_some(), "a sign-in dials the player's relay");
+    si.cancel();
+    o.close_if_signed_out();
+    assert!(!o.signet_line_open());
+}
+
+/// The network settings themselves, as the shipped app has them (the tests'
+/// own never leave this machine): nearby play, hosting or joining, names no
+/// relay, no STUN server and no fallback, signed in or out; online play does.
+#[test]
+fn nearby_play_configures_nothing_on_the_internet() {
+    for persona in [None, Some("Ola")] {
+        let mut o = online(&format!("cfg-{}", persona.is_some()), &FakeNetwork::new(), persona);
+        if persona.is_some() {
+            assert!(o.sign_in_blocking(T));
+        }
+        o.offline_net = false;
+        let on = o.net_config();
+        assert!(!on.relays.is_empty() && !on.stun.is_empty(), "the online settings do reach out");
+        let near = o.nearby_net_config();
+        assert!(near.relays.is_empty() && near.stun.is_empty() && !near.relay_fallback, "{persona:?}");
+        assert!(near.advertise_relay.is_none() && near.additional_relay_ingresses.is_empty());
+        if persona.is_none() {
+            assert!(near.inbox_relays.is_empty(), "a guest names no inbox");
+        }
+        let armed = o.arming_setup_nearby().cfg;
+        assert!(armed.relays.is_empty() && armed.stun.is_empty());
+    }
+}
+
+/// "Join with a code" is online play wherever it is tapped, and an online
+/// join still refuses a host it cannot verify, though both are on one Wi-Fi.
+#[test]
+fn joining_by_code_from_nearby_is_gated_and_a_code_join_still_needs_a_verified_host() {
+    let mut h = Harness::new();
+    h.profile.onboarded = true;
+    let Transition::To(mut s) = NearbyScreen::new().act(NearbyAction::JoinWithCode, &mut h.ctx(0.0, 0.0)) else { panic!("no gate") };
+    assert_eq!(s.as_any_mut().downcast_mut::<SignInScreen>().expect("sign-in").then, After::Join);
+
+    // A host whose sign-in doesn't check out (it holds someone else's), or who has none. A
+    // real room code dials it through the relays and is refused; the same room opened from
+    // the Nearby list is a question, which says which of the two it is.
+    let hub = decented_net::relay::FakeRelayHub::new();
+    let mut b = signed_in_engine("code-join", &FakeNetwork::new(), "Cody");
+    b.online.rendezvous = crate::online::Rendezvous::Fake(hub.clone());
+    let someone_elses = crate::online::persona::test_keys::attest(&nostr::Keys::generate(), &nostr::Keys::generate().public_key(), crate::online::persona::unix_now());
+    for shows in [Some(someone_elses), None] {
+        let id = decented_net::Identity::ephemeral();
+        let id = match &shows {
+            Some(a) => id.with_attestation(a.clone()),
+            None => id,
+        };
+        let room = decented_net::RoomInfo { name: "Hal".into(), max_players: 8 };
+        let mut host = twang_session::net::QuicHost::new(decented_net::host_with_relay(&b.online.net_config(), &id, room, Some(Box::new(hub.client()))));
+        let mut until = |b: &mut Engine, what: &str, done: &dyn Fn(&twang_session::net::QuicHost, Option<JoinStage>) -> bool| {
+            let deadline = Instant::now() + T;
+            while !done(&host, join_stage(b)) {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}: {:?}", join_stage(b));
+                let _ = twang_session::transport::HostTransport::poll(&mut host);
+                frame(b);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            (host.code().map(str::to_owned), host.handle().map(|h| (h.local_addr(), h.lan_token())))
+        };
+        let answered = |s: Option<JoinStage>| matches!(s, Some(JoinStage::Confirm { .. } | JoinStage::Failed { .. }));
+        let (code, lan) = until(&mut b, "the room", &|h, _| h.is_ready() && h.code().is_some());
+        let (code, (Some(addr), token)) = (code.unwrap(), lan.unwrap()) else { panic!("no address") };
+
+        assert!(b.with_screen::<HomeScreen>(|_, _| Transition::To(Box::new(JoinScreen::new()))));
+        for c in code.chars() {
+            b.with_screen::<JoinScreen>(|j, ctx| j.act(JoinAction::Key(c), ctx));
+        }
+        b.with_screen::<JoinScreen>(|j, ctx| j.act(JoinAction::Submit, ctx));
+        until(&mut b, "the answer by code", &|_, s| answered(s));
+        assert_eq!(join_stage(&mut b), Some(JoinStage::Failed { reason: crate::online::persona::HOST_UNVERIFIED_TEXT.into() }));
+        // Trying again is the same online join.
+        b.with_screen::<JoinScreen>(|j, ctx| j.act(JoinAction::Retry, ctx));
+        until(&mut b, "the answer to a retry", &|_, s| answered(s));
+        assert_eq!(join_stage(&mut b), Some(JoinStage::Failed { reason: crate::online::persona::HOST_UNVERIFIED_TEXT.into() }));
+
+        let room = decented_net::LanRoom { name: "Hal \u{2714}".into(), code, player_count: 1, max_players: 8, addr: std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), addr.port()), token };
+        assert!(b.with_screen::<JoinScreen>(|_, ctx| Transition::To(Box::new(JoinScreen::lan(ctx, &room)))));
+        until(&mut b, "the answer nearby", &|_, s| answered(s));
+        let Some(JoinStage::Confirm { host, verified, key_prefix, contact }) = join_stage(&mut b) else { panic!("{:?}", join_stage(&mut b)) };
+        assert_eq!((verified, key_prefix.as_str(), contact), (false, "", None));
+        let note = crate::ui::screens::join::confirm_note(verified, host.attestation.is_some());
+        assert_eq!(note.contains("sign-in couldn't be checked"), shows.is_some(), "{note}");
+        assert!(b.with_screen::<JoinScreen>(|_, _| Transition::To(Box::new(HomeScreen::new()))));
+    }
 }
 
 /// `a` has played with `b`: `b`'s verified attestation, key, name and relays go in `a`'s book.
@@ -1436,6 +1924,28 @@ fn meet(a: &Online, b: &Online, name: &str) {
         .expect("signed in")
         .record(&b.attestation_json().expect("attested"), &b.runtime_pubkey(), name, &b.inbox_relays(), crate::online::persona::unix_now())
         .expect("recorded");
+}
+
+/// A guest can see the results of a nearby game, and an invite taken up from
+/// there is online play like any other: sign-in first.
+#[test]
+fn an_invite_accepted_on_the_results_screen_is_gated() {
+    let invite = decented_signet::Invite {
+        payload: decented_signet::InvitePayload { host_name: "Max".into(), code: "ABCDEF".into(), expires_at: crate::online::persona::unix_now() + 600 },
+        persona: nostr::Keys::generate().public_key(),
+        runtime: nostr::Keys::generate().public_key(),
+        name: "Max".into(),
+        contact: None,
+        id: "res".into(),
+        new_runtime: None,
+        attestation: String::new(),
+    };
+    for (mut h, want) in [(Harness::new(), ScreenKind::SignIn), (signed_in_harness("Rae"), ScreenKind::Join)] {
+        h.online.push_invite(invite.clone());
+        let mut r = ResultsScreen::new(OnlineMatch::demo_host("Hal", 0, &[("Pip", 1)], 0).into(), crate::game::Roster::default(), Options::default());
+        let t = r.act_in(ResultsAction::AcceptInvite, &mut h.ctx(0.0, 0.0));
+        assert_eq!(kind_of(&t), Some(want));
+    }
 }
 
 /// Someone who is not in the book cannot put a banner on the screen.
@@ -2266,8 +2776,9 @@ fn home_has_two_primaries_and_everything_still_reachable() {
     // The two primaries.
     assert_eq!(kind_of(&HomeScreen::new().act(HomeAction::PlaySolo, &mut h.ctx(0.0, 0.0))), Some(ScreenKind::Solo));
     assert_eq!(kind_of(&HomeScreen::new().act(HomeAction::PlayFriends, &mut h.ctx(0.0, 0.0))), Some(ScreenKind::Friends));
-    // Friends keeps Host / Join / Nearby (signed out: sign-in first, remembering where it was going) and Contacts.
-    for (a, then) in [(FriendsAction::Host, After::Host), (FriendsAction::Join, After::Join), (FriendsAction::Nearby, After::Nearby)] {
+    // Friends keeps Host / Join / Nearby (signed out: Host and Join sign in first, remembering where they were going) and Contacts.
+    assert_eq!(kind_of(&FriendsScreen::new().act(FriendsAction::Nearby, &mut h.ctx(0.0, 0.0))), Some(ScreenKind::Nearby));
+    for (a, then) in [(FriendsAction::Host, After::Host), (FriendsAction::Join, After::Join)] {
         let Transition::To(mut s) = FriendsScreen::new().act(a, &mut h.ctx(0.0, 0.0)) else { panic!("{a:?}") };
         assert_eq!(s.kind(), ScreenKind::SignIn, "{a:?}");
         assert_eq!(s.as_any_mut().downcast_mut::<SignInScreen>().unwrap().then, then);
@@ -2603,7 +3114,8 @@ mod friend_links {
     #[test]
     fn a_link_is_shared_pasted_confirmed_added_and_both_sides_hear_of_it() {
         let net = FakeNetwork::new();
-        let mut a = signed_in_engine("fl-ira", &net, "Ira");
+        // The tick is hers to type, and never drawn (below).
+        let mut a = signed_in_engine("fl-ira", &net, "Ira \u{2714}");
         let mut b = signed_in_engine("fl-tess", &net, "Tess");
         to_friends(&mut a);
         to_friends(&mut b);
@@ -2649,6 +3161,7 @@ mod friend_links {
         let mut told = false;
         for _ in 0..10 {
             told |= toast(&b).contains("Ira (npub1") && toast(&b).contains("added you");
+            assert!(!toast(&b).contains('\u{2714}'), "{}", toast(&b));
             frame(&mut b);
         }
         assert!(told, "toast on the link user's side: {:?}", toast(&b));

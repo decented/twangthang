@@ -460,6 +460,11 @@ impl ClockSync {
     /// That binding, once it verified: the welcome (door) key and the host's
     /// runtime key.
     host_binding: Option<([u8; 32], [u8; 32])>,
+    /// The app dialled this link itself over the LAN door or Bluetooth
+    /// ([`Self::dialled_nearby`]). Off unless it says so; in no checkpoint, and
+    /// never carried to another link.
+    #[serde(skip)]
+    dialled_nearby: bool,
 }
 
 impl ClientSession {
@@ -810,12 +815,14 @@ impl ClientSession {
             host_problem: false,
             expect_host_binding: false,
             host_binding: None,
+            dialled_nearby: false,
         }
     }
 
     /// A fresh session joining again over `transport` with this one's name,
     /// style, forwarded relays and presence signer (a failed armed switch
     /// rejoins the ordinary lobby). It shows the host on `ConfirmHost` again.
+    /// [`Self::dialled_nearby`] is not carried over: a room that armed had no guests.
     pub(crate) fn rejoin(&self, transport: Box<dyn ClientTransport>) -> ClientSession {
         let mut fresh = ClientSession::new(transport, &self.name, self.style);
         fresh.own_relays = self.own_relays.clone();
@@ -847,6 +854,18 @@ impl ClientSession {
     /// The name-and-relays digest the host should list for my seat.
     fn own_info(&self) -> [u8; 32] {
         presence::info_hash(&self.name, &self.own_relays)
+    }
+
+    /// Whether `info` is what I told the host: my name with my relays.
+    ///
+    /// On a link the app dialled nearby ([`Self::dialled_nearby`]), and only
+    /// there, the host may seat me as a guest without the attestation I sent
+    /// (its clock is off, say), and then forwards no relays either. It has told
+    /// me so by now ([`ToClient::Persona`] for my own seat), so my name alone
+    /// is right too.
+    fn is_own_info(&self, me: Slot, my_key: [u8; 32], info: &[u8; 32]) -> bool {
+        let as_guest = self.dialled_nearby && self.personas.get(&me).is_some_and(|p| p.pubkey == my_key && p.attestation.is_none());
+        *info == self.own_info() || (as_guest && *info == presence::info_hash(&self.name, &[]))
     }
 
     /// The digest of what the host showed us for `slot`: its lobby name and the
@@ -881,6 +900,16 @@ impl ClientSession {
     /// [`Self::host_identity`]'s. Call it before the link connects.
     pub fn expect_host_binding(&mut self) {
         self.expect_host_binding = true;
+    }
+
+    /// This phone dialled the game itself over the LAN door or Bluetooth, where
+    /// a host may seat a player as a guest. Only the app says so, from what it
+    /// dialled: never from anything the host says, and never for a room code, a
+    /// link, an invite or a Keep, wherever that room turns out to be. Without
+    /// it a host that drops my relays is lying about my seat. Call it before
+    /// the link connects.
+    pub fn dialled_nearby(&mut self) {
+        self.dialled_nearby = true;
     }
 
     /// The host key the presence digest uses: the transport's proof, else the
@@ -991,6 +1020,7 @@ impl ClientSession {
         // The successor is named by the signed close, not by any link binding.
         self.expect_host_binding = false;
         self.host_binding = None;
+        self.dialled_nearby = false;
         self.epoch = None;
         self.prev_epoch = None;
         self.migration_security_fence = Some(fence);
@@ -1296,7 +1326,7 @@ impl ClientSession {
         // ... and the name and relays I sent.
         let mine = members.iter().filter(|m| m.slot == me).count() == 1
             && my_nonce_born.is_some()
-            && mine_entry.is_some_and(|m| m.info == self.own_info());
+            && mine_entry.is_some_and(|m| self.is_own_info(me, my_key, &m.info));
         let own_ok = shaped && mine;
         // Young enough to vouch for anyone, or to be signed: under 15 s old.
         let fresh_until = if own_ok { my_nonce_born.map_or(0, |t| t.saturating_add(presence::EPOCH_TTL_MS)) } else { 0 };
@@ -3095,6 +3125,27 @@ mod migration_transaction_tests {
         assert!(matches!(client.migration_authority_handoff(&root, &promotion), Err(Error::Unauthorized)));
         assert!(client.migration_security_fence.is_none());
         assert_eq!(client.host_key(), None);
+    }
+
+    /// "I dialled this nearby" belongs to the one link it was said about: off by
+    /// default, and gone from a rejoin, a checkpoint copy and a takeover's host.
+    #[test]
+    fn having_dialled_nearby_is_never_carried_to_another_link() {
+        let me = [7; 32];
+        let guest_info = presence::info_hash("Player", &[]);
+        let mut client = ClientSession::new(crate::migration::null_client(), "Player", 0);
+        client.presence_pubkey = Some(me);
+        client.set_own_inbox_relays(Some("att"), &["wss://relay.example/v1".to_string()]);
+        let seat = SeatPersona { pubkey: me, attestation: None, inbox_relays: vec![] };
+        client.personas.insert(1, seat.clone());
+        assert!(!client.is_own_info(1, me, &guest_info), "off unless the app says so");
+        client.dialled_nearby();
+        assert!(client.is_own_info(1, me, &guest_info));
+        let mut again = client.rejoin(crate::migration::null_client());
+        again.personas.insert(1, seat);
+        assert!(!again.is_own_info(1, me, &guest_info));
+        let copy: ClientSession = crate::migration::decode_component(&crate::migration::encode_component(&client).unwrap()).unwrap();
+        assert!(!copy.is_own_info(1, me, &guest_info));
     }
 
     /// The flag off, a `HostKey` changes nothing; on, the host key is unknown

@@ -65,7 +65,8 @@ poll-driven and report an `ArmingState`: `Idle`, `Asking`, `AwaitingConsent`,
   identity, selected)` refuses with a visible reason, sending nothing, when the
   room is not a lobby, is already armed or arming, runs a ready 3-2-1, has no
   persona check, was opened with an online code, has a Bluetooth player or
-  Bluetooth joiner, has a remote player who did not join over the LAN, or
+  Bluetooth joiner, has a remote player who did not join over the LAN, has
+  anyone (the host included) who is not signed in, or
   `selected` is not a seated remote player. Otherwise it sends `Ask`. The
   device shows its consent screen (`consent_requested`, then `answer`) and
   sends `Willing` or `Decline`; the host reads it through

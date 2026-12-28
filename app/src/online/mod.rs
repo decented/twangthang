@@ -15,6 +15,7 @@ pub mod friend_link;
 mod handled_invites;
 pub mod host_link;
 pub mod invite_link;
+mod on_demand;
 pub mod persona;
 pub mod session;
 
@@ -23,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use decented_net::{ClientHandle, HostHandle, Identity, LanRoom, NetConfig, RoomInfo};
-use decented_signet::relay::FakeNetwork;
+use decented_signet::relay::{Connector, FakeNetwork, WsConnector};
 use decented_signet::{
     FriendEvent, FriendHello, FriendLink, LiveFriendLink, PendingFriendLink, Contact, ContactsPairing, ContactsSync, Invite, InviteInbox, InvitePayload, PersonaInfo, PlayedWithBook, PlayedWithEntry, RelayOutcome,
     PermissionAsk, RetractEvent, Retraction, SignIn, SignOutOutcome, Signet, SignetConfig, Task, Tier, RUNTIME_KEY_USED,
@@ -33,6 +34,7 @@ use twang_core::Tunables;
 
 use crate::platform::ble::{Ble, BleAdvert, BleSeen, BleState, NoBle};
 use crate::platform::os::Platform;
+use on_demand::OnDemand;
 use persona::unix_now;
 
 /// The open inbox re-reads contacts on its own schedule
@@ -173,6 +175,8 @@ pub struct Online {
     data_dir: PathBuf,
     identity: Identity,
     signet: Signet,
+    /// How `signet` reaches relays: nothing is dialled until something is asked.
+    line: Arc<OnDemand>,
     #[cfg(debug_assertions)]
     fake: Option<fake_signer::FakeSigner>,
     /// The fake network behind a fake signer (shared by tests).
@@ -288,9 +292,10 @@ impl Online {
     /// Live services: real relays, the platform's OS hooks.
     pub fn new(data_dir: &Path, relays: Vec<String>, lan_port: u16, platform: Box<dyn Platform>) -> Online {
         let identity = load_identity(data_dir);
-        let signet = Signet::open(signet_config(data_dir, &relays), signet_keys(&identity));
+        let line = OnDemand::new(Arc::new(WsConnector));
+        let signet = Signet::with_connector(signet_config(data_dir, &relays), signet_keys(&identity), line.clone());
         let user_relays = relays.clone();
-        let mut o = Self::assemble(data_dir, identity, signet, None, relays, lan_port, platform);
+        let mut o = Self::assemble(data_dir, identity, signet, line, None, relays, lan_port, platform);
         o.updates.set_user_relays(user_relays);
         // Real relays: the launch-time update check may run (fake networks never reach out).
         o.updates.enabled = true;
@@ -301,6 +306,12 @@ impl Online {
     /// `--fake-signet`). With `persona` (debug builds), a fake My Signet
     /// serves that name and approves sign-ins by itself.
     pub fn with_fake_network(data_dir: &Path, net: FakeNetwork, persona: Option<&str>, platform: Box<dyn Platform>) -> Online {
+        let connector = Arc::new(net.clone());
+        Self::with_fake_connector(data_dir, net, connector, persona, platform)
+    }
+
+    /// [`Online::with_fake_network`], reaching `net` through `connector` (tests count its dials).
+    pub(crate) fn with_fake_connector(data_dir: &Path, net: FakeNetwork, connector: Arc<dyn Connector>, persona: Option<&str>, platform: Box<dyn Platform>) -> Online {
         let identity = load_identity(data_dir);
         #[cfg(debug_assertions)]
         let relays = vec![fake_signer::FAKE_RELAY.to_string()];
@@ -310,8 +321,9 @@ impl Online {
         cfg.fetch_timeout = std::time::Duration::from_millis(400);
         // The fake network has only its own relay: no real sign-in defaults.
         cfg.signin_relays = Vec::new();
-        let signet = Signet::with_connector(cfg, signet_keys(&identity), Arc::new(net.clone()));
-        let mut o = Self::assemble(data_dir, identity, signet, Some(net.clone()), Vec::new(), decented_net::DEFAULT_LAN_PORT, platform);
+        let line = OnDemand::new(connector);
+        let signet = Signet::with_connector(cfg, signet_keys(&identity), line.clone());
+        let mut o = Self::assemble(data_dir, identity, signet, line, Some(net.clone()), Vec::new(), decented_net::DEFAULT_LAN_PORT, platform);
         o.relays = decented_net::DEFAULT_RELAYS.iter().map(|s| s.to_string()).collect();
         // Nothing here reaches a real relay: a pool of its own keeps the dots deterministic.
         o.pool = Arc::new(decented_relays::RelayPool::new());
@@ -324,10 +336,12 @@ impl Online {
         o
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
         data_dir: &Path,
         identity: Identity,
         signet: Signet,
+        line: Arc<OnDemand>,
         fake_net: Option<FakeNetwork>,
         relays: Vec<String>,
         lan_port: u16,
@@ -337,6 +351,7 @@ impl Online {
             data_dir: data_dir.to_path_buf(),
             identity,
             signet,
+            line,
             #[cfg(debug_assertions)]
             fake: None,
             fake_net,
@@ -440,7 +455,7 @@ impl Online {
         self.signet.is_signed_in() && self.signet.attestation_json().is_some()
     }
 
-    /// The player is about to go online (Host, Join, Nearby, an invite). Asks
+    /// The player is about to go online (Host, Join by code, a Keep, an invite). Asks
     /// My Signet for a fresh attestation when the stored one is missing, and
     /// quietly renews one that is running out. This is the only place the
     /// app asks; launching or resuming never does.
@@ -464,25 +479,41 @@ impl Online {
         }
     }
 
-    /// Nearby play (LAN or Bluetooth) needs a persona and a stored attestation
-    /// that is still valid, and nothing else: no network is needed, so an
-    /// attestation with under 7 days left is **not** refreshed here (that
-    /// would be a doomed relay request off-grid) and never gates play. Only a
-    /// missing or expired one asks My Signet, and blocks.
-    pub fn prepare_offgrid(&mut self) -> OnlinePrep {
-        if !self.signet.is_signed_in() {
-            return OnlinePrep::SignedOut;
+    /// Nearby play (LAN or Bluetooth) needs no sign-in and never asks for
+    /// one. A player with a stored, still valid attestation shows it there as
+    /// online; anyone else (signed out, not approved yet, or run out) plays as
+    /// a guest: the name set on this phone, and no attestation.
+    pub fn plays_as_guest(&self) -> bool {
+        !self.stored_attestation_valid()
+    }
+
+    /// The name others see in a nearby game: a guest's is the one set on this
+    /// phone (`fallback`), never a persona's name nobody could check.
+    pub fn nearby_name(&self, fallback: &str) -> String {
+        if self.plays_as_guest() {
+            persona::wire_name(fallback)
+        } else {
+            self.play_name(fallback)
         }
-        if !self.signet.has_signer() {
-            return if self.stored_attestation_valid() { OnlinePrep::Ready } else { OnlinePrep::NeedsPermission };
+    }
+
+    /// What this phone sends about its player in a nearby game: the
+    /// attestation and the inbox relays, or for a guest neither.
+    pub fn nearby_proof(&self) -> (Option<String>, Vec<String>) {
+        if self.plays_as_guest() {
+            (None, Vec::new())
+        } else {
+            (self.attestation_json(), self.inbox_relays())
         }
-        if self.stored_attestation_valid() {
-            return OnlinePrep::Ready;
+    }
+
+    /// The runtime identity for a nearby game, with [`Online::nearby_proof`]'s
+    /// attestation attached.
+    fn nearby_identity(&self) -> Identity {
+        match self.nearby_proof().0 {
+            Some(a) => self.identity.clone().with_attestation(a),
+            None => self.identity.clone(),
         }
-        if self.attest_task.is_none() {
-            self.attest_task = Some(self.signet.refresh_attestation());
-        }
-        OnlinePrep::NeedsConfirm
     }
 
     /// This device's clock in unix seconds (tests can set it ahead).
@@ -589,6 +620,20 @@ impl Online {
         self.key_retried = true;
         self.rotate_identity();
         Some(self.start_signet_sign_in())
+    }
+
+    /// No sign-in is running (it was cancelled, it failed, or its screen is
+    /// gone) and nobody is signed in: close the connection it was using.
+    pub fn close_if_signed_out(&self) {
+        if self.line.is_open() && !self.signet.is_signed_in() {
+            self.line.close();
+        }
+    }
+
+    /// Tests: My Signet's main connection is open.
+    #[cfg(test)]
+    pub fn signet_line_open(&self) -> bool {
+        self.line.is_open()
     }
 
     /// Sign-in reached `AwaitingApproval`: a fake signer approves on its own
@@ -738,14 +783,14 @@ impl Online {
         self.identity = load_identity(&self.data_dir);
         let keys = signet_keys(&self.identity);
         self.signet = match &self.fake_net {
-            Some(net) => {
+            Some(_) => {
                 let mut cfg = signet_config(&self.data_dir, &self.signet.config().relays.clone());
                 cfg.fetch_timeout = std::time::Duration::from_millis(400);
                 // The fake network has only its own relay: no real sign-in defaults.
                 cfg.signin_relays = Vec::new();
-                Signet::with_connector(cfg, keys, Arc::new(net.clone()))
+                Signet::with_connector(cfg, keys, self.line.clone())
             }
-            None => Signet::open(signet_config(&self.data_dir, &self.relays), keys),
+            None => Signet::with_connector(signet_config(&self.data_dir, &self.relays), keys, self.line.clone()),
         };
     }
 
@@ -931,7 +976,7 @@ impl Online {
         self.updates.set_user_relays(relays.clone());
         self.relays = relays;
         if self.fake_net.is_none() {
-            self.signet = Signet::open(signet_config(&self.data_dir, &self.relays), signet_keys(&self.identity));
+            self.signet = Signet::with_connector(signet_config(&self.data_dir, &self.relays), signet_keys(&self.identity), self.line.clone());
             if self.signet.accepting_invites() {
                 self.start_inbox();
             }
@@ -979,10 +1024,13 @@ impl Online {
         }
     }
 
-    /// The configuration of a nearby-only room: no relays and no STUN, so
-    /// the room has no online code and only phones on the same Wi-Fi reach it.
+    /// The configuration of nearby play, hosting or joining: no relays and no
+    /// STUN, so nothing here reaches the internet and a room has no online
+    /// code. A guest names no inbox relays either.
     pub fn nearby_net_config(&self) -> NetConfig {
-        self.net_config().lan_only()
+        let mut c = self.net_config().lan_only();
+        c.inbox_relays = self.nearby_proof().1;
+        c
     }
 
     /// Start hosting a nearby-only room (the room a host protects: arming is
@@ -990,7 +1038,7 @@ impl Online {
     pub fn host_room_nearby(&self, name: &str) -> HostHandle {
         let cfg = self.nearby_net_config();
         let room = RoomInfo { name: name.to_string(), max_players: decented_net::MAX_PLAYERS };
-        decented_net::host_with_relay(&cfg, &self.identity_for_play(), room, None)
+        decented_net::host_with_relay(&cfg, &self.nearby_identity(), room, None)
     }
 
     pub fn join_code(&self, code: &str) -> ClientHandle {
@@ -1016,7 +1064,7 @@ impl Online {
     }
 
     pub fn join_lan(&self, room: &LanRoom) -> ClientHandle {
-        decented_net::join_lan(&self.net_config(), &self.identity_for_play(), room)
+        decented_net::join_lan(&self.nearby_net_config(), &self.nearby_identity(), room)
     }
 
     /// Whether the radio can do anything for this player right now.
@@ -1045,13 +1093,13 @@ impl Online {
         room_id.copy_from_slice(&nostr::Keys::generate().public_key().to_bytes()[..4]);
         let advert = BleAdvert::new(room_id, colour % 8);
         let links = self.ble.start_advertising(advert)?;
-        let mut cfg = self.net_config();
+        let mut cfg = self.nearby_net_config();
         // Every opening signs its welcomes with its own one-time door key: a
         // stranger in range never learns the game key. A joiner gets it only
         // after Accept, bound to the door key (`ToClient::HostKey`).
         cfg.virtual_door_key = true;
         let room = RoomInfo { name: bluetooth_room_name(&advert), max_players: decented_net::MAX_PLAYERS };
-        let handle = decented_net::host_virtual(&cfg, &self.identity_for_play(), room, links);
+        let handle = decented_net::host_virtual(&cfg, &self.nearby_identity(), room, links);
         if let Err(e) = link.start_bluetooth(handle, Arc::clone(&self.ble), advert) {
             self.ble.stop_advertising();
             return Err(e);
@@ -1063,11 +1111,12 @@ impl Online {
     /// failed connect shows as a failed join.
     pub fn join_ble(&self, seen: &BleSeen) -> Result<ClientHandle, String> {
         let link = self.ble.connect(&seen.device_id)?;
-        Ok(decented_net::join_virtual(&self.net_config(), &self.identity_for_play(), link))
+        Ok(decented_net::join_virtual(&self.nearby_net_config(), &self.nearby_identity(), link))
     }
 
+    /// Join a room by its LAN address and token, as [`Online::join_lan`] does.
     pub fn join_addr(&self, addr: std::net::SocketAddr, token: &str) -> ClientHandle {
-        decented_net::join_addr(&self.net_config(), &self.identity_for_play(), addr, token)
+        decented_net::join_addr(&self.nearby_net_config(), &self.nearby_identity(), addr, token)
     }
 
     // ── Contacts and invites ──
@@ -1166,7 +1215,7 @@ impl Online {
                 }
                 let name = match &contact {
                     Some(c) => c.display_name.clone(),
-                    None if !entry.name.is_empty() => entry.name.clone(),
+                    None if !entry.name.is_empty() => crate::ui::who::plain(&entry.name),
                     None => persona::short_npub(&key),
                 };
                 let tier = contact.as_ref().and_then(|c| c.tier);
@@ -1408,7 +1457,7 @@ impl Online {
                     let who = match self.contacts().iter().find(|c| c.identities.contains(&persona)) {
                         Some(c) => c.display_name.clone(),
                         None if name == persona::short_npub(&persona) => name,
-                        None => format!("{name} ({})", persona::short_npub(&persona)),
+                        None => format!("{} ({})", crate::ui::who::plain(&name), persona::short_npub(&persona)),
                     };
                     self.notices.push(format!("{who} added you. You're friends now."));
                 }
@@ -1439,7 +1488,7 @@ impl Online {
     /// [`Online::arming_setup`] for a nearby-only room: the armed room it
     /// opens stays off the relays too.
     pub fn arming_setup_nearby(&self) -> session::ArmingSetup {
-        session::ArmingSetup { cfg: self.nearby_net_config(), ..self.arming_setup() }
+        session::ArmingSetup { cfg: self.nearby_net_config(), identity: self.nearby_identity(), ..self.arming_setup() }
     }
 
     pub fn tick(&mut self, dt: f32) {
@@ -1519,7 +1568,7 @@ impl Online {
 /// The name to show for a book entry that may have none.
 fn friend_label(e: &PlayedWithEntry) -> String {
     if !e.name.is_empty() {
-        return e.name.clone();
+        return crate::ui::who::plain(&e.name);
     }
     match e.persona_key() {
         Some(k) => persona::short_npub(&k),

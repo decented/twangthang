@@ -198,6 +198,25 @@ fn a_keep_pass_is_saved_once_to_my_keeps_and_joins_nothing() {
     assert_eq!(keeps::load(&dir).len(), 1);
 }
 
+/// Any phone on the Wi-Fi can host a nearby game under any name. Its pass, even
+/// for its own key, puts nothing in My Keeps, and playing with it leaves no record.
+#[test]
+fn a_keep_pass_from_an_unverified_nearby_host_is_not_saved() {
+    let net = FakeNetwork::new();
+    let mut a = crate::tests::engine_for(online("pass-out-host", &net, None), Box::new(HomeScreen::new()));
+    a.profile.name = "Cousin".into();
+    let mut b = signed_in_engine("pass-out-guest", &net, "Sam");
+    assert!(a.with_screen::<HomeScreen>(|_, ctx| LobbyScreen::host_nearby(ctx)));
+    let _ = crate::tests::lobby_lan(&mut a);
+    join_by_address(&mut a, &mut b);
+    let host_key = keep_key(&a);
+    send_pass(&mut a, &mut b, host_key, [0xa5; 32]);
+    frames(&mut a, &mut b, 150);
+    assert_eq!(b.kind(), ScreenKind::Lobby);
+    assert!(keeps::load(&b.data_dir).is_empty() && !b.data_dir.join(keeps::FILE).exists());
+    assert!(b.online.played_with().unwrap().list().is_empty());
+}
+
 #[test]
 fn a_player_the_keep_removes_is_told_so_with_the_keeps_reason() {
     let (mut a, mut b) = keep_and_guest("removed");

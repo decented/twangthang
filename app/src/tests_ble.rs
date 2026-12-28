@@ -2,7 +2,7 @@
 //! process share a fake radio (`platform::ble_fake`). One hosts, two find the
 //! game with `seen()`, connect, and wait at the door until the host accepts
 //! each; a match then plays to completion on autopilot with the Bluetooth
-//! seats shown as present. Also the off-grid attestation rule and the
+//! seats shown as present. Also guests (nobody signed in) and the
 //! Bluetooth permission states in Nearby.
 
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use crate::engine::Engine;
 use crate::haptics::NoHaptics;
 use crate::online::host_link::BtStatus;
 use crate::online::session::Who;
-use crate::online::{Online, OnlinePrep};
+use crate::online::Online;
 use crate::platform::ble::{Ble, BleSeen, BleState};
 use crate::platform::ble_fake::{FakeAir, FakeBle};
 use crate::platform::data_dir::Profile;
@@ -275,50 +275,126 @@ fn nearby_walks_the_player_through_bluetooth_permission_and_hides_it_when_unsupp
     assert_eq!(crate::ui::screens::nearby::HELP_TEXT, "No Wi-Fi? Use Bluetooth, or join one phone's hotspot.");
 }
 
-#[test]
-fn off_grid_play_needs_only_a_stored_valid_attestation() {
-    let net = FakeNetwork::new();
-    let mut o = online("bt-offgrid", &net, Some("Ola"));
-    // Signed out: sign in first.
-    assert_eq!(o.prepare_offgrid(), OnlinePrep::SignedOut);
-    assert!(o.sign_in_blocking(T));
-    // A stored, valid attestation is enough, whatever the refresh clock says,
-    // and no refresh is started (that would be a doomed relay request).
-    assert!(o.ready_for_online());
-    assert_eq!(o.prepare_offgrid(), OnlinePrep::Ready);
-    assert!(!o.attesting(), "no refresh gates or starts off-grid");
+/// An engine whose owner never signed in, known only by the name typed on it.
+fn signed_out(tag: &str, name: &str, ble: Arc<dyn Ble>) -> Engine {
+    let mut o = online(tag, &FakeNetwork::new(), None);
+    o.ble = ble;
+    let dir = o.net_config().data_dir.clone();
+    let profile = Profile { onboarded: true, bluetooth_host: true, name: name.into(), ..Profile::default() };
+    Engine::new(Box::new(HomeScreen::new()), Audio::silent(), Box::new(NoHaptics::default()), profile, dir, Options { autoplay: true, ..Options::default() }, o)
 }
 
-/// A missing attestation blocks off-grid play.
+/// Signed out, a player finds a Bluetooth game, waits for the host's Accept
+/// and is seated as a guest: with a signed-in host's ordinary room, and with
+/// a host who is not signed in either.
 #[test]
-fn off_grid_play_is_blocked_without_an_attestation() {
+fn a_signed_out_player_joins_over_bluetooth_whether_or_not_the_host_is_signed_in() {
+    use crate::online::session::Seat;
+    for host_signed_in in [true, false] {
+        let air = FakeAir::new();
+        let radio = || Arc::new(FakeBle::new(air.clone()));
+        let mut host = if host_signed_in { engine("bt-g-host", &FakeNetwork::new(), "Alex", radio()) } else { signed_out("bt-g-host-out", "Hal", radio()) };
+        let mut pip = signed_out("bt-g-pip", "Pip", radio());
+        if host_signed_in {
+            assert!(host.with_screen::<HomeScreen>(|s, ctx| s.act(HomeAction::Host, ctx)));
+        } else {
+            assert!(host.with_screen::<HomeScreen>(|s, ctx| s.act(HomeAction::Nearby, ctx)));
+            assert!(host.with_screen::<NearbyScreen>(|s, ctx| s.act(NearbyAction::Host, ctx)));
+        }
+        assert_eq!(host.kind(), ScreenKind::Lobby);
+        run(&mut [&mut host], T, "advertising", |es| lobby(es[0], |l| matches!(l.bt_status(), BtStatus::On { .. })).unwrap());
+        let BtStatus::On { room } = lobby(&mut host, |l| l.bt_status()).unwrap() else { unreachable!() };
+        knock(&mut host, &mut pip, &room);
+        run(&mut [&mut host, &mut pip], T, "the host's prompt", |es| lobby(es[0], |l| !l.join_prompts().is_empty()).unwrap());
+        for _ in 0..30 {
+            frame(&mut host);
+            frame(&mut pip);
+        }
+        assert_eq!(pip.kind(), ScreenKind::Join, "a guest waits for Accept like anyone else");
+        let p = lobby(&mut host, |l| l.join_prompts()).unwrap().remove(0);
+        assert_eq!((&p.who, p.hello_name.as_str()), (&Who::Guest, "Pip"));
+        assert!(host.with_screen::<LobbyScreen>(|s, ctx| s.act(LobbyAction::AcceptPending(p.peer), ctx)));
+        run(&mut [&mut host, &mut pip], T, "the guest in the lobby", |es| es[1].kind() == ScreenKind::Lobby);
+        run(&mut [&mut host, &mut pip], T, "both seats settled", |es| {
+            es.iter_mut().all(|e| {
+                lobby(e, |l| {
+                    let m = l.session().unwrap();
+                    let Some(room) = m.lobby() else { return false };
+                    let seats: Vec<Seat> = room.players.iter().map(|p| m.seat(p.slot)).collect();
+                    matches!((&seats[..], host_signed_in), ([Seat::Present(_), Seat::Guest], true) | ([Seat::Guest, Seat::Guest], false))
+                })
+                .unwrap()
+            })
+        });
+        assert!(!lobby(&mut pip, |l| l.session().unwrap().me().host_problem()).unwrap());
+    }
+}
+
+/// Nearby play never asks for anything. A stored, valid attestation is shown,
+/// whatever the refresh clock says, and nothing is refreshed for it (that
+/// would be a doomed relay request off-grid); without one the player is a guest.
+#[test]
+fn nearby_play_shows_a_stored_valid_attestation_and_is_a_guest_without_one() {
+    let net = FakeNetwork::new();
+    let mut o = online("bt-offgrid", &net, Some("Ola"));
+    // Signed out: a guest, under the name on this phone.
+    assert!(o.plays_as_guest());
+    assert_eq!(o.nearby_name("Typed"), "Typed");
+    assert_eq!(o.nearby_proof(), (None, Vec::new()));
+    assert!(o.sign_in_blocking(T));
+    assert!(!o.plays_as_guest());
+    assert_eq!(o.nearby_name("Typed"), "Ola");
+    assert_eq!(o.nearby_proof(), (o.attestation_json(), o.inbox_relays()));
+    assert!(o.nearby_proof().0.is_some());
+    assert!(!o.attesting(), "no refresh gates or starts nearby");
+}
+
+/// Signed in, but with no attestation to show: a guest, and the persona's
+/// name is not used (nobody could check it).
+#[test]
+fn a_persona_without_an_attestation_is_a_guest_nearby() {
     let net = FakeNetwork::new();
     let dir = temp_dir("bt-offgrid-missing");
     let mut o = online_at(dir.clone(), &net, Some("Ola"));
     assert!(o.sign_in_blocking(T));
-    assert_eq!(o.prepare_offgrid(), OnlinePrep::Ready, "it was ready before the attestation went");
+    assert!(!o.plays_as_guest(), "it was ready before the attestation went");
     drop(o);
     // The stored attestation is gone (a phone restored without it): the session resumes, unattested.
     std::fs::remove_file(dir.join("signet").join("attestation.json")).expect("the stored attestation");
-    let mut o = online_at(dir, &net, Some("Ola"));
+    let o = online_at(dir, &net, Some("Ola"));
     assert!(o.signed_in(), "the session resumes");
-    assert_eq!(o.prepare_offgrid(), OnlinePrep::NeedsConfirm);
+    assert!(o.plays_as_guest());
+    assert_eq!((o.nearby_name("Typed"), o.nearby_proof()), ("Typed".to_string(), (None, Vec::new())));
 }
 
-/// An attestation that has run out blocks off-grid play, though it is
-/// still stored (the test moves this device's clock past its `valid_until`).
+/// An attestation that has run out is not shown nearby, though it is still
+/// stored (the test moves this device's clock past its `valid_until`).
 #[test]
-fn off_grid_play_is_blocked_once_the_stored_attestation_has_expired() {
+fn an_expired_attestation_is_never_sent_nearby() {
     let net = FakeNetwork::new();
     let mut o = online("bt-offgrid-expired", &net, Some("Ola"));
     assert!(o.sign_in_blocking(T));
-    assert!(o.ready_for_online(), "a fresh attestation is valid");
-    assert_eq!(o.prepare_offgrid(), OnlinePrep::Ready);
+    assert!(!o.plays_as_guest(), "a fresh attestation is valid");
     // 91 days on: past the 90-day validity.
     o.clock_ahead = 91 * 86_400;
-    assert_eq!(o.prepare_offgrid(), OnlinePrep::NeedsConfirm, "off-grid play must not accept an expired attestation");
+    assert!(o.attestation_json().is_some(), "still stored");
+    assert!(o.plays_as_guest());
+    assert_eq!(o.nearby_proof(), (None, Vec::new()));
     o.clock_ahead = 0;
-    assert_eq!(o.prepare_offgrid(), OnlinePrep::Ready, "back inside the window it is fine again");
+    assert!(!o.plays_as_guest(), "back inside the window it is fine again");
+}
+
+/// A guest at the Accept prompt is the name it typed, plainly "not signed
+/// in": no key, no tick, and never one of my contacts.
+#[test]
+fn the_accept_prompt_names_a_guest_by_its_typed_name_and_says_it_is_not_signed_in() {
+    use crate::online::session::{JoinPrompt, OnlineMatch};
+    let lobby = LobbyScreen::with(OnlineMatch::demo_host("Host", 0, &[], 0));
+    let who = lobby.prompt_identity(&JoinPrompt { peer: 7, who: Who::Guest, hello_name: "Mum".into() });
+    assert_eq!((who.name.as_str(), who.aside.as_deref(), who.contact.is_none(), who.tick()), ("Mum", Some("not signed in"), true, false));
+    assert_ne!(who.colour, crate::ui::theme::DANGER);
+    // Nothing usable typed: the default name, never blank.
+    assert!(!lobby.prompt_identity(&JoinPrompt { peer: 7, who: Who::Guest, hello_name: " \u{200b}".into() }).name.trim().is_empty());
 }
 
 #[test]

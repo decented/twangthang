@@ -83,6 +83,8 @@ impl AuthorityConfig {
                 initial_balls: self.initial_balls,
                 first_ball_to: self.first_ball_to,
                 auto_rematch: self.auto_rematch,
+                // A dedicated host is reached online: everyone needs their attestation.
+                nearby_guests: false,
             },
         );
         host.presence = public_presence(self.presence_key);
@@ -467,6 +469,8 @@ impl TwangAuthority {
                     peer: logical,
                     path: info.path,
                     persona,
+                    // `path` is what the peer said; nothing here proves it is close by.
+                    nearby: false,
                 });
             }
             Event::Left { player, .. } => {
@@ -780,6 +784,7 @@ mod tests {
                 peer,
                 path,
                 persona,
+                ..
             } => Event::Joined(Player {
                 id: PlayerId(*peer as u64),
                 identity: persona.as_ref().map(|p| p.pubkey),
@@ -945,6 +950,7 @@ mod tests {
                     attestation: Some("synthetic fixture".into()),
                     inbox_relays: vec![],
                 }),
+                nearby: false,
             }),
         )
         .unwrap();
@@ -1023,6 +1029,7 @@ mod tests {
                                 attestation: Some("synthetic fixture".into()),
                                 inbox_relays: vec![],
                             }),
+                            nearby: false,
                         }),
                     )
                     .unwrap();

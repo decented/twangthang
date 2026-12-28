@@ -2542,6 +2542,7 @@ mod tests {
                 super::super::HostPersonas {
                     own: Some(own),
                     require: true,
+                    nearby_guests: true,
                 },
                 Some(host_id.keys()),
                 "Armed",
@@ -3707,6 +3708,49 @@ mod tests {
             room.phones[0].mig.is_plain() && room.phones[0].add_bot().is_ok(),
             "the room plays on unarmed"
         );
+    }
+
+    /// A guest walks in while the host is still asking the backup. They are
+    /// seated like anyone nearby, and the room then does not arm: a guest could
+    /// not cross the switch. The host is told who, and nobody is dropped.
+    #[test]
+    fn a_guest_who_joins_while_the_backup_is_asked_leaves_the_room_unarmed() {
+        let mut room = seated_room();
+        let seat = slot_of(&room.phones[0], "Backup");
+        room.phones[0].choose_backup(seat);
+        room.run(&[true; 3], 10, "the backup is asked", |p| {
+            p[1].migration_state() == MigrationState::ConsentRequested
+        });
+        let (id, addr) = (
+            Identity::ephemeral(),
+            SocketAddr::from(([127, 0, 0, 1], room.link.local_addr().unwrap().port())),
+        );
+        let quic = QuicClient::new(decented_net::join_addr(&lan_cfg(), &id, addr, &room.link.lan_token().unwrap()));
+        let mut guest = OnlineMatch::join(Box::new(quic), "Pip", Style::palette(3), id.keys());
+        guest.dialled_nearby();
+        room.phones.push(guest);
+        let all = [true; 4];
+        room.run(&all, 15, "the guest asked to confirm the host", |p| {
+            matches!(p[3].me().phase(), ClientPhase::ConfirmHost(_))
+        });
+        room.phones[3].client_command(|client| client.confirm_host());
+        room.run(&all, 15, "the guest seated", |p| {
+            p[0].lobby().is_some_and(|l| l.players.len() == 4) && p[3].me().my_slot().is_some()
+        });
+        assert!(room.phones[0].has_guests());
+        room.phones[1].answer_consent(true);
+        room.run(&all, 10, "the host refused", |p| {
+            matches!(p[0].migration_state(), MigrationState::Refused { .. })
+        });
+        assert_eq!(
+            room.phones[0].migration_state(),
+            MigrationState::Refused { reason: "Arming needs everyone signed in: Pip is not.".into() }
+        );
+        room.run(&all, 10, "everyone still in the lobby", |p| {
+            p.iter().all(|x| x.lobby().is_some_and(|l| l.players.len() == 4))
+        });
+        assert!(room.phones[0].mig.is_plain() && !room.link.bluetooth_locked());
+        assert!(!room.phones.iter().any(|p| p.host_problem()));
     }
 
     /// The armed original's security time is the real clock. The host's

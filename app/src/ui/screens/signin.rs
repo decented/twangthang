@@ -1,4 +1,6 @@
-//! Sign in with My Signet.
+//! Sign in with My Signet. Only online play needs it, so this screen opens by
+//! choice (Home's chip, Settings) or on the way to an online game, never at
+//! launch.
 //!
 //! Welcome → "Sign in with My Signet" (the `?auth=1` request: no QR, the link
 //! opens My Signet on this phone; desktop: the web My Signet in the browser)
@@ -22,7 +24,6 @@ use super::join::JoinScreen;
 use super::lobby::LobbyScreen;
 use super::nearby::NearbyScreen;
 use super::settings::SettingsScreen;
-use super::academy::AcademyScreen;
 use super::{Ctx, Screen, ScreenKind, Transition};
 use crate::audio::Sfx;
 use crate::online::invite_link::InviteLink;
@@ -43,7 +44,6 @@ pub enum After {
     Host,
     PlayFriends(Vec<nostr::PublicKey>),
     Join,
-    Nearby,
     Settings,
     Invite(InviteLink),
     /// Join a Keep by invite (a link, a paste, or a row in My Keeps).
@@ -82,8 +82,10 @@ pub enum SignInAction {
     BeginOther,
     OpenMySignet,
     Cancel,
-    /// "Practice first" / "Not now".
+    /// "Not now", and Back.
     Skip,
+    /// "Play nearby without signing in" (from Host or Join).
+    PlayNearby,
     Color(u8),
     /// The Custom pill: open the colour picker.
     OpenPicker,
@@ -113,6 +115,9 @@ pub struct SignInScreen {
     sign_out_armed: f32,
     /// The colour picker (the Custom pill), while it is open.
     picker: Option<ColourPicker>,
+    /// How far the welcome text and its emblem move up to stay clear of the
+    /// buttons on a short phone, as last measured.
+    raise: f32,
 }
 
 impl SignInScreen {
@@ -133,9 +138,9 @@ impl SignInScreen {
         self.picker.as_mut()
     }
 
-    /// First launch (or "Sign in" from Home / Settings).
+    /// "Sign in" from Home or Settings, or on the way to online play.
     pub fn welcome(then: After) -> SignInScreen {
-        SignInScreen { stage: Stage::Welcome, then, si: None, other_way: false, t: 0.0, stage_t: 0.0, opened: false, connected: false, resume_seen: None, toast: None, sign_out_armed: 0.0, picker: None }
+        SignInScreen { stage: Stage::Welcome, then, si: None, other_way: false, t: 0.0, stage_t: 0.0, opened: false, connected: false, resume_seen: None, toast: None, sign_out_armed: 0.0, picker: None, raise: 0.0 }
     }
 
     /// Signed in, but this device needs a new attestation: My Signet has been
@@ -167,21 +172,21 @@ impl SignInScreen {
 
     /// Stop a sign-in that hasn't connected yet. Once connected, the
     /// attestation is left to finish in the background.
-    fn cancel_sign_in(&mut self) {
+    fn cancel_sign_in(&mut self, ctx: &Ctx) {
         if let Some(si) = self.si.take() {
             if !self.connected {
                 si.cancel();
             }
         }
+        ctx.online.close_if_signed_out();
     }
 
-    /// Home, or on a first launch (name and colour just chosen, nowhere else
-    /// to go) the card that offers How to play. `onboarded` is the only memory.
-    fn home_or_offer(&self, first_launch: bool) -> Transition {
-        if first_launch && self.then == After::Home {
-            Transition::To(Box::new(AcademyScreen::offer()))
-        } else {
-            Transition::To(Box::new(HomeScreen::new()))
+    /// What the way out without signing in says and does. Someone about to
+    /// host or join can still play the people around them.
+    pub fn skip(&self) -> (&'static str, SignInAction) {
+        match self.then {
+            After::Host | After::Join => ("Play nearby without signing in", SignInAction::PlayNearby),
+            _ => ("Not now", SignInAction::Skip),
         }
     }
 
@@ -192,7 +197,6 @@ impl SignInScreen {
             After::Host => LobbyScreen::host(ctx),
             After::PlayFriends(selected) => super::friends_list::FriendsListScreen::with_selected(selected.clone()).play_selected(ctx),
             After::Join => Transition::To(Box::new(JoinScreen::new())),
-            After::Nearby => Transition::To(Box::new(NearbyScreen::new())),
             After::Settings => Transition::To(Box::new(SettingsScreen::new())),
             After::Invite(link) => JoinScreen::from_link(ctx, link),
             After::Keep(invite) => JoinScreen::from_keep(ctx, invite, false),
@@ -208,7 +212,7 @@ impl SignInScreen {
                     self.set_stage(Stage::Waiting { status: Status::Signing });
                     return Transition::None;
                 }
-                self.cancel_sign_in();
+                self.cancel_sign_in(ctx);
                 self.opened = false;
                 self.connected = false;
                 // "Try again" repeats whichever way was last chosen.
@@ -237,18 +241,17 @@ impl SignInScreen {
                 Transition::None
             }
             SignInAction::Cancel => {
-                self.cancel_sign_in();
+                self.cancel_sign_in(ctx);
                 self.set_stage(Stage::Welcome);
                 Transition::None
             }
             SignInAction::Skip => {
-                self.cancel_sign_in();
-                let first = !ctx.profile.onboarded;
-                if first {
-                    ctx.profile.onboarded = true;
-                    ctx.profile.save(ctx.data_dir);
-                }
-                self.home_or_offer(first)
+                self.cancel_sign_in(ctx);
+                Transition::To(Box::new(HomeScreen::new()))
+            }
+            SignInAction::PlayNearby => {
+                self.cancel_sign_in(ctx);
+                Transition::To(Box::new(NearbyScreen::new()))
             }
             SignInAction::Color(c) => {
                 ctx.profile.set_style(Style::palette(c % 8));
@@ -275,7 +278,7 @@ impl SignInScreen {
                     return Transition::None;
                 }
                 self.sign_out_armed = 0.0;
-                self.cancel_sign_in();
+                self.cancel_sign_in(ctx);
                 ctx.online.sign_out();
                 self.opened = false;
                 self.connected = false;
@@ -285,12 +288,7 @@ impl SignInScreen {
                 Transition::None
             }
             SignInAction::Continue => {
-                let first = !ctx.profile.onboarded;
-                ctx.profile.onboarded = true;
-                ctx.profile.save(ctx.data_dir);
-                if first && self.then == After::Home {
-                    self.home_or_offer(true)
-                } else if ctx.online.ready_for_online() {
+                if ctx.online.ready_for_online() {
                     Self::next(&self.then, ctx)
                 } else {
                     Transition::To(Box::new(HomeScreen::new()))
@@ -361,6 +359,7 @@ impl SignInScreen {
                         break;
                     }
                     self.si = None;
+                    ctx.online.close_if_signed_out();
                     self.set_stage(Stage::Failed { reason: crate::online::friendly_error(&friendly(&reason)) });
                 }
             }
@@ -437,6 +436,9 @@ fn friendly(reason: &str) -> String {
         reason.to_string()
     }
 }
+
+/// The line under the lead: what needs no sign-in.
+pub const WITHOUT_SIGN_IN: &str = "Practice and nearby games work without signing in.";
 
 struct Layout {
     title_y: f32,
@@ -563,7 +565,12 @@ impl Screen for SignInScreen {
         let me = look.mid_rgba();
         match &self.stage {
             Stage::Welcome | Stage::Failed { .. } => {
-                self.draw_emblem(canvas, l.emblem, me);
+                let raise = if self.stage == Stage::Welcome { self.raise } else { 0.0 };
+                let at = l.emblem - Vec2::new(0.0, raise);
+                // (No emblem where there is no room for one under the title.)
+                if at.y > l.title_y + 60.0 {
+                    self.draw_emblem(canvas, at, me);
+                }
                 let primary = if self.stage == Stage::Welcome { l.welcome[0] } else { l.primary };
                 widgets::button_glow(canvas, primary, Rgba::hex(0x22d3ee), 1.0);
             }
@@ -654,18 +661,21 @@ impl Screen for SignInScreen {
         let wrap = |p: &egui::Painter, y: f32, text: &str, size: f32, col: Color32| widgets::centered_text(p, w * 0.5, y, text, theme::ui_medium(size), col, (w - 72.0).min(360.0));
         match self.stage.clone() {
             Stage::Welcome => {
-                let title = if gated { "PLAY ONLINE" } else { "WELCOME" };
+                let title = if gated { "PLAY ONLINE" } else { "SIGN IN" };
                 widgets::spaced_text(&p, Pos2::new(w * 0.5, l.title_y), title, theme::title(32.0), theme::TEXT, 3.0);
                 let lead = if gated {
                     "Hosting and joining use your My Signet persona, so friends know it's really you."
                 } else {
                     "Sign in with My Signet to play friends online. Your name and contacts come with you. No password, no account."
                 };
-                let y = l.emblem.y + 110.0;
+                let tall = |text: &str, size: f32| p.layout(text.into(), theme::ui_medium(size), theme::TEXT, (w - 72.0).min(360.0)).size().y;
+                let total = tall(lead, 16.0) + 18.0 + tall(WITHOUT_SIGN_IN, 13.5);
+                self.raise = (l.emblem.y + 110.0 + total + 14.0 - l.welcome[0].min.y).max(0.0);
+                let y = l.emblem.y + 110.0 - self.raise;
                 let h1 = wrap(&p, y, lead, 16.0, theme::TEXT_DIM);
-                wrap(&p, y + h1 + 18.0, "Practice works without signing in.", 13.5, theme::TEXT_FAINT);
+                wrap(&p, y + h1 + 18.0, WITHOUT_SIGN_IN, 13.5, theme::TEXT_DIM);
                 widgets::screen_area(egui, "signin", |ui| {
-                    if gated && widgets::back_button(ui, &vp, "‹ Back") {
+                    if widgets::back_button(ui, &vp, "‹ Back") {
                         act = Some(SignInAction::Skip);
                     }
                     if widgets::neon_button(ui, l.welcome[0].to_egui(), "begin", "Sign in with My Signet", None, ButtonStyle::Primary(theme::ACCENT), true).clicked() {
@@ -674,9 +684,9 @@ impl Screen for SignInScreen {
                     if widgets::neon_button(ui, l.welcome[1].to_egui(), "other", "Sign in another way", Some("QR code or link"), ButtonStyle::Secondary(theme::ACCENT), true).clicked() {
                         act = Some(SignInAction::BeginOther);
                     }
-                    let skip = if gated { "Not now" } else { "Practice first" };
-                    if widgets::neon_button(ui, l.welcome[2].to_egui(), "skip", skip, None, ButtonStyle::Ghost, true).clicked() {
-                        act = Some(SignInAction::Skip);
+                    let (skip, a) = self.skip();
+                    if widgets::neon_button(ui, l.welcome[2].to_egui(), "skip", skip, None, ButtonStyle::Secondary(theme::TEXT_DIM), true).clicked() {
+                        act = Some(a);
                     }
                 });
             }
@@ -765,7 +775,7 @@ impl Screen for SignInScreen {
                 if let Some(wn) = &warning {
                     let r = egui::Rect::from_center_size(Pos2::new(w * 0.5, l.swatches[7].max.y + 70.0), egui::vec2((w - 56.0).min(360.0), 64.0));
                     widgets::card(&p, r, theme::GOLD.gamma_multiply(0.7));
-                    let note = if no_tick { wn.clone() } else { format!("{wn} Online play needs it; practice is fine.") };
+                    let note = if no_tick { wn.clone() } else { format!("{wn} Only online play needs it.") };
                     let g = p.layout(note, theme::body(13.0), theme::TEXT, r.width() - if no_tick { 28.0 } else { 130.0 });
                     p.galley(Pos2::new(r.min.x + 14.0, r.center().y - g.size().y * 0.5), g, theme::TEXT);
                 }
@@ -792,7 +802,6 @@ impl Screen for SignInScreen {
                     let sub = match &self.then {
                         After::Host | After::PlayFriends(_) => "Next: host a game",
                         After::Join | After::Invite(_) | After::Keep(_) => "Next: join the game",
-                        After::Nearby => "Next: nearby games",
                         After::FriendLink(_) => "Next: your friend link",
                         _ => "You can change it any time in Settings",
                     };
@@ -815,8 +824,9 @@ impl Screen for SignInScreen {
                     if widgets::neon_button(ui, l.primary.to_egui(), "retry", "Try again", None, ButtonStyle::Primary(theme::ACCENT), true).clicked() {
                         act = Some(SignInAction::Retry);
                     }
-                    if widgets::neon_button(ui, l.secondary.to_egui(), "skip", "Not now", None, ButtonStyle::Ghost, true).clicked() {
-                        act = Some(SignInAction::Skip);
+                    let (skip, a) = self.skip();
+                    if widgets::neon_button(ui, l.secondary.to_egui(), "skip", skip, None, ButtonStyle::Secondary(theme::TEXT_DIM), true).clicked() {
+                        act = Some(a);
                     }
                 });
             }

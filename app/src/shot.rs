@@ -140,6 +140,24 @@ fn first_screen(opts: &Options, profile: &Profile, data_dir: &Path) -> Box<dyn S
         ShotScene::NearbyEmpty => Box::new(NearbyScreen::with_rooms(Vec::new())),
         ShotScene::NearbyBt => Box::new(NearbyScreen::with_rooms(demo_rooms()).with_ble(demo_ble_games(), BleState::Ready)),
         ShotScene::NearbyBtPermission => Box::new(NearbyScreen::with_rooms(demo_rooms()).with_ble(Vec::new(), BleState::NeedsPermission)),
+        ShotScene::HomeSignedOut => Box::new(HomeScreen::new()),
+        ShotScene::FirstLaunch => Box::new(AcademyScreen::offer()),
+        ShotScene::SignInHost => Box::new(SignInScreen::welcome(After::Host)),
+        ShotScene::LobbySignedOut => Box::new(LobbyScreen::with(OnlineMatch::demo_signed_out_lobby(HOST, &[("Sam", 1), ("Jo", 3)])).with_demo_nearby()),
+        ShotScene::ResultsSignedOut => {
+            let mut m = OnlineMatch::demo_signed_out_lobby(HOST, &[("Sam", 1), ("Bartholomew1", 3)]);
+            m.set_autopilot(true);
+            if m.start().is_ok() {
+                // Everyone is a bot: the match plays itself out (ten minutes at the very most).
+                for _ in 0..6_000 {
+                    m.run_for(100);
+                    if m.finished() {
+                        break;
+                    }
+                }
+            }
+            Box::new(ResultsScreen::new(m.into(), Default::default(), opts.clone()))
+        }
         ShotScene::ConfirmBluetooth => Box::new(JoinScreen::demo_confirm_bluetooth(2, "1A2B")),
         ShotScene::Settings | ShotScene::SettingsOldNote | ShotScene::SettingsSignedOut | ShotScene::SettingsUpdate => Box::new(SettingsScreen::new()),
         ShotScene::ColourPicker => Box::new(SettingsScreen::new().with_picker(profile.style)),

@@ -13,7 +13,10 @@
 //!
 //! Persona checks are not done here: the transport hands each joiner's proven
 //! key and raw attestation to `HostAuthority`, whose `require_persona` check
-//! ([`super::persona::admission_check`]) refuses joiners that fail it.
+//! ([`super::persona::admission_check`]) refuses joiners that fail it, unless
+//! they are close by and the room lets guests in. Which door a joiner proved
+//! it came through decides that too (`nearby`): the LAN token from a local
+//! address, or the Bluetooth host. A room code or an invite never does.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -291,18 +294,19 @@ fn from_udp_door(ev: HostNetEvent) -> Option<HostNetEvent> {
         return None;
     }
     Some(match ev {
-        HostNetEvent::Joined { peer, path: LinkPath::Bluetooth, persona } => HostNetEvent::Joined { peer, path: LinkPath::Lan, persona },
+        // `nearby` is the transport's finding, not the claim: it stays as it is.
+        HostNetEvent::Joined { peer, path: LinkPath::Bluetooth, persona, nearby } => HostNetEvent::Joined { peer, path: LinkPath::Lan, persona, nearby },
         other => other,
     })
 }
 
 /// An event from a Bluetooth host (door opening `gen`): the peer gets its
 /// Bluetooth key, and every joiner is on a Bluetooth link whatever its hello
-/// said. `None` for an id the key cannot hold.
+/// said, and close by (the radio reaches no further). `None` for an id the key cannot hold.
 fn from_bluetooth_door(gen: u32, ev: HostNetEvent) -> Option<HostNetEvent> {
     let key = bt_key(gen, peer_of(&ev))?;
     Some(match ev {
-        HostNetEvent::Joined { persona, .. } => HostNetEvent::Joined { peer: key, path: LinkPath::Bluetooth, persona },
+        HostNetEvent::Joined { persona, .. } => HostNetEvent::Joined { peer: key, path: LinkPath::Bluetooth, persona, nearby: true },
         HostNetEvent::Left { .. } => HostNetEvent::Left { peer: key },
         HostNetEvent::Reliable { bytes, .. } => HostNetEvent::Reliable { peer: key, bytes },
         HostNetEvent::Lossy { bytes, .. } => HostNetEvent::Lossy { peer: key, bytes },
@@ -459,7 +463,27 @@ mod tests {
     use super::*;
 
     fn joined(peer: PeerKey, path: LinkPath) -> HostNetEvent {
-        HostNetEvent::Joined { peer, path, persona: None }
+        HostNetEvent::Joined { peer, path, persona: None, nearby: false }
+    }
+
+    /// As the Bluetooth door reports a joiner.
+    fn joined_bt(peer: PeerKey) -> HostNetEvent {
+        HostNetEvent::Joined { peer, path: LinkPath::Bluetooth, persona: None, nearby: true }
+    }
+
+    /// The network door passes on what the transport found, whatever path the
+    /// joiner claims; the Bluetooth door's joiners are always close by.
+    #[test]
+    fn nearby_comes_from_the_door_and_never_from_the_claimed_path() {
+        for path in [LinkPath::Lan, LinkPath::Bluetooth, LinkPath::Direct, LinkPath::Relayed] {
+            for nearby in [false, true] {
+                let ev = HostNetEvent::Joined { peer: 3, path, persona: None, nearby };
+                let Some(HostNetEvent::Joined { nearby: out, .. }) = from_udp_door(ev.clone()) else { panic!() };
+                assert_eq!(out, nearby, "{path:?}");
+                let Some(HostNetEvent::Joined { nearby: out, .. }) = from_bluetooth_door(0, ev) else { panic!() };
+                assert!(out, "{path:?}");
+            }
+        }
     }
 
     #[test]
@@ -472,7 +496,7 @@ mod tests {
         // and its number can never collide with a UDP peer's.
         assert_eq!(from_udp_door(joined(3, LinkPath::Relayed)), Some(joined(3, LinkPath::Relayed)));
         for claimed in [LinkPath::Lan, LinkPath::Direct, LinkPath::Relayed, LinkPath::Bluetooth] {
-            assert_eq!(from_bluetooth_door(0, joined(3, claimed)), Some(joined(3 + BT_BASE, LinkPath::Bluetooth)));
+            assert_eq!(from_bluetooth_door(0, joined(3, claimed)), Some(joined_bt(3 + BT_BASE)));
         }
         assert_eq!(from_bluetooth_door(0, HostNetEvent::Left { peer: 3 }), Some(HostNetEvent::Left { peer: 3 + BT_BASE }));
         assert!(is_bt(3 + BT_BASE) && !is_bt(3));
@@ -485,7 +509,7 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(bt_split(a), (0, 1));
         assert_eq!(bt_split(b), (1, 1));
-        assert_eq!(from_bluetooth_door(1, joined(1, LinkPath::Lan)), Some(joined(b, LinkPath::Bluetooth)));
+        assert_eq!(from_bluetooth_door(1, joined(1, LinkPath::Lan)), Some(joined_bt(b)));
     }
 
     /// The LAN, Bluetooth and local ranges are disjoint, and an id that
