@@ -4243,7 +4243,7 @@ dependencies = [
 
 [[package]]
 name = "twang-core"
-version = "0.8.29"
+version = "0.8.30"
 dependencies = [
  "glam",
  "rand 0.8.8",
@@ -4254,7 +4254,7 @@ dependencies = [
 
 [[package]]
 name = "twang-session"
-version = "0.8.29"
+version = "0.8.30"
 dependencies = [
  "bincode",
  "decented-signet",
@@ -4276,7 +4276,7 @@ dependencies = [
 
 [[package]]
 name = "twang-thang"
-version = "0.8.29"
+version = "0.8.30"
 dependencies = [
  "android-activity",
  "android_logger",
