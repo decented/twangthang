@@ -192,7 +192,15 @@ mod tests {
         g.core.apply();
         g.core.sim.spawn_ball_at(1, at - Vec2::Y * 0.09, Vec2::Y * 3.2, None);
         g.step(1.0 / 120.0);
-        let (start, velocity) = g.sim().fragments().next().unwrap();
+        let fan: Vec<_> = g.sim().fragments().collect();
+        assert_eq!(fan.len(), 5);
+        assert_eq!(g.sim().rock_bursts(), &[(at, 5, 0.0)]);
+        assert_eq!(g.score(), 6);
+        for (i, &(origin, v)) in fan.iter().enumerate() {
+            assert_eq!(origin, at);
+            assert!(fan[..i].iter().all(|&(_, other)| other != v));
+        }
+        let (start, velocity) = fan[0];
         let target = start + velocity.normalize() * 0.25;
         g.core.extras.bumpers.push(StaticBumper::still(target, BUMPER_RADIUS));
         g.core.apply();
@@ -200,11 +208,46 @@ mod tests {
         g.step(1.0 / 120.0);
         assert_eq!(g.sim().rock_hp(0), 1);
         assert_eq!(g.score(), 6 + 4);
-        g.step(0.1);
-        assert!(g.sim().extras().bumpers.is_empty());
-        assert_eq!(g.sim().fragments().count(), 4);
-        assert_eq!(g.score(), 10);
-        assert!(!g.events().iter().any(|e| matches!(e, ArcadeEvent::Scored { .. })));
+        // The second direct hit advanced the fan one tick. Inspect the
+        // original 0.1 s window one tick at a time before events are cleared.
+        let h = g.sim().tunables().sim_step;
+        let left = fan[2].1;
+        assert!(at.x + left.x * (9.0 * h) > 0.0);
+        assert!(at.x + left.x * (10.0 * h) < 0.0);
+        let exit_y = at.y - at.x * left.y / left.x;
+        assert!(exit_y > 0.0 && exit_y < g.sim().tunables().field_h);
+        for tick in 1..=13 {
+            if tick > 1 {
+                g.step(h);
+                assert!(g.events().is_empty(), "unexpected event at tick {tick}");
+            }
+            assert_eq!(g.score(), 10, "tick {tick}");
+            if tick < 8 {
+                assert_eq!(g.sim().extras().bumpers.len(), 1);
+                assert_eq!(g.sim().rock_hp(0), 1);
+            } else {
+                assert!(g.sim().extras().bumpers.is_empty());
+                let bursts = g.sim().rock_bursts();
+                assert_eq!(bursts.len(), 2);
+                assert!(bursts[1].0.distance(target) < 1e-6);
+                assert_eq!(bursts[1].1, 0);
+            }
+
+            // #0 spends its one damage on tick 8. #2 reaches the left
+            // boundary on tick 10. Track every survivor by launch velocity.
+            let live: Vec<_> = g.sim().fragments().collect();
+            let mut expected = 0;
+            for (i, &(origin, v)) in fan.iter().enumerate() {
+                let present = !(i == 0 && tick >= 8 || i == 2 && tick >= 10);
+                let actual = live.iter().find(|&&(_, velocity)| velocity == v);
+                assert_eq!(actual.is_some(), present, "chip {i}, tick {tick}");
+                if let Some(&(pos, _)) = actual {
+                    expected += 1;
+                    assert!(pos.distance(origin + v * (tick as f32 * h)) < 1e-5);
+                }
+            }
+            assert_eq!(live.len(), expected, "tick {tick}");
+        }
     }
 
     #[test]
