@@ -447,9 +447,18 @@ fn staged(engine: &mut Engine, scene: ShotScene) -> bool {
         // A little way in: enough returns that the game's own fixtures are up (Pile-up wants its portal), with a +N float on screen.
         ShotScene::ArcadeRun(k) => peek::<ArcadeRunScreen, _>(engine, |s| {
             let ex = s.game().sim().extras();
+            if k == ArcadeKind::Juggler {
+                return s.game().sim().balls().len() > 1 && s.game().sim().balls().iter().all(|b| b.pos.y>0.72);
+            }
+            if k == ArcadeKind::Pegs && s.game().elapsed() < 1.5 {
+                return !s.game().approaching().is_empty();
+            }
+            if matches!(k, ArcadeKind::Bullseye | ArcadeKind::PileUp) && !s.game().warnings().is_empty() {
+                return true;
+            }
             let enough = match k {
                 ArcadeKind::PileUp => !ex.portals.is_empty() && s.game().returns() >= 7,
-                ArcadeKind::Orbit => ex.wells.len() >= 3,
+                ArcadeKind::Orbit => s.game().masses().iter().any(|m| *m > 0.45),
                 ArcadeKind::Pegs => s.game().score() >= 3,
                 ArcadeKind::Bullseye => s.game().score() >= 6,
                 ArcadeKind::Squeeze => s.game().returns() >= 22,
@@ -604,6 +613,11 @@ pub(crate) fn prepare(mut opts: Options) -> Result<Prepared, String> {
         ShotScene::SoloHub | ShotScene::ClimbMap | ShotScene::ClimbMapSector | ShotScene::ClimbIntro | ShotScene::ClimbCard | ShotScene::ClimbCardMatch | ShotScene::ClimbBoss | ShotScene::ClimbResult | ShotScene::EndlessResult | ShotScene::Training | ShotScene::DrillIntro | ShotScene::DrillIntroSplit | ShotScene::DrillIntroLanes | ShotScene::DrillIntroHandicap | ShotScene::DrillCatch | ShotScene::DrillFire | ShotScene::DrillSnap | ShotScene::DrillSplit | ShotScene::DrillLanes | ShotScene::DrillHandicap | ShotScene::DrillHandicapResult | ShotScene::DrillResult | ShotScene::ArcadeList | ShotScene::ArcadeRun(_) | ShotScene::ArcadeResult
     ) {
         let mut p = demo_progress();
+        if opts.scene == ShotScene::ArcadeList {
+            p.arcade.insert("squeeze".into(), 236);
+            p.arcade.insert("pileup".into(), 69);
+            p.arcade.insert("fog".into(), 23);
+        }
         // The later sectors: every level below the one being shown is won, all intros seen.
         let reached = match opts.scene {
             ShotScene::ClimbMapSector => Some(33),
@@ -663,7 +677,7 @@ pub(crate) fn prepare(mut opts: Options) -> Result<Prepared, String> {
     let scene = opts.scene;
     // The Academy's lessons move on by themselves: their scenes wait for their own moment, not the default 6 s.
     let academy = matches!(scene, ShotScene::AcademyBasics | ShotScene::AcademyBounce | ShotScene::AcademyCatch | ShotScene::AcademySnap | ShotScene::AcademySplit | ShotScene::AcademyBattlefield | ShotScene::AcademyOthers);
-    let after = if academy && opts.after_secs == Options::default().after_secs { 0.0 } else { opts.after_secs };
+    let after = if (academy || scene == ShotScene::ArcadeRun(ArcadeKind::Juggler)) && opts.after_secs == Options::default().after_secs { 0.0 } else { opts.after_secs };
     let screen = Vec2::new(opts.size.0, opts.size.1);
     let ppp = opts.ppp;
     let ble_state = match scene {

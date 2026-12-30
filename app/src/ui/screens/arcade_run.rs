@@ -1,13 +1,7 @@
 //! One Arcade game: 3-2-1, the run, the result card, all on one screen.
 //!
-//! The rules are `twang_core`'s pure [`Arcade`] controllers; this file feeds them
-//! the thumbs, draws the field (the shared fixture drawing of `GameScene`: static
-//! bumpers, fixed wells, target rings) and what is new here: the Squeeze ceiling
-//! as a glowing bar over dimmed dead space, portals as a swirl that pulses while
-//! balls are on their way out, Fog as a band over everything above the fog line,
-//! a pop for every peg and a "+3" for the Bullseye. There is no clock: the first
-//! goal ends the run, and the result card counts the score up, flags a new best
-//! with sparks and a pluck, and offers Again and Arcade.
+//! The core controls scoring, transit and loss conditions. The screen draws
+//! the locked launch preview, wave approaches, starfield and score history.
 
 use super::arcade::{accent, color32, ArcadeScreen};
 use super::{Ctx, Screen, ScreenKind, Transition};
@@ -26,7 +20,7 @@ use crate::ui::result_sharing::{ArcadeResult, ResultSharing};
 use decented_signet::sharing::SharingScope;
 use crate::ui::widgets::{self, rect_cs, ButtonStyle};
 use egui::{Align2, Color32, Pos2};
-use twang_core::{Arcade, ArcadeEvent, ArcadeKind, BandState, BotController, BotTuning, FieldEvent, Fixture, Tunables, Vec2};
+use twang_core::{Arcade, ArcadeEvent, ArcadeKind, BandState, BotController, BotTuning, Fixture, Tunables, Vec2};
 use twang_session::SessionEvent;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,6 +56,18 @@ struct Popup {
     size: f32,
     /// Pixels it travels over its life (negative is up).
     drift: f32,
+}
+
+// The final rock and its bonus are separate scoring events at the same
+// position. Keep their values in one centred line, away from the HUD.
+fn combine_wave_awards(popups: &mut Vec<Popup>) {
+    let [.., rock, bonus] = popups.as_mut_slice() else { return };
+    rock.text = format!("{}  WAVE {}", rock.text, bonus.text);
+    rock.at = Vec2::new(0.5, rock.at.y.min(1.65));
+    rock.color = theme::GOLD;
+    rock.size = 15.0;
+    rock.drift = -16.0;
+    popups.pop();
 }
 
 /// How a `+N` float looks, by what it is worth.
@@ -141,9 +147,8 @@ pub struct ArcadeRunScreen {
     last_points: Option<u32>,
     /// Seconds since the goal (the linger before the card).
     over_t: Option<f32>,
-    /// Portals taking in or giving out balls, 0..1 glow, per portal.
-    portal_glow: Vec<f32>,
     pub outcome: Option<ArcadeOutcome>,
+    total: u64,
     before_best: u32,
     best_loaded: bool,
     celebrated: bool,
@@ -183,8 +188,8 @@ impl ArcadeRunScreen {
             score_flash: 0.0,
             last_points: None,
             over_t: None,
-            portal_glow: Vec::new(),
             outcome: None,
+            total: 0,
             before_best: 0,
             best_loaded: false,
             celebrated: false,
@@ -279,6 +284,7 @@ impl ArcadeRunScreen {
         let (mut progress, _) = SoloProgress::load(ctx.data_dir);
         self.before_best = progress.arcade_best(self.kind);
         let outcome = progress.record_arcade(self.kind, self.game.score());
+        self.total = progress.arcade_total();
         progress.save_best_effort(ctx.data_dir);
         self.outcome = Some(outcome);
         self.phase = Phase::Result;
@@ -297,7 +303,18 @@ impl ArcadeRunScreen {
         let _ = ctx.thumbs.take_taps();
         let dt = ctx.dt.clamp(0.0, 0.1);
         let touches = if let Some(b) = self.bot.as_mut() {
-            b.update(self.game.sim(), dt).to_vec()
+            let sim = self.game.sim();
+            let mut hands = b.update(sim, dt);
+            if self.kind == ArcadeKind::Pegs && self.game.returns() == 0 {
+                // Aim the demo's opening shot away from the empty centre lane.
+                hands[1].y = hands[0].y + 0.05;
+            }
+            if self.kind == ArcadeKind::Juggler && sim.splits_minted() == 0 {
+                // Demonstrate an actual pinch with the same input path as a player.
+                let x = sim.balls().first().map_or(0.5, |ball| ball.pos.x.clamp(0.10, 0.90));
+                hands = [Vec2::new(x - 0.10, 0.26), Vec2::new(x + 0.10, 0.26)];
+            }
+            hands.to_vec()
         } else {
             ctx.thumbs.points().into_iter().map(|p| vp.to_field(p)).collect()
         };
@@ -336,27 +353,17 @@ impl ArcadeRunScreen {
         self.game.sim().balls().iter().any(|b| b.pos.y > fy - FOG_EDGE * 0.7 && b.pos.y < fy - FOG_EDGE * 0.2)
     }
 
-    fn portal_pos(&self, i: usize) -> Option<Vec2> {
-        self.game.sim().extras().portals.get(i).map(|p| p.pos)
-    }
-
     fn react(&mut self, ctx: &mut Ctx) {
         let evs: Vec<ArcadeEvent> = self.game.events().to_vec();
         let acc = Rgba::hex(accent(self.kind));
         for ev in evs {
             match ev {
                 ArcadeEvent::Field(fe) => {
-                    if let FieldEvent::PortalSunk { portal, .. } = &fe {
-                        ctx.audio.play(Sfx::Whoosh);
-                        if let Some(p) = self.portal_pos(*portal as usize) {
-                            self.sparkles.burst(self.fp(ctx, p), hole_violet().whiten(0.3), 14);
-                            self.flares.push(Flare { at: p, age: 0.0, color: hole_violet().whiten(0.3), size: 0.12 });
-                        }
-                    }
                     self.scene.on_event(&SessionEvent::Field(fe), self.view.as_ref(), &self.roster, ctx.audio, ctx.haptics);
                 }
                 ArcadeEvent::Spawned { .. } | ArcadeEvent::Over => {}
                 ArcadeEvent::Scored { points, pos, .. } => {
+                    if self.kind == ArcadeKind::Fog { ctx.audio.play(Sfx::Twang(0.2)); }
                     self.score_flash = 1.0;
                     self.last_points = Some(points);
                     self.float_at(ctx, points, pos);
@@ -370,14 +377,17 @@ impl ArcadeRunScreen {
                     self.flares.push(Flare { at: pos, age: 0.0, color: col, size: 0.16 });
                     self.sparkles.burst(self.fp(ctx, pos), col, 10);
                 }
-                ArcadeEvent::PortalOut { portal, .. } => {
+                ArcadeEvent::Collapsed { pos } => {
+                    ctx.audio.play(Sfx::Whoosh);
+                    self.sparkles.burst(self.fp(ctx, pos), hole_violet().whiten(0.3), 14);
+                }
+                ArcadeEvent::PortalOut { pos, .. } => {
                     ctx.audio.play(Sfx::Chirp);
-                    if let Some(p) = self.portal_pos(portal as usize) {
-                        self.sparkles.burst(self.fp(ctx, p), hole_teal().whiten(0.3), 22);
-                        self.flares.push(Flare { at: p, age: 0.0, color: hole_teal().whiten(0.3), size: 0.18 });
-                    }
+                    self.sparkles.burst(self.fp(ctx, pos), hole_teal().whiten(0.3), 22);
+                    self.flares.push(Flare { at: pos, age: 0.0, color: hole_teal().whiten(0.3), size: 0.18 });
                 }
                 ArcadeEvent::Popped { pos } => {
+                    ctx.audio.play(Sfx::Bumper);
                     self.sparkles.burst(self.fp(ctx, pos), acc, 16);
                     self.flares.push(Flare { at: pos, age: 0.0, color: acc.whiten(0.4), size: 0.09 });
                 }
@@ -385,6 +395,7 @@ impl ArcadeRunScreen {
                     self.flares.push(Flare { at: pos, age: 0.0, color: acc.whiten(0.3), size: 0.14 });
                 }
                 ArcadeEvent::BoardCleared => {
+                    combine_wave_awards(&mut self.popups);
                     ctx.audio.play(Sfx::Twang(0.6));
                     ctx.haptics.pulse(Pulse::Catch);
                     let c = self.fp(ctx, Vec2::new(0.5, 1.45));
@@ -479,14 +490,6 @@ impl Screen for ArcadeRunScreen {
                 self.view = Some(FieldView::from_sim(self.game.sim(), 0.0, Vec::new()));
                 self.react(ctx);
                 self.sparkles.update(dt);
-                // Portals glow while balls are on their way out, and flash when they come.
-                let n = self.game.sim().extras().portals.len();
-                self.portal_glow.resize(n, 0.0);
-                let pending: Vec<(u8, f32)> = self.game.pending_portals().to_vec();
-                for (i, g) in self.portal_glow.iter_mut().enumerate() {
-                    let target = pending.iter().filter(|(p, _)| *p as usize == i).map(|(_, left)| 1.0 - (left / twang_core::PORTAL_DELAY).clamp(0.0, 1.0)).fold(0.0, f32::max);
-                    *g = if target > 0.0 { target.max(*g * 0.9) } else { (*g - dt * 2.5).max(0.0) };
-                }
                 let holding = self.view.as_ref().and_then(|v| v.band.as_ref()).filter(|b| b.state == BandState::Holding);
                 ctx.audio.set_band(self.view.as_ref().and_then(|v| v.band.as_ref()));
                 if let Some(v) = &self.view {
@@ -534,6 +537,15 @@ impl Screen for ArcadeRunScreen {
         let vp = ctx.viewport;
         if self.phase != Phase::Result {
             self.scene.ball_fog = self.game.fog_y().map(|fy| (fy - FOG_EDGE, fy));
+            for (pos, radius) in self.game.approaching() {
+                let c = self.fp(ctx, pos);
+                let r = vp.scale() * radius;
+                let edge: Vec<_> = (0..=9).map(|i| {
+                    let a = (i % 9) as f32 * std::f32::consts::TAU / 9.0;
+                    c + Vec2::from_angle(a) * r * (0.92 + 0.08 * (a * 4.0).cos())
+                }).collect();
+                canvas.polyline(&edge, 1.1, Rgba::hex(0xf7a4aa).intensity(0.50), 1.0);
+            }
             if let Some(v) = self.view.take() {
                 self.scene.draw(canvas, &vp, &v, &self.roster, &self.thumbs_field);
                 self.view = Some(v);
@@ -543,9 +555,9 @@ impl Screen for ArcadeRunScreen {
             }
             self.draw_portals(ctx, canvas);
             self.draw_ceiling(ctx, canvas);
-            self.draw_fog(ctx, canvas);
             self.draw_flares(ctx, canvas);
             self.sparkles.draw(canvas);
+            self.draw_fog(ctx, canvas);
             self.draw_hud(ctx, canvas);
         } else {
             self.draw_result(ctx, canvas);
@@ -611,37 +623,44 @@ impl ArcadeRunScreen {
         let _ = k;
     }
 
-    /// Fog: completely opaque above the fog line (nothing in the field shows through),
-    /// with a soft smoothstep gradient [`FOG_EDGE`] tall below it, so a ball fades out as
-    /// it rises into the fog. Drawn over everything in the field, under the HUD and the floats.
+    /// Cover trails and sparks across the whole viewport. Restore the fixed arena rim.
     fn draw_fog(&self, ctx: &Ctx, canvas: &mut Canvas) {
         let Some(fy) = self.game.fog_y() else { return };
-        let top = self.game.sim().tunables().field_h;
-        let base = Rgba([0.003, 0.004, 0.012, 1.0]);
-        let steps = 48;
-        for i in 0..steps {
-            let (u0, u1) = (i as f32 / steps as f32, (i + 1) as f32 / steps as f32);
-            // u = 0 at the bottom of the fade (clear), 1 at the fog line (opaque).
-            let a = self.fp(ctx, Vec2::new(0.0, fy - FOG_EDGE + FOG_EDGE * u0));
-            let b = self.fp(ctx, Vec2::new(1.0, fy - FOG_EDGE + FOG_EDGE * u1));
-            let u = (u0 + u1) * 0.5;
-            let alpha = u * u * (3.0 - 2.0 * u);
-            canvas.round_rect((a + b) * 0.5, (b - a).abs() * 0.5 + Vec2::new(0.0, 0.05), 0.0, base.alpha(alpha));
-        }
-        let a = self.fp(ctx, Vec2::new(0.0, top));
-        let b = self.fp(ctx, Vec2::new(1.0, fy));
-        canvas.round_rect((a + b) * 0.5, (b - a).abs() * 0.5, 0.0, base.alpha(1.0));
-        // A faint drifting tint, only inside the fog, so it reads as fog and not as a hole.
-        let acc = Rgba::hex(accent(self.kind));
+        let w = ctx.viewport.screen.x;
         let k = ctx.viewport.scale();
-        for i in 0..7 {
-            let ph = self.t * (0.05 + 0.013 * i as f32) + i as f32 * 0.37;
-            let x = 0.5 + 0.55 * (ph * std::f32::consts::TAU).sin();
-            let y = fy + 0.08 + (top - fy - 0.16).max(0.0) * ((i as f32 * 0.618).fract());
-            if y < top {
-                canvas.soft_circle(self.fp(ctx, Vec2::new(x, y)), 0.30 * k, 0.2 * k, acc.intensity(0.018).alpha(0.5), 1.0);
-            }
+        let edge = self.fp(ctx, Vec2::new(0.0, fy)).y;
+        let bottom = edge + k * FOG_EDGE;
+        let tint = Rgba::hex(0x111135);
+        if edge > 0.0 {
+            canvas.round_rect(Vec2::new(w, edge) * 0.5, Vec2::new(w, edge) * 0.5, 0.0, tint);
         }
+        for i in 0..32 {
+            let u = (i as f32 + 0.5) / 32.0;
+            let y = bottom - u * k * FOG_EDGE;
+            canvas.round_rect(Vec2::new(w * 0.5, y), Vec2::new(w * 0.5, k * FOG_EDGE / 64.0 + 0.1), 0.0, tint.alpha(u*u*(3.0-2.0*u)));
+        }
+        let origin = self.fp(ctx, Vec2::new(0.5, 2.0));
+        let time = self.game.elapsed();
+        for i in 0..24 {
+            let n = i as f32;
+            let x = w * (0.5 + 0.52 * (n * 2.4 + 0.07 * time).cos());
+            let y = edge * (0.1 + 0.8 * (n * 0.618).fract());
+            let color = [0x684cff, 0x149cdc, 0xce52c8][i % 3];
+            canvas.glow(Vec2::new(x, y), (w * 0.42).min((bottom-y).max(1.0)), Rgba::hex(color).intensity(0.16));
+        }
+        for i in 0..346 {
+            let n = i as f32;
+            let phase = (n * 0.75488 + time * (0.035 + 0.03 * (n * 0.39).fract())).fract();
+            let d = Vec2::from_angle(n * 2.39996);
+            let pos = origin + d * (phase * phase * ctx.viewport.screen.length());
+            if pos.y < 0.0 || pos.y > bottom || pos.x < 0.0 || pos.x > w { continue }
+            let alpha = ((bottom-pos.y)/(k*FOG_EDGE)).clamp(0.0,1.0);
+            canvas.circle_add(pos, (0.35 + phase).min(k*0.008), Rgba::hex(0xb3eaff).intensity(alpha*(0.25+phase)));
+        }
+        let rim = [Vec2::new(0.0,fy.min(2.0)),Vec2::new(0.0,2.0),Vec2::new(1.0,2.0),Vec2::new(1.0,fy.min(2.0))].map(|v| self.fp(ctx,v));
+        canvas.polyline(&rim, 1.1, Rgba::hex(0x85bfff).intensity(0.65), 1.0);
+        let hud = ctx.viewport.hud;
+        canvas.round_rect(hud.center(), Vec2::new(w, hud.height())*0.5, 0.0, Rgba([0.01,0.01,0.06,0.82]));
     }
 
     /// Portals: a dark core ringed by spinning arcs; the arcs speed up and the glow rises
@@ -650,10 +669,19 @@ impl ArcadeRunScreen {
         let k = ctx.viewport.scale();
         let violet = hole_violet();
         let teal = hole_teal();
-        for (i, p) in self.game.sim().extras().portals.iter().enumerate() {
-            let glow = self.portal_glow.get(i).copied().unwrap_or(0.0);
-            let c = self.fp(ctx, p.pos);
-            let r = p.radius * k;
+        let sim = self.game.sim();
+        for (i, mass) in self.game.masses().iter().copied().enumerate() {
+            let c = self.fp(ctx, sim.extras().wells[i].pos);
+            canvas.glow(c, k*(0.08+0.12*mass), violet.intensity(0.7*mass));
+            canvas.ring(c, k*(0.055+0.035*mass), 1.0+mass, teal.intensity(0.25+mass), 1.0);
+        }
+        let warnings = self.game.warnings();
+        let entries = sim.extras().portals.iter().map(|p| (p.pos, p.radius, 0.0))
+            .chain(sim.rings_at(sim.time()).into_iter().map(|(_,p,r)| (p,r,0.0)))
+            .chain(warnings.iter().map(|(p,_,left)| (*p,0.06,1.0-*left/twang_core::PORTAL_DELAY)));
+        for (pos, radius, glow) in entries {
+            let c = self.fp(ctx, pos);
+            let r = radius * k;
             let spin = self.t * (1.6 + 5.0 * glow);
             canvas.glow(c, r * (2.4 + 1.6 * glow), violet.intensity(0.3 + 0.7 * glow));
             canvas.circle(c, r * 0.9, Rgba([0.004, 0.004, 0.02, 0.92]));
@@ -674,6 +702,27 @@ impl ArcadeRunScreen {
             }
             canvas.ring(c, r * 1.12 + glow * r * 0.25 * (self.t * 10.0).sin().abs(), 1.0, teal.intensity(0.35 + 0.8 * glow), 1.0);
             canvas.circle_add(c, r * 0.16, Rgba::WHITE.intensity(0.4 + 1.6 * glow));
+        }
+        // The multiplayer warning's luminous shaft and travelling chevrons,
+        // here following the locked velocity in any direction.
+        for (pos, velocity, left) in warnings {
+            let c = self.fp(ctx, pos);
+            let delta = Vec2::new(velocity.x,-velocity.y) * (k * 0.09);
+            let d = delta.normalize_or_zero();
+            let start = c + d * (0.075 * k);
+            let tip = start + delta;
+            let side = Vec2::new(-d.y,d.x);
+            let col = if velocity.y < -2.0 { Rgba::hex(0xff8665) } else { Rgba::hex(0x86fff8) };
+            canvas.glow_line(start, tip, k * 0.025, col.intensity(0.32));
+            canvas.capsule(start, tip, 2.8, Rgba::hex(0x030521), 0.0);
+            canvas.capsule(start, tip, 1.2, col.intensity(1.3), 1.0);
+            for t in [1.0, 0.35 + 0.35 * (1.0 - (left * 2.0).fract())] {
+                let end = start + delta*t;
+                for sign in [-1.0,1.0] {
+                    let base = end - (d * 0.021 + side * sign * 0.018) * k;
+                    canvas.capsule(base, end, 1.5, col.whiten(0.3).intensity(1.5), 1.0);
+                }
+            }
         }
     }
 
@@ -710,10 +759,10 @@ impl ArcadeRunScreen {
         let ex = sim.extras();
         match self.kind {
             ArcadeKind::PileUp => ("FIXTURES", (ex.wells.len() + ex.bumpers.len() + ex.portals.len()).to_string()),
-            ArcadeKind::Juggler => ("BALLS", sim.balls().len().to_string()),
-            ArcadeKind::Pegs => ("PEGS LEFT", ex.bumpers.len().to_string()),
+            ArcadeKind::Juggler => ("BALLS", format!("{}  ×{}", sim.balls().len(), sim.balls().len().saturating_sub(1))),
+            ArcadeKind::Pegs => ("WAVE", self.game.wave().to_string()),
             ArcadeKind::Orbit => ("WELLS", ex.wells.len().to_string()),
-            ArcadeKind::Speedball => ("SPEED", format!("{:.1}", sim.balls().iter().map(|b| b.vel.length()).fold(0.0, f32::max))),
+            ArcadeKind::Speedball => ("SPEED", format!("×{:.2}", self.game.multiplier())),
             _ => {
                 let s = self.game.elapsed() as u32;
                 ("TIME", format!("{}:{:02}", s / 60, s % 60))
@@ -738,7 +787,8 @@ impl ArcadeRunScreen {
         let row = hud.max.y - 26.0;
         let left = match self.last_points {
             Some(n) => format!("RETURNS {}  ·  LAST +{n}", self.game.returns()),
-            None => format!("RETURNS {}  ·  FASTER SCORES MORE", self.game.returns()),
+            None if self.kind == ArcadeKind::Juggler && self.game.sim().balls().len() == 1 => "PINCH TO SPLIT".to_owned(),
+            None => format!("RETURNS {}", self.game.returns()),
         };
         p.text(Pos2::new(14.0, row), Align2::LEFT_CENTER, left, theme::ui_bold(11.5), theme::TEXT_DIM);
         let (label, val) = self.readout();
@@ -763,7 +813,7 @@ impl ArcadeRunScreen {
             widgets::shadow_text(&p, Pos2::new(center.x, center.y - 30.0), Align2::CENTER_CENTER, &n.to_string(), theme::title(110.0 * pop), theme::TEXT.gamma_multiply(a));
             p.text(Pos2::new(center.x, center.y + 50.0), Align2::CENTER_CENTER, "GET READY", theme::ui_bold(16.0), theme::TEXT_DIM);
             widgets::centered_text(&p, center.x, center.y + 72.0, self.kind.rule(), theme::body(13.5), acc, (w - 48.0).min(340.0));
-            widgets::centered_text(&p, center.x, center.y + 98.0, HINT, theme::body(13.0), theme::TEXT_DIM, (w - 48.0).min(340.0));
+            widgets::centered_text(&p, center.x, center.y + 98.0, match self.kind { ArcadeKind::Juggler => "One ball scores zero. Split to start scoring.", ArcadeKind::Pegs => "Tilt the band to aim. Clear a wave for +10.", _ => HINT }, theme::body(13.0), theme::TEXT_DIM, (w - 48.0).min(340.0));
         } else if self.phase == Phase::Run && self.phase_t < 0.7 {
             let a = 1.0 - self.phase_t / 0.7;
             widgets::shadow_text(&p, Pos2::new(center.x, center.y - 30.0), Align2::CENTER_CENTER, "GO!", theme::title(96.0 * (1.0 + (1.0 - a) * 0.3)), crate::render::color::player_egui(2).gamma_multiply(a));
@@ -860,7 +910,7 @@ impl ArcadeRunScreen {
         let y = Self::score_y(ctx);
         widgets::shadow_text(&p, Pos2::new(w * 0.5, y - 6.0), Align2::CENTER_CENTER, &self.counted().to_string(), theme::title(if compact { 58.0 } else { 76.0 }), theme::TEXT);
         p.text(Pos2::new(w * 0.5, y + if compact { 32.0 } else { 40.0 }), Align2::CENTER_CENTER, if o.score == 1 { "POINT" } else { "POINTS" }, theme::ui_bold(13.0), theme::TEXT_DIM);
-        let mut ly = y + if compact { 90.0 } else { 118.0 };
+        let mut ly = y + if compact { 78.0 } else { 108.0 };
         if self.phase_t >= COUNT_UP {
             if o.new_best {
                 widgets::spaced_text(&p, Pos2::new(w * 0.5, ly), "NEW BEST", theme::title(20.0), theme::GOLD, 3.0);
@@ -868,12 +918,20 @@ impl ArcadeRunScreen {
                 p.text(Pos2::new(w * 0.5, ly), Align2::CENTER_CENTER, format!("Best {}", o.best), theme::ui_bold(16.0), theme::TEXT_DIM);
             }
             ly += if compact { 26.0 } else { 34.0 };
-            if o.new_best && self.before_best > 0 {
-                p.text(Pos2::new(w * 0.5, ly), Align2::CENTER_CENTER, format!("was {}", self.before_best), theme::ui_bold(15.0), theme::TEXT);
-                ly += if compact { 22.0 } else { 26.0 };
-            }
+            let delta = o.best.saturating_sub(self.before_best);
+            let total = if delta > 0 {
+                format!("Arcade total {}  (+{delta})", self.total)
+            } else {
+                format!("Arcade total {}", self.total)
+            };
+            p.text(Pos2::new(w * 0.5, ly), Align2::CENTER_CENTER, total, theme::ui_bold(14.0), theme::TEXT);
+            ly += if compact { 22.0 } else { 26.0 };
             let secs = self.game.elapsed() as u32;
-            let line = format!("{} returns  ·  {}:{:02}", self.game.returns(), secs / 60, secs % 60);
+            let line = if let Some((rocks, waves)) = self.game.breakdown() {
+                format!("Rocks {rocks}  ·  Wave bonus {waves}")
+            } else {
+                format!("{} returns  ·  {}:{:02}", self.game.returns(), secs / 60, secs % 60)
+            };
             p.text(Pos2::new(w * 0.5, ly), Align2::CENTER_CENTER, line, theme::ui_medium(13.5), theme::TEXT_DIM);
         }
         let mut act = None;
@@ -912,6 +970,27 @@ impl ArcadeRunScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shatter_last_hit_and_bonus_share_one_readable_line() {
+        let popup = |text: &str| Popup {
+            text: text.to_owned(), at: Vec2::new(0.9, 1.85), age: 0.0,
+            size: 38.0, drift: -36.0, color: theme::GOLD,
+        };
+        let mut awards = vec![popup("+1"), popup("+10"), popup("+10")];
+        combine_wave_awards(&mut awards);
+        assert_eq!(awards.len(), 2);
+        assert_eq!(awards[0].text, "+1");
+        assert_eq!(awards[1].text, "+10  WAVE +10");
+        assert_eq!(awards[1].at, Vec2::new(0.5, 1.65));
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.begin_pass(egui::RawInput::default());
+        let p = ctx.layer_painter(egui::LayerId::background());
+        let line = p.layout_no_wrap(awards[1].text.clone(), theme::title(awards[1].size * 1.3), theme::GOLD);
+        assert!(line.size().x <= 320.0 - 32.0);
+        let _ = ctx.end_pass();
+    }
 
     #[test]
     fn float_tiers_are_cool_warm_hot_by_points() {

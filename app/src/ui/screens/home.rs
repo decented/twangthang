@@ -364,8 +364,8 @@ impl Screen for HomeScreen {
         if let Some(n) = hint {
             p.text(Pos2::new(w * 0.5, ctx.viewport.screen.y - 38.0), Align2::CENTER_CENTER, n, theme::body(12.0), theme::GOLD);
         }
-        let version = crate::util::version_label();
-        p.text(Pos2::new(w * 0.5, ctx.viewport.screen.y - 18.0), Align2::CENTER_CENTER, version, theme::body(11.0), theme::TEXT_FAINT);
+        let version = format!("Alpha · {}", crate::util::version_label());
+        p.text(Pos2::new(w * 0.5, ctx.viewport.screen.y - 18.0), Align2::CENTER_CENTER, version, theme::body(12.0), theme::TEXT_DIM);
 
         let invite = ctx.online.invites().first().map(crate::ui::who::sender);
         let invite_sub = ctx

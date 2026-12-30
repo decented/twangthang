@@ -182,13 +182,11 @@ pub struct SoloProgress {
     pub endless: EndlessRecord,
     /// Keyed by [`drill_key`].
     pub drills: BTreeMap<String, DrillRecord>,
-    /// Arcade bests (the local best score of each game), keyed by `ArcadeKind::key()`.
+    /// Legacy unversioned keys and one key per game and compatible ruleset.
     /// Saves from before the Arcade have none and load fine.
     #[serde(default)]
     pub arcade: BTreeMap<String, u32>,
-    /// Which scoring the Arcade bests were set under: 0 and 1 counted returns, 2 is the
-    /// ball's speed at the back wall. A save below [`ARCADE_SCORING`] has its bests cleared
-    /// on load (they are not comparable); saves from before this field read as 0.
+    /// Legacy keys retain their original values. Trial keys include a rules suffix.
     #[serde(default)]
     pub arcade_scoring: u8,
     /// Set by [`SoloProgress::load`] when the file on disk could not be read and could not
@@ -198,8 +196,8 @@ pub struct SoloProgress {
     pub(crate) save_blocked: bool,
 }
 
-/// The current Arcade scoring (speed at the back wall; see `arcade_scoring`).
-pub const ARCADE_SCORING: u8 = 2;
+/// File-wide scoring generation. Individual variants have their own revision.
+pub const ARCADE_SCORING: u8 = 3;
 
 /// The current file version.
 pub const VERSION: u32 = 2;
@@ -398,8 +396,6 @@ impl SoloProgress {
     /// Clamp whatever was read into a valid shape.
     fn sanitise(&mut self) {
         if self.arcade_scoring < ARCADE_SCORING {
-            // The old bests counted returns; points are a different scale.
-            self.arcade.clear();
             self.arcade_scoring = ARCADE_SCORING;
         }
         if self.version < VERSION {
@@ -504,9 +500,28 @@ impl SoloProgress {
         DrillOutcome { score, medal, best: rec.best, new_best, new_medal }
     }
 
+    pub fn arcade_total(&self) -> u64 {
+        ArcadeKind::ALL.into_iter().map(|k| u64::from(self.arcade_best(k))).sum()
+    }
+
+    pub fn previous_arcade_total(&self) -> u64 {
+        ArcadeKind::ALL.into_iter().map(|k| u64::from(self.arcade.get(k.key()).copied().unwrap_or(0))).sum()
+    }
+
+    fn arcade_key(k: ArcadeKind) -> String {
+        match k {
+            // Keep all six unchanged boards. Never let a farmed Shatter
+            // wall score or a pre-tuning Pile-up run enter this total.
+            ArcadeKind::Pegs => "shatter@2".to_owned(),
+            ArcadeKind::PileUp => "pileup@4".to_owned(),
+            ArcadeKind::Fog => "nebula@1".to_owned(),
+            _ => format!("{}@{ARCADE_SCORING}", k.board()),
+        }
+    }
+
     /// Record a finished Arcade run.
     pub fn record_arcade(&mut self, k: ArcadeKind, score: u32) -> ArcadeOutcome {
-        let best = self.arcade.entry(k.key().to_string()).or_insert(0);
+        let best = self.arcade.entry(Self::arcade_key(k)).or_insert(0);
         let new_best = score > *best;
         *best = (*best).max(score);
         ArcadeOutcome { score, best: *best, new_best }
@@ -514,7 +529,7 @@ impl SoloProgress {
 
     /// The best score in an Arcade game (0 = not played, or never scored).
     pub fn arcade_best(&self, k: ArcadeKind) -> u32 {
-        self.arcade.get(k.key()).copied().unwrap_or(0)
+        self.arcade.get(&Self::arcade_key(k)).copied().unwrap_or(0)
     }
 
     /// Arcade games with a score on the board.
@@ -952,15 +967,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The Arcade used to score returns: an old save's bests are cleared once, a current save keeps its own.
+    /// Both former scoring systems remain readable and separate from trial scores.
     #[test]
-    fn arcade_bests_from_the_returns_scoring_are_cleared_once() {
+    fn historic_arcade_bests_survive_separately() {
         let dir = scratch("arcade-scoring");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("solo.json"), br#"{"version":2,"arcade":{"squeeze":40,"pegs":31},"endless":{"best_score":17,"peak_level":11}}"#).unwrap();
         let (mut p, note) = SoloProgress::load(&dir);
         assert_eq!(note, LoadNote::Ok);
-        assert!(p.arcade.is_empty(), "old bests are gone");
+        assert_eq!(p.previous_arcade_total(), 71);
+        assert_eq!(p.arcade_total(), 0);
         assert_eq!(p.arcade_scoring, ARCADE_SCORING);
         assert_eq!(p.endless.best_score, 17, "nothing else is touched");
         // A new best under the new scoring survives a save and a load.
@@ -970,8 +986,51 @@ mod tests {
         assert_eq!(q.arcade_best(ArcadeKind::Squeeze), 55);
         // A file that says it is v2 keeps its bests.
         std::fs::write(dir.join("solo.json"), br#"{"version":2,"arcade_scoring":2,"arcade":{"fog":23}}"#).unwrap();
-        assert_eq!(SoloProgress::load_or_default(&dir).arcade_best(ArcadeKind::Fog), 23);
+        let mut upgraded = SoloProgress::load_or_default(&dir);
+        assert_eq!(upgraded.arcade_best(ArcadeKind::Fog), 0);
+        assert_eq!(upgraded.previous_arcade_total(), 23);
+        for k in ArcadeKind::ALL {
+            upgraded.record_arcade(k, 10);
+            upgraded.record_arcade(k, 7);
+        }
+        upgraded.record_arcade(ArcadeKind::Fog, 14);
+        upgraded.save(&dir).unwrap();
+        let again = SoloProgress::load_or_default(&dir);
+        assert_eq!(again.arcade_total(), 84);
+        assert_eq!(again.arcade["fog"], 23);
+        assert_eq!(again.arcade["nebula@1"], 14);
+        assert_eq!(again.arcade["shatter@2"], 10);
+        assert_eq!(again.arcade["pileup@4"], 10);
+        assert_eq!(q.previous_arcade_total(), 71);
         assert_eq!(SoloProgress::default().arcade_scoring, ARCADE_SCORING);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arcade_trial_upgrade_keeps_six_bests_and_archives_both_changed_games() {
+        let dir = scratch("arcade-trial-upgrade");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("solo.json"), br#"{"version":2,"arcade_scoring":3,
+            "arcade":{"squeeze":236,"pileup":69,"fog":23,"pegs":55,"shatter@1":309,
+            "pileup@3":16,"squeeze@3":55,"juggler@3":31,"speedball@3":7,
+            "bullseye@3":38,"nebula@1":26,"orbit@3":9,"future@8":700},
+            "endless":{"best_score":17,"peak_level":11}}"#).unwrap();
+        let mut p = SoloProgress::load_or_default(&dir);
+        assert_eq!(p.arcade_played(), 6);
+        assert_eq!(p.arcade_best(ArcadeKind::Pegs), 0);
+        assert_eq!(p.arcade_best(ArcadeKind::PileUp), 0);
+        assert_eq!(p.arcade_total(), 166);
+        let old = p.arcade.clone();
+        p.record_arcade(ArcadeKind::Pegs, 20);
+        p.record_arcade(ArcadeKind::PileUp, 18);
+        p.record_arcade(ArcadeKind::Pegs, 19);
+        p.save(&dir).unwrap();
+        let q = SoloProgress::load_or_default(&dir);
+        for (key, best) in old { assert_eq!(q.arcade[&key], best); }
+        assert_eq!(q.arcade_total(), 204);
+        assert_eq!(q.previous_arcade_total(), 383);
+        assert_eq!(q.arcade_played(), 8);
+        assert_eq!(q.endless.best_score, 17);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

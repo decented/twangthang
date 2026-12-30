@@ -123,8 +123,8 @@ impl SoloScreen {
                 (format!("How to play and {drills} drills"), format!("{} / {medal_drills} medals", p.medals_earned()))
             }
             SoloAction::Arcade => {
-                let total: u32 = twang_core::ArcadeKind::ALL.iter().map(|k| p.arcade_best(*k)).sum();
-                ("8 high-score games".to_string(), if total == 0 { "Not played yet".to_string() } else { format!("Total {total}") })
+                let total = p.arcade_total();
+                ("8 high-score games".to_string(), format!("Total {total}"))
             }
             SoloAction::Quick => ("A practice match vs bots".to_string(), "You pick the skill".to_string()),
             SoloAction::Back => (String::new(), String::new()),

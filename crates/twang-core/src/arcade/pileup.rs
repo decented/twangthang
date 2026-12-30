@@ -1,12 +1,4 @@
-//! Pile-up: every 2 returns something new, and it all stays.
-//!
-//! The cycle is gravity well, bumper, portal, well, ... Each is placed at a seeded spot
-//! by the shared placement rule; a placement that finds no room is skipped but still
-//! advances the cycle. +1 per return.
-//!
-//! With six or more wells `Tunables::influence_for` narrows the bend from 0.28 to 0.20
-//! and holds it there, so the wells keep mattering: no cap on the count is needed.
-
+//! Distinct impacts score. Shared returns buy fixtures in order.
 use super::{arcade_impl, ArcadeEvent, Core, Fixture, Rules};
 use crate::layout::BallId;
 use crate::statics::{FixedWell, Portal, StaticBumper};
@@ -21,22 +13,30 @@ pub const BUMPER_RADIUS: f32 = 0.05;
 /// The Pile-up game.
 pub struct PileUp {
     core: Core,
-    /// How many fixtures the cycle has reached (placed or skipped).
+    /// Shared returns banked toward the next fixture.
+    units: f64,
     cycle: usize,
     /// Centres of everything placed.
     placed: Vec<Vec2>,
 }
 
 impl PileUp {
+    /// Three permanent wells sum their forces. Spread one standard well's
+    /// gravity budget across the first three so the first bend is gentler.
+    pub const WELL_DIVISOR: f32 = 3.0;
+
     /// A new game with default tunables.
     pub fn new(seed: u64) -> PileUp {
         PileUp::with_tunables(seed, Tunables::default())
     }
 
     /// A new game with explicit tunables.
-    pub fn with_tunables(seed: u64, tunables: Tunables) -> PileUp {
+    pub fn with_tunables(seed: u64, mut tunables: Tunables) -> PileUp {
+        // Adjust only this local field. Neither the shot nor its award is scaled.
+        tunables.well_gravity /= Self::WELL_DIVISOR;
         PileUp {
             core: Core::new(seed, 2, tunables),
+            units: 0.0,
             cycle: 0,
             placed: Vec::new(),
         }
@@ -47,13 +47,24 @@ impl PileUp {
         self.placed.len()
     }
 
-    fn add_next(&mut self) {
+    fn add_next(&mut self) -> bool {
         let what = [Fixture::Well, Fixture::Bumper, Fixture::Portal][self.cycle % 3];
-        self.cycle += 1;
+
         let top = self.core.top();
-        let Some(pos) = self.core.place(&self.placed, top) else {
-            return;
+        let outside_pad = |p: Vec2| p.distance(super::EXIT_PAD) > super::EXIT_RUN + super::EXIT_MARGIN;
+        let Some(pos) = self
+            .core
+            .place_where((0.15, 0.85), (1.24, top - 0.20), &self.placed, top, outside_pad)
+            // On a crowded board use the remaining upper half before
+            // deferring credit. Keep the same obstacle and ball clearances.
+            .or_else(|| {
+                self.core
+                    .place_where((0.11, 0.89), (1.10, top - 0.11), &self.placed, top, outside_pad)
+            })
+        else {
+            return false;
         };
+        self.cycle += 1;
         match what {
             Fixture::Well => self.core.extras.wells.push(FixedWell { pos }),
             Fixture::Bumper => self
@@ -66,6 +77,7 @@ impl PileUp {
         self.placed.push(pos);
         self.core.apply();
         self.core.events.push(ArcadeEvent::Added { what, pos });
+        true
     }
 }
 
@@ -75,8 +87,20 @@ impl Rules for PileUp {
         &mut self.core
     }
     fn on_return(&mut self, _ball: BallId) {
-        if self.core.returns.is_multiple_of(ADD_EVERY) {
-            self.add_next();
+        self.units += 1.0 / self.core.population as f64;
+        if self.units + 1e-12 >= ADD_EVERY as f64 && self.add_next() {
+            self.units = (self.units - ADD_EVERY as f64).max(0.0);
+        }
+    }
+    fn on_field(&mut self, ev: &crate::sim::FieldEvent) {
+        if let crate::sim::FieldEvent::PortalSunk { portal, .. } = *ev {
+            let pos = self.core.extras.portals[portal as usize].pos;
+            self.placed.retain(|p| *p != pos);
+        }
+        if let crate::sim::FieldEvent::StaticBumperHit { id, bumper } = *ev {
+            let pos = self.core.extras.bumpers[bumper as usize].pos;
+            self.core
+                .impact(id, Some(bumper), pos, self.core.incoming(id, bumper));
         }
     }
 }
@@ -86,3 +110,84 @@ arcade_impl!(PileUp {
         self.core.pending_portals()
     }
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arcade::{wall_points, Arcade};
+
+    #[test]
+    fn no_safe_space_banks_credit_without_skipping_a_fixture() {
+        let mut g = PileUp::new(3);
+        g.core.population = 1;
+        for x in 1..=9 {
+            for y in 10..=19 {
+                g.placed.push(Vec2::new(x as f32 / 10.0, y as f32 / 10.0));
+            }
+        }
+        g.on_return(1);
+        g.on_return(1);
+        assert_eq!((g.units, g.cycle), (2.0, 0));
+        g.placed.clear();
+        g.on_return(1);
+        assert_eq!((g.units, g.cycle), (1.0, 1));
+        assert_eq!(g.core.extras.wells.len(), 1);
+    }
+
+    #[test]
+    fn crowded_fixtures_leave_an_exit_for_every_heading() {
+        for seed in 1..=12 {
+            let mut g = PileUp::new(seed);
+            for _ in 0..40 {
+                g.add_next();
+            }
+            assert!(g.placed.len() >= 6);
+            for i in 0..32 {
+                let dir = Vec2::from_angle(i as f32 * std::f32::consts::TAU / 32.0);
+                let path = super::super::Flight::new(super::super::EXIT_PAD, dir);
+                assert!(g.core.route_clear(path, super::super::EXIT_MARGIN));
+            }
+        }
+    }
+
+    #[test]
+    fn population_change_preserves_fraction_and_fixture_order() {
+        let mut g = PileUp::new(1);
+        g.core.population = 3;
+        for _ in 0..5 {
+            g.on_return(1);
+        }
+        g.core.population = 2;
+        g.on_return(1);
+        assert_eq!(g.core.extras.wells.len(), 1);
+        assert!((g.units - 1.0 / 6.0).abs() < 1e-10);
+        g.core.population = 6;
+        for _ in 0..11 {
+            g.on_return(1);
+        }
+        assert_eq!(g.core.extras.bumpers.len(), 1);
+        assert!(g.units.abs() < 1e-10);
+    }
+
+    #[test]
+    fn ricochet_uses_arrival_speed_and_contacts_must_separate() {
+        let mut g = PileUp::new(4);
+        g.core.first_drop = 100.0;
+        let p = Vec2::new(0.5, 1.6);
+        g.core
+            .extras
+            .bumpers
+            .push(StaticBumper::still(p, BUMPER_RADIUS));
+        g.core.apply();
+        g.core
+            .sim
+            .spawn_ball_at(1, Vec2::new(0.5, 1.7), -Vec2::Y * 4.8, None);
+        g.step(0.01);
+        assert_eq!(g.score(), wall_points(4.8));
+        g.core.impact(1, Some(0), p, 4.8);
+        assert_eq!(g.score(), 10);
+        g.step(0.25);
+        assert!(g.score() > 10);
+        assert_eq!(g.returns(), 0);
+    }
+}
