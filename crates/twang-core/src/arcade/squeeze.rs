@@ -2,7 +2,7 @@
 //!
 //! The ceiling starts at the top of the field and drops [`DROP_PER_RETURN`] per return
 //! and [`CREEP`] per second, down to the floor (`touch zone + 0.40`). At the floor each
-//! return speeds the ball up by [`SPEED_GAIN`]. +1 per return.
+//! return speeds the ball up by [`SPEED_GAIN`]. Only the next roof contact scores.
 
 use super::{arcade_impl, Core, Rules};
 use crate::layout::BallId;
@@ -69,6 +69,7 @@ impl Rules for Squeeze {
         if self.core.top() <= self.floor + 1e-4 {
             self.at_floor += 1;
             let ramp = self.core.sim.tunables().respawn_speed * SPEED_GAIN.powi(self.at_floor);
+            self.core.floor = ramp.min(super::SAFE_MAX_SPEED);
             self.core.raise_speed(ball, ramp);
         }
     }

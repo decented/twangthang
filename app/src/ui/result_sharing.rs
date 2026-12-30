@@ -12,7 +12,7 @@ use twang_core::ArcadeKind;
 /// A game listing and its board mapping must be agreed with Gamestr first.
 /// Keep the submission control absent until that registration is complete.
 const GAMESTR_GAME_ID: Option<&str> = None;
-const ARCADE_RULES: &str = "arcade-v1-catch021";
+const ARCADE_RULES: &str = "arcade-v3-local-trial";
 
 #[derive(Default)]
 pub struct PublicProfileAccess {
@@ -320,7 +320,11 @@ impl ArcadeResult {
             SharingScope::Note => vec![Tag::hashtag("TwangThang")],
             SharingScope::Score => {
                 let game = game_id?;
-                let board = format!("{}-{ARCADE_RULES}", self.kind.key());
+                let rules = match self.kind {
+                    ArcadeKind::Pegs | ArcadeKind::PileUp => "arcade-v4-local-trial",
+                    _ => ARCADE_RULES,
+                };
+                let board = format!("{}-{rules}", self.kind.board());
                 [
                     vec![
                         "d".into(),
@@ -330,9 +334,9 @@ impl ArcadeResult {
                     vec!["p".into(), self.persona.to_hex()],
                     vec!["score".into(), self.score.to_string()],
                     vec!["state".into(), "active".into()],
-                    vec!["mode".into(), self.kind.key().into()],
+                    vec!["mode".into(), self.kind.board().into()],
                     vec!["level".into(), board],
-                    vec!["version".into(), ARCADE_RULES.into()],
+                    vec!["version".into(), rules.into()],
                     vec!["duration".into(), self.duration.to_string()],
                     vec!["t".into(), "arcade".into()],
                 ]
@@ -606,7 +610,7 @@ mod tests {
         let text = r.note();
         assert_eq!(
             text,
-            "New personal best! Scored 42 in Twang Thang Arcade: Fog — 1:23. #TwangThang"
+            "New personal best! Scored 42 in Twang Thang Arcade: Nebula Drift — 1:23. #TwangThang"
         );
         let event = r.event(SharingScope::Note, &text).unwrap();
         assert_eq!(event.kind, Kind::TextNote);
@@ -643,6 +647,14 @@ mod tests {
         assert_eq!(value(&event, "score"), "42");
         assert_eq!(value(&event, "duration"), "83");
         assert_eq!(value(&event, "version"), ARCADE_RULES);
+        assert_eq!(value(&event, "mode"), "nebula");
+        assert_eq!(value(&event, "level"), format!("nebula-{ARCADE_RULES}"));
+        for kind in [ArcadeKind::Pegs, ArcadeKind::PileUp] {
+            result.kind = kind;
+            let changed = result.event_for_game(SharingScope::Score, &result.note(), Some("test-game")).unwrap();
+            assert_eq!(value(&changed, "version"), "arcade-v4-local-trial");
+            assert_eq!(value(&changed, "level"), format!("{}-arcade-v4-local-trial", kind.board()));
+        }
         result.kind = ArcadeKind::Squeeze;
         let other = result
             .event_for_game(SharingScope::Score, &result.note(), Some("test-game"))

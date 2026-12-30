@@ -753,11 +753,23 @@ fn bumper_reflect(ball: &mut Ball, centre: Vec2, radius: f32, drift: Vec2, t: &T
     true
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ArcadePhysics {
+    pub outbound: Vec<BallId>,
+    pub strengths: Vec<f32>,
+    pub roofs: Vec<(BallId, f32)>,
+    pub impacts: Vec<(BallId, u8, f32)>,
+    pub brittle: bool,
+
+}
+
 /// One player's field: fixed 1/120 s sub-stepped physics. Drive it with
 /// [`set_touches`](Self::set_touches) every frame and [`step`](Self::step) with the
 /// frame time; react to the returned [`FieldEvent`]s.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FieldSim {
+    #[serde(skip)]
+    pub(crate) arcade: Option<ArcadePhysics>,
     layout: FieldLayout,
     t: Tunables,
     owner: Slot,
@@ -922,6 +934,7 @@ impl FieldSim {
             balls: Vec::new(),
             bumpers: Vec::new(),
             extras: FieldExtras::default(),
+            arcade: None,
             touches: Vec::new(),
             band: Band::new(),
             pending: Vec::new(),
@@ -1000,7 +1013,7 @@ impl FieldSim {
         let mut wells = if self.extras.no_schedule { Vec::new() } else { self.layout.wells_at(time, &self.t) };
         if !self.extras.wells.is_empty() {
             let influence = self.extras.influence(&self.t);
-            wells.extend(self.extras.wells.iter().map(|w| Well { pos: w.pos, radius: self.t.planet_radius, influence, fade: 1.0 }));
+            wells.extend(self.extras.wells.iter().enumerate().map(|(i,w)| Well { pos: w.pos, radius: self.t.planet_radius, influence, fade: self.arcade.as_ref().and_then(|a| a.strengths.get(i)).copied().unwrap_or(1.0) }));
         }
         wells
     }
@@ -1429,6 +1442,43 @@ impl FieldSim {
         events
     }
 
+    /// Arcade resolves its rules after each physics step. Preserve the same
+    /// frame-wide thumb interpolation as step(), even with several returns.
+    pub(crate) fn arcade_step(&mut self, first: bool, fraction: f32) -> Vec<FieldEvent> {
+        let mut events = std::mem::take(&mut self.pending);
+        if first {
+            self.band.from_a = self.band.a;
+            self.band.from_b = self.band.b;
+        }
+        self.near_snap_peak = 0.0;
+        self.substep(fraction, &mut events);
+        if self.near_snap_peak > NEAR_SNAP_EVENT_MIN {
+            events.push(FieldEvent::NearSnap { level: self.near_snap_peak });
+        }
+        events
+    }
+
+    pub(crate) fn arcade_speed(&mut self, base: &Tunables, old: f32, scale: f32) {
+        for b in self.balls.iter_mut().filter(|b|b.caught.is_none()){
+            b.vel=b.vel/old*scale;
+        }
+        let t = &mut self.t;
+        // Keep even a fully charged diagonal launch within one wall span.
+        // The frame accumulator belongs to Arcade, so changing h loses no time.
+        let fastest = base.max_fire_speed * (1.0 + base.hold_bonus) * scale;
+        t.sim_step = base.sim_step.min(0.25 / fastest);
+        t.swing_factor=base.swing_factor*scale;
+        t.min_ball_speed = base.min_ball_speed * scale;
+        t.base_ball_speed = base.base_ball_speed * scale;
+        t.max_ball_speed = base.max_ball_speed * scale;
+        t.respawn_speed = base.respawn_speed * scale;
+        t.fire_base = base.fire_base * scale;
+        t.fire_per_rate = base.fire_per_rate * scale;
+        t.max_fire_speed = base.max_fire_speed * scale;
+        t.power_threshold = base.power_threshold * scale;
+        t.sag_per_speed = base.sag_per_speed / scale;
+    }
+
     fn substep(&mut self, frac: f32, ev: &mut Vec<FieldEvent>) {
         let h = self.t.sim_step;
         self.time += h as f64;
@@ -1441,7 +1491,7 @@ impl FieldSim {
         // balls above stay on real time.
         self.update_free_balls(h * (self.handicap as f32 / 10.0), h, ev);
         self.balls.append(&mut self.spawned);
-        self.fuse_balls(ev);
+        if self.arcade.is_none() { self.fuse_balls(ev); }
     }
 
     /// Reset the charge and, if the band was overcharged, say so.
@@ -1750,7 +1800,11 @@ impl FieldSim {
         real_h: f32,
         ev: &mut Vec<FieldEvent>,
     ) -> bool {
-        let t = self.t.clone();
+        let mut t = self.t.clone();
+        // Keep the entire advertised 360-degree launch direction until first contact.
+        if self.arcade.as_ref().is_some_and(|a|a.outbound.contains(&ball.id)){
+            t.min_vertical_frac=0.0;
+        }
         let r = t.ball_radius;
 
         // Wells, the dimension hole and any fixed planets: bend (and, for the hole,
@@ -2011,6 +2065,7 @@ impl FieldSim {
             if ball.portal_immune.is_some_and(|(j, _)| j as usize == i) {
                 continue;
             }
+            if self.arcade.is_some() && ev.iter().any(|e| matches!(e, FieldEvent::PortalSunk { portal, .. } if *portal as usize == i)) { continue; }
             if dist_point_segment(p.pos, start, ball.pos) <= p.radius {
                 ev.push(FieldEvent::PortalSunk { portal: i.min(255) as u8, ball: ball.id, speed: ball.vel.length() });
                 return false;
@@ -2025,6 +2080,8 @@ impl FieldSim {
             }
         }
         for (i, bp) in self.extras.bumpers.iter().enumerate() {
+            if self.arcade.as_ref().is_some_and(|a| a.brittle && a.impacts.iter().any(|(_,j,_)| *j as usize == i)) { continue; }
+            let incoming = ball.vel.length();
             if bumper_reflect(
                 ball,
                 bp.pos_at(self.time),
@@ -2032,6 +2089,7 @@ impl FieldSim {
                 bp.vel_at(self.time),
                 &t,
             ) {
+                if let Some(a) = &mut self.arcade { a.impacts.push((ball.id, i as u8, incoming)); }
                 ev.push(FieldEvent::StaticBumperHit { id: ball.id, bumper: i.min(255) as u8 });
             }
         }
@@ -2097,6 +2155,7 @@ impl FieldSim {
         }
         let top = self.top();
         if self.layout.lanes.is_empty() && ball.pos.y > top - r {
+            if let Some(a) = &mut self.arcade { a.roofs.push((ball.id, ball.vel.length())); }
             if self.extras.ceiling.is_some() {
                 // A roof that came down on the ball pushes it down, never traps it.
                 ball.pos.y = top - r;

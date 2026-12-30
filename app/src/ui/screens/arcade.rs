@@ -88,7 +88,7 @@ impl ArcadeScreen {
         let tiny = vp.screen.y < 600.0;
         let compact = vp.screen.y < 760.0;
         let title_y = top + if tiny { 62.0 } else if compact { 70.0 } else { 88.0 };
-        let y0 = title_y + if tiny { 28.0 } else if compact { 46.0 } else { 52.0 };
+        let y0 = title_y + if tiny { 39.0 } else if compact { 46.0 } else { 52.0 };
         let bottom = vp.screen.y - vp.insets.bottom.max(12.0) - if tiny { 8.0 } else { 20.0 };
         let n = ArcadeKind::ALL.len();
         let gap = if tiny { 5.0 } else if compact { 7.0 } else { 10.0 };
@@ -135,12 +135,14 @@ impl Screen for ArcadeScreen {
         let l = Self::layout(ctx);
         let w = ctx.viewport.screen.x;
         let p = egui.layer_painter(egui::LayerId::background());
-        widgets::spaced_text(&p, Pos2::new(w * 0.5, l.title_y), "ARCADE", theme::title(30.0), theme::TEXT, 3.0);
-        if l.subtitle {
-            p.text(Pos2::new(w * 0.5, l.title_y + 28.0), Align2::CENTER_CENTER, super::arcade_run::HINT, theme::ui_medium(14.0), theme::TEXT_DIM);
-        }
         let none = SoloProgress::default();
         let prog = self.progress.as_ref().unwrap_or(&none);
+        let total = prog.arcade_total();
+        let old = prog.previous_arcade_total();
+        widgets::spaced_text(&p, Pos2::new(w * 0.5, l.title_y), "ARCADE", theme::title(if l.subtitle { 30.0 } else { 22.0 }), theme::TEXT, 3.0);
+        let summary = if old > 0 { format!("New total {total}   ·   Previous rules {old}") } else { format!("Arcade total {total}") };
+        let (font, line) = widgets::fit_line(&p, &summary, theme::ui_medium, 13.0, 9.0, w - 28.0);
+        p.text(Pos2::new(w * 0.5, l.title_y + if l.subtitle { 28.0 } else { 20.0 }), Align2::CENTER_CENTER, line, font, theme::TEXT);
         let vp = ctx.viewport;
         let mut act = None;
         widgets::screen_area(egui, "arcade", |ui| {
@@ -161,7 +163,12 @@ impl Screen for ArcadeScreen {
                 let best_txt = if best > 0 { best.to_string() } else { "-".to_string() };
                 let right = pr.max.x - 14.0;
                 let best_font = theme::stat(if pr.height() < 46.0 { 17.0 } else { 20.0 });
-                let br = pt.text(Pos2::new(right, pr.center().y), Align2::RIGHT_CENTER, &best_txt, best_font, if best > 0 { theme::TEXT } else { theme::TEXT_FAINT });
+                let previous = prog.arcade.get(k.key()).copied().unwrap_or(0);
+                let score_y = pr.center().y - if previous > 0 { 6.0 } else { 0.0 };
+                let mut br = pt.text(Pos2::new(right, score_y), Align2::RIGHT_CENTER, &best_txt, best_font, if best > 0 { theme::TEXT } else { theme::TEXT_FAINT });
+                if previous > 0 {
+                    br = br.union(pt.text(Pos2::new(right, pr.center().y + 10.0), Align2::RIGHT_CENTER, format!("Old {previous}"), theme::ui_medium(9.0), theme::TEXT_DIM));
+                }
                 let left = pr.min.x + 20.0;
                 let max_w = (br.min.x - 10.0 - left).max(60.0);
                 let small = pr.height() < 46.0;

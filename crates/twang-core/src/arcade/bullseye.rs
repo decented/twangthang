@@ -1,12 +1,4 @@
-//! Bullseye: shoot through the ring.
-//!
-//! One target ring (radius [`START_RADIUS`]) in the upper field. An armed ball through
-//! it scores [`HIT_MULT`] times [`wall_points`](super::wall_points) of its speed and is
-//! disarmed (so the wall after the ring scores nothing on that return); the ring then
-//! jumps to a new seeded spot and shrinks 7% (down to [`MIN_RADIUS`]). An unarmed ball
-//! passes through for nothing and the ring stays. From the 5th hit the ring moves along
-//! a line (0.3 long, period 5 s), from the 10th round a circle (radius 0.15, period 6 s).
-
+//! An armed wormhole hit pays triple and transports the ball.
 use super::{arcade_impl, ArcadeEvent, Core, Rules, ZONE_TOP};
 use crate::sim::FieldEvent;
 use crate::statics::{RingPath, TargetRing};
@@ -42,6 +34,7 @@ pub const CIRCLE_PERIOD: f32 = 6.0;
 /// The Bullseye game.
 pub struct Bullseye {
     core: Core,
+    scored_entry: bool,
     hits: u32,
     radius: f32,
 }
@@ -56,6 +49,7 @@ impl Bullseye {
     pub fn with_tunables(seed: u64, tunables: Tunables) -> Bullseye {
         let mut g = Bullseye {
             core: Core::new(seed, 6, tunables),
+            scored_entry: false,
             hits: 0,
             radius: START_RADIUS,
         };
@@ -143,27 +137,55 @@ impl Rules for Bullseye {
     fn on_return(&mut self, ball: crate::layout::BallId) {
         let ramp =
             self.core.sim.tunables().respawn_speed * SPEED_GAIN.powi(self.core.returns as i32);
+        self.core.floor = ramp.min(super::SAFE_MAX_SPEED);
         self.core.raise_speed(ball, ramp);
     }
     fn on_field(&mut self, ev: &FieldEvent) {
         if let FieldEvent::TargetHit { id: 0, ball } = ev {
-            if !self.core.disarm(*ball) {
+            if self.core.extras.rings.is_empty() {
                 return;
             }
-            self.hits += 1;
-            self.radius = (self.radius * SHRINK).max(MIN_RADIUS);
             let speed = self.core.speed_of(*ball);
-            let points = HIT_MULT * super::wall_points(speed);
             let at = self.ring().0;
-            self.core.score_points(points, at, speed);
+            self.scored_entry = self.core.disarm(*ball);
+            if self.scored_entry {
+                self.hits += 1;
+                self.radius = (self.radius * SHRINK).max(MIN_RADIUS);
+                self.core
+                    .score_points(HIT_MULT * super::wall_points(speed), at, speed);
+            }
+            self.core.events.push(ArcadeEvent::Collapsed { pos: at });
+            self.core.sim.remove_ball(*ball);
+            self.core.extras.rings.clear();
+            self.core.apply();
+            self.core.portal_sunk(0, *ball, speed);
+        }
+    }
+    fn tick(&mut self, _: f32) {
+        if self.core.in_transit() == 0
+            && self.core.launches.is_empty()
+            && self.core.extras.rings.is_empty() {
             self.place_ring(false);
             let pos = self.ring().0;
-            self.core.events.push(ArcadeEvent::RingMoved { pos });
+            if self
+                .core
+                .sim
+                .balls()
+                .iter()
+                .any(|b| b.pos.distance(pos) < self.radius + 0.10)
+            {
+                self.core.extras.rings.clear();
+                self.core.apply();
+                return;
+            }
+            if self.scored_entry {
+                self.core.events.push(ArcadeEvent::RingMoved { pos });
+            }
         }
     }
 }
 
-arcade_impl!(Bullseye {});
+arcade_impl!(Bullseye { fn pending_portals(&self)->&[(u8,f32)] {self.core.pending_portals()} });
 
 #[cfg(test)]
 mod tests {
@@ -198,11 +220,52 @@ mod tests {
     }
 
     #[test]
-    fn an_unarmed_pass_scores_nothing_and_the_ring_stays() {
+    fn an_unarmed_pass_transports_without_scoring_or_advancing() {
         let mut g = Bullseye::new(2);
-        let before = g.ring();
-        assert_eq!(pass(false, 1.6), (0, 0));
-        assert_eq!(g.ring(), before);
+        g.core.first_drop = 100.0;
+        let p = g.ring().0;
+        g.core.sim.spawn_ball_at(5, p, Vec2::Y, None);
+        g.step(0.02);
+        assert_eq!((g.score(), g.hits()), (0, 0));
+        assert_eq!(g.warnings().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod transit_tests {
+    use super::*;
+    use crate::arcade::Arcade;
+
+    #[test]
+    fn one_entrance_one_winner_and_no_automatic_second_hit() {
+        let mut g = Bullseye::new(7);
+        g.core.first_drop = 100.0;
+        let p = g.ring().0;
+        for id in [3, 4] {
+            g.core.sim.spawn_ball_at(id, p, Vec2::Y * 2.0, None);
+            g.core.armed.push(id);
+        }
         g.step(0.01);
+        assert_eq!(g.hits(), 1);
+        assert_eq!(g.warnings().len(), 1);
+        assert_eq!(g.sim().balls().len(), 1);
+        assert!(g.sim().extras().rings.is_empty());
+        g.step(2.0);
+        assert!(!g.finished());
+        assert!(g.sim().ball(3).is_some());
+        assert_eq!(g.hits(), 1);
+    }
+
+    #[test]
+    fn entrance_follows_the_designed_paths() {
+        let mut g = Bullseye::new(8);
+        for hits in [0, 5, 10] {
+            g.hits = hits;
+            g.place_ring(false);
+            assert!(matches!(
+                (hits, g.core.extras.rings[0].path),
+                (0, RingPath::Still) | (5, RingPath::Line { .. }) | (10, RingPath::Circle { .. })
+            ));
+        }
     }
 }

@@ -1,19 +1,5 @@
-//! Arcade: eight single-player high-score mini games. Each one drives a [`FieldSim`]
-//! with a closed top and no opponent; the score is the speed of the ball at the back
-//! wall (and whatever else the game rewards) until the first goal ends the run.
-//!
-//! Like the training drills, an arcade game is a pure, deterministic controller: give
-//! it a seed, feed it the thumbs with [`Arcade::set_touches`], advance it with
-//! [`Arcade::step`], render [`Arcade::sim`] and play sounds from [`Arcade::events`].
-//!
-//! Scoring: a *return* (a band bounce or a fire of any ball) arms the ball; the first
-//! top-wall hit of an armed ball scores [`wall_points`] of its speed and disarms it.
-//! Drops, redrops and portal births start unarmed. Returns themselves score nothing.
-//!
-//! Shared rules: a *return* is a band bounce or a fire of any ball; the first goal
-//! conceded ends the run; a ball with no band contact for [`STALL_SECS`] is replaced
-//! by a fresh drop ([`ArcadeEvent::Redropped`]); at most [`MAX_BALLS`] balls are ever
-//! in play; a ball sunk in a portal comes back out as two, [`PORTAL_DELAY`] seconds later.
+//! Eight fixed-step Arcade trials. Only Juggler ends at the first loss.
+//! A split is never a return. Travelling balls still belong to the run.
 
 mod bullseye;
 mod fog;
@@ -43,34 +29,28 @@ use rand_pcg::Pcg64Mcg;
 
 /// Most points one wall hit (or one peg) is worth.
 pub const WALL_POINTS_MAX: u32 = 10;
-/// How far below the top wall's contact height a `WallBounce` may sit and still count as
-/// the top wall (a sub-step can carry the ball past the wall before it is put back).
-const TOP_TOLERANCE: f32 = 0.03;
-
 /// The slowest a ball goes (`Tunables::min_ball_speed`, 0.8): worth 1 point at the wall.
 pub const WALL_MIN_SPEED: f32 = 0.8;
 
-/// Points for a ball hitting the back wall at `speed`: `(speed / 0.8)^2` rounded, from 1
-/// to [`WALL_POINTS_MAX`]. 0.8 is 1 point, 1.2 is 2, 1.6 is 4, 2.0 is 6, 2.26 is 8,
-/// 2.53 is 10.
+/// Linear trial scale. Reserve the final point for a full drive.
 pub fn wall_points(speed: f32) -> u32 {
     if !speed.is_finite() {
         return 1;
     }
-    let r = speed / WALL_MIN_SPEED;
-    ((r * r).round() as u32).clamp(1, WALL_POINTS_MAX)
+    if speed >= 4.799 {
+        WALL_POINTS_MAX
+    } else {
+        1 + (((speed - WALL_MIN_SPEED) * 2.25).floor() as u32).min(8)
+    }
 }
 
 /// Most balls in play in any game.
-pub const MAX_BALLS: usize = 4;
-/// Seconds between a ball sinking into a portal and two balls coming out of it.
+pub const MAX_BALLS: usize = crate::layout::SPLIT_N_MAX as usize + 1;
+/// Seconds between a ball sinking into a portal and its single reappearance.
 pub const PORTAL_DELAY: f32 = 2.0;
 /// Top of the touch zone (`touch_zone_frac * field_h` with the default tunables).
 pub const ZONE_TOP: f32 = 0.56;
-/// The fastest a game speeds a ball up to. The sim keeps every free ball at or below
-/// `Tunables::max_ball_speed` (2.6), and `tests/arcade_sim.rs` checks that a ball at
-/// this speed still cannot tunnel through a band, a peg, a portal or a ring at 30 and
-/// 60 frames a second.
+/// Ceiling for rising speed floors. Stronger shots retain their power.
 pub const SAFE_MAX_SPEED: f32 = 2.6;
 /// Seconds without band contact after which a ball is replaced.
 pub const STALL_SECS: f32 = 10.0;
@@ -80,9 +60,6 @@ const FIRST_DROP: f32 = 0.8;
 const FIRST_SPREAD: f32 = 0.2;
 /// Widest heading of a drop, in degrees off straight down (inside the entry angle).
 const DROP_ANGLE_DEG: f32 = 30.0;
-/// Heading of a ball out of a portal, in degrees either side of straight down.
-const PORTAL_ANGLE_DEG: f32 = 30.0;
-
 /// Which game.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ArcadeKind {
@@ -124,9 +101,9 @@ impl ArcadeKind {
             ArcadeKind::PileUp => "Pile-up",
             ArcadeKind::Juggler => "Juggler",
             ArcadeKind::Speedball => "Speedball",
-            ArcadeKind::Pegs => "Pegs",
+            ArcadeKind::Pegs => "Shatter",
             ArcadeKind::Bullseye => "Bullseye",
-            ArcadeKind::Fog => "Fog",
+            ArcadeKind::Fog => "Nebula Drift",
             ArcadeKind::Orbit => "Orbit",
         }
     }
@@ -145,6 +122,15 @@ impl ArcadeKind {
         }
     }
 
+    /// Scoreboard identifier independent of historical scene and CLI names.
+    pub fn board(self) -> &'static str {
+        match self {
+            Self::Fog => "nebula",
+            Self::Pegs => "shatter",
+            _ => self.key(),
+        }
+    }
+
     /// The kind with this [`key`](Self::key).
     pub fn from_key(key: &str) -> Option<ArcadeKind> {
         ArcadeKind::ALL.into_iter().find(|k| k.key() == key)
@@ -154,13 +140,13 @@ impl ArcadeKind {
     pub fn rule(self) -> &'static str {
         match self {
             ArcadeKind::Squeeze => "The roof comes down. Keep it going.",
-            ArcadeKind::PileUp => "Every 2 returns, something new. It all stays.",
-            ArcadeKind::Juggler => "Another ball every 6 returns.",
+            ArcadeKind::PileUp => "Score on rocks and the roof.",
+            ArcadeKind::Juggler => "Pinch to split. Lose one and it’s over.",
             ArcadeKind::Speedball => "Every return is faster.",
-            ArcadeKind::Pegs => "Pop every peg. Clear the board.",
-            ArcadeKind::Bullseye => "Shoot through the ring.",
-            ArcadeKind::Fog => "You can't see the top. Listen for it.",
-            ArcadeKind::Orbit => "The wells are moving.",
+            ArcadeKind::Pegs => "Only rocks and cleared waves score.",
+            ArcadeKind::Bullseye => "Hit the wormhole for triple points.",
+            ArcadeKind::Fog => "Watch the ball emerge from the stars.",
+            ArcadeKind::Orbit => "Close passes feed and split the wells.",
         }
     }
 
@@ -224,11 +210,18 @@ pub enum ArcadeEvent {
         /// Where.
         pos: Vec2,
     },
-    /// Balls came out of a portal.
+    /// The entry disappears immediately, so retain its position for the effect.
+    Collapsed {
+        /// Centre of the consumed entrance.
+        pos: Vec2,
+    },
+    /// One ball returned at the warned position.
     PortalOut {
         /// Portal index.
         portal: u8,
-        /// How many came out (one if the field was nearly full).
+        /// Actual release position.
+        pos: Vec2,
+        /// Always one in Arcade.
         balls: u8,
     },
     /// A peg popped.
@@ -248,7 +241,7 @@ pub enum ArcadeEvent {
         /// The new ball.
         id: BallId,
     },
-    /// The run is over (a goal was conceded).
+    /// The mode has reached its loss condition.
     Over,
 }
 
@@ -272,7 +265,7 @@ pub trait Arcade {
     fn returns(&self) -> u32;
     /// Events of the most recent [`step`](Self::step).
     fn events(&self) -> &[ArcadeEvent];
-    /// True once a goal has been conceded.
+    /// True when the mode’s final concession has been resolved.
     fn finished(&self) -> bool;
     /// Seconds of play so far.
     fn elapsed(&self) -> f32;
@@ -280,17 +273,72 @@ pub trait Arcade {
     fn pending_portals(&self) -> &[(u8, f32)] {
         &[]
     }
-    /// Fog: the height above which the field is hidden. `None` in every other game.
+    /// Shared Speedball speed factor before display rounding.
+    fn multiplier(&self) -> f32 {
+        1.0
+    }
+    /// Locked exit centre, velocity and seconds remaining.
+    fn warnings(&self) -> Vec<(Vec2, Vec2, f32)> {
+        vec![]
+    }
+    /// Shatter silhouettes without colliders.
+    fn approaching(&self) -> Vec<(Vec2, f32)> {
+        vec![]
+    }
+    /// Shatter wave, starting at one.
+    fn wave(&self) -> u32 {
+        0
+    }
+    /// Shatter points from individual rocks and wave bonuses.
+    fn breakdown(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// Orbit masses in the same order as the fixed wells.
+    fn masses(&self) -> &[f32] {
+        &[]
+    }
+    /// The opaque edge of Nebula Drift.
     fn fog_y(&self) -> Option<f32> {
         None
     }
 }
 
-/// A sunk ball waiting to come back out as two.
+// A permanent escape route even if Pile-up packs the rest of the upper half.
+// The reserved disc contains a launch in every direction, including its margin.
+const EXIT_PAD: Vec2 = Vec2::new(0.5, 1.03);
+const EXIT_RUN: f32 = 0.14;
+const EXIT_MARGIN: f32 = 0.11;
+
+#[derive(Clone, Copy)]
+struct Flight {
+    start: Vec2,
+    delta: Vec2,
+}
+
+impl Flight {
+    fn new(start: Vec2, vel: Vec2) -> Self {
+        Self { start, delta: vel.normalize_or_zero() * EXIT_RUN }
+    }
+
+    fn distance(self, p: Vec2) -> f32 {
+        let u = ((p - self.start).dot(self.delta) / self.delta.length_squared().max(1e-8)).clamp(0.0, 1.0);
+        (self.start + self.delta * u).distance(p)
+    }
+
+    fn separated(self, other: Self) -> bool {
+        // Each complete segment fits in a disc of radius EXIT_RUN / 2.
+        let mid = |f: Self| f.start + 0.5 * f.delta;
+        mid(self).distance(mid(other)) > EXIT_RUN + 0.12
+    }
+}
+
+/// The outgoing velocity stays locked throughout the warning.
 struct Pending {
     portal: u8,
     left: f32,
-    speed: f32,
+    id: BallId,
+    pos: Vec2,
+    vel: Vec2,
 }
 
 /// The machinery every game shares: the field, the score, ball feeding, the anti-stall
@@ -305,11 +353,21 @@ pub(crate) struct Core {
     pub returns: u32,
     pub events: Vec<ArcadeEvent>,
     pub finished: bool,
+    accumulator: f64,
+    population: usize,
+    scale: f32,
+    contacts: Vec<(BallId, Option<u8>)>,
+    floor: f32,
+    straight: bool,
     next_id: BallId,
     first_drop: f32,
     /// Seconds since each ball last touched the band.
     ages: Vec<(BallId, f32)>,
     pending: Vec<Pending>,
+    // Only announced exits have a countdown. Preserve the identity and direction
+    // of every capture that still needs a free route, in capture order.
+    waiting: std::collections::VecDeque<(u8, BallId, Vec2)>,
+    launches: Vec<(BallId, Flight)>,
     pending_view: Vec<(u8, f32)>,
     /// Balls that a return has armed and the back wall has not yet cashed.
     armed: Vec<BallId>,
@@ -319,6 +377,10 @@ impl Core {
     pub fn new(seed: u64, salt: u64, tunables: Tunables) -> Core {
         let layout = FieldLayout::new(Mode::Duel, Vec::new());
         let mut sim = FieldSim::new(layout, tunables, 0);
+        sim.arcade = Some(crate::sim::ArcadePhysics {
+            brittle: salt == 5,
+            ..Default::default()
+        });
         let extras = FieldExtras {
             no_schedule: true,
             ..FieldExtras::default()
@@ -333,10 +395,18 @@ impl Core {
             returns: 0,
             events: Vec::new(),
             finished: false,
+            accumulator: 0.0,
+            population: 1,
+            scale: 1.0,
+            contacts: vec![],
+            floor: 0.0,
+            straight: salt == 5,
             next_id: 1,
             first_drop: FIRST_DROP,
             ages: Vec::new(),
             pending: Vec::new(),
+            waiting: std::collections::VecDeque::new(),
+            launches: Vec::new(),
             pending_view: Vec::new(),
             armed: Vec::new(),
         }
@@ -363,7 +433,7 @@ impl Core {
     /// Add `points` to the score and announce them at `pos` for a ball at `speed`.
     pub fn score_points(&mut self, points: u32, pos: Vec2, speed: f32) {
         if points > 0 {
-            self.score += points;
+            self.score = self.score.saturating_add(points);
             self.events.push(ArcadeEvent::Scored {
                 points,
                 total: self.score,
@@ -385,16 +455,54 @@ impl Core {
         self.armed.len() != n
     }
 
-    /// A `WallBounce`: if it is the top wall and the ball is armed, cash it.
-    fn wall_hit(&mut self, id: BallId, pos: Vec2) {
-        let reach = self.top() - self.sim.tunables().ball_radius - TOP_TOLERANCE;
-        let going_down = self.sim.ball(id).is_some_and(|b| b.vel.y < 0.0);
-        if pos.y < reach || !going_down || !self.disarm(id) {
+    fn impact(&mut self, id: BallId, surface: Option<u8>, pos: Vec2, speed: f32) {
+        if !self.contacts.contains(&(id, surface)) {
+            self.contacts.push((id, surface));
+            self.score_points(wall_points(speed), pos, speed);
+        }
+    }
+    fn wall_hit(&mut self, kind: ArcadeKind, id: BallId, pos: Vec2) {
+        let Some(&(_, speed)) = self
+            .sim
+            .arcade
+            .as_ref()
+            .unwrap()
+            .roofs
+            .iter()
+            .find(|(b, _)| *b == id)
+        else {
+            return;
+        };
+        if kind == ArcadeKind::Pegs {
+            // A return through the centre lane can repeat forever. Only the
+            // destructive collision path in Shatter earns points.
+            self.disarm(id);
             return;
         }
-        let speed = self.speed_of(id);
-        let points = wall_points(speed);
-        self.score_points(points, pos, speed);
+        if kind == ArcadeKind::PileUp {
+            self.impact(id, None, pos, speed);
+        } else if self.disarm(id) {
+            let factor = if kind == ArcadeKind::Juggler {
+                self.population.saturating_sub(1) as u32
+            } else {
+                1
+            };
+            self.score_points(
+                factor.saturating_mul(wall_points(speed / self.scale)),
+                pos,
+                speed,
+            );
+        }
+    }
+    fn incoming(&self, id: BallId, index: u8) -> f32 {
+        self.sim
+            .arcade
+            .as_ref()
+            .unwrap()
+            .impacts
+            .iter()
+            .find(|(b, i, _)| (*b, *i) == (id, index))
+            .map_or(0.0, |v| v.2)
     }
 
     /// Drop a ball from the top at `x`, heading `angle` radians off straight down.
@@ -403,6 +511,7 @@ impl Core {
         self.next_id += 1;
         let speed = self.sim.tunables().respawn_speed;
         self.sim.spawn_ball(BallEntry::drop_in(id, x, angle, speed));
+        self.raise_speed(id, self.floor);
         self.ages.push((id, 0.0));
         self.events.push(ArcadeEvent::Spawned { id });
         id
@@ -413,23 +522,12 @@ impl Core {
         self.rng.gen_range(-a..=a)
     }
 
-    /// Drop a fresh ball at a seeded x. Returns false (and does nothing) at the ball cap.
-    pub fn drop_ball(&mut self) -> bool {
-        if self.balls_in_play() >= MAX_BALLS {
-            return false;
-        }
-        let x = self.rng.gen_range(0.2..=0.8);
-        let angle = self.drop_angle();
-        self.drop_at(x, angle);
-        true
-    }
-
     /// Make sure a ball is moving at least `speed` (capped at [`SAFE_MAX_SPEED`]),
     /// keeping its heading. A ball already faster is left alone. This is how the
     /// ramping games speed up for good: a wide band cannot slow the game back down.
     pub fn raise_speed(&mut self, id: BallId, speed: f32) {
         if let Some(b) = self.sim.ball(id) {
-            if b.vel.length() < speed {
+            if b.vel.length() < speed.min(SAFE_MAX_SPEED) {
                 self.set_speed(id, speed);
             }
         }
@@ -445,8 +543,7 @@ impl Core {
 
     /// Start a step: clear events, drop the first ball when due, advance the sim.
     /// `None` once finished.
-    fn begin(&mut self, dt: f32) -> Option<Vec<FieldEvent>> {
-        self.events.clear();
+    fn begin(&mut self, dt: f32, first: bool, fraction: f32) -> Option<Vec<FieldEvent>> {
         if self.finished {
             return None;
         }
@@ -456,10 +553,31 @@ impl Core {
             if self.first_drop <= 0.0 {
                 let spread = self.rng.gen_range(-FIRST_SPREAD..=FIRST_SPREAD);
                 let angle = self.drop_angle();
-                self.drop_at(0.5 + spread, angle);
+                if self.straight {
+                    self.drop_at(0.5, 0.0);
+                } else {
+                    self.drop_at(0.5 + spread, angle);
+                }
             }
         }
-        let fe = self.sim.step(dt);
+        self.population = (self.balls_in_play() + self.in_transit()).max(1);
+        let top = self.top();
+        let gap = self.sim.tunables().ball_radius + 0.005;
+        self.contacts.retain(|(id, s)| {
+            self.sim.ball(*id).is_some_and(|b| match s {
+                None => top - b.pos.y <= gap,
+                Some(i) => self
+                    .extras
+                    .bumpers
+                    .get(*i as usize)
+                    .is_some_and(|rock| rock.pos.distance(b.pos) <= gap + rock.radius),
+            })
+        });
+        let a = self.sim.arcade.as_mut().unwrap();
+
+        a.roofs.clear();
+        a.impacts.clear();
+        let fe = self.sim.arcade_step(first, fraction);
         self.elapsed += dt;
         Some(fe)
     }
@@ -481,22 +599,75 @@ impl Core {
     fn portal_sunk(&mut self, portal: u8, ball: BallId, speed: f32) {
         self.ages.retain(|(b, _)| *b != ball);
         self.disarm(ball);
-        // Out at a gentle speed whatever went in, so a pair is readable: between the drop
-        // speed and a quarter above it.
-        let base = self.sim.tunables().respawn_speed;
-        let speed = speed.clamp(base, base * 1.25).min(SAFE_MAX_SPEED);
-        self.pending.push(Pending {
-            portal,
-            left: PORTAL_DELAY,
-            speed,
-        });
+        let angle = self.rng.gen_range(0.0..std::f32::consts::TAU);
+        let vel = Vec2::from_angle(angle) * speed.max(self.sim.tunables().min_ball_speed);
+        self.waiting.push_back((portal, ball, vel));
+        if self.waiting.len() == 1 {
+            self.reserve_next();
+        }
         self.refresh_pending_view();
+    }
+
+    fn reserved(&self) -> impl Iterator<Item = Flight> + '_ {
+        self.pending.iter().map(|p| Flight::new(p.pos, p.vel))
+            .chain(self.launches.iter().map(|(_, f)| *f))
+    }
+
+    fn route_clear(&self, path: Flight, margin: f32) -> bool {
+        let radius = self.sim.tunables().ball_radius;
+        self.extras.bumpers.iter().all(|b| path.distance(b.pos) > margin.max(b.radius + radius))
+            && self.extras.portals.iter().all(|p| path.distance(p.pos) > margin.max(p.radius + radius))
+            && self.extras.wells.iter().all(|w| path.distance(w.pos) > margin)
+            && self.sim.balls().iter().all(|b| path.distance(b.pos) > margin.max(2.0 * radius))
+    }
+
+    fn reserve_next(&mut self) {
+        let Some(&(portal, id, vel)) = self.waiting.front() else { return };
+        let arrow = vel * 0.09;
+        let x0 = 0.10 + (-arrow.x).clamp(0.0, 0.60);
+        let x1 = 0.90 - arrow.x.clamp(0.0, 0.60);
+        let y1 = 1.88 - arrow.y.clamp(0.0, 0.60);
+        let mut best = None;
+        let mut margin = EXIT_MARGIN;
+        for _ in 0..128 {
+            let pos = Vec2::new(self.rng.gen_range(x0..x1), self.rng.gen_range(1.03..y1));
+            let path = Flight::new(pos, vel);
+            let end = pos + path.delta;
+            let r = self.sim.tunables().ball_radius;
+            if end.x < r || end.x > 1.0 - r || end.y > self.top() - r
+                || !self.reserved().all(|other| path.separated(other))
+                || !self.route_clear(path, margin) {
+                continue;
+            }
+            best = Some(pos);
+            if self.route_clear(path, 0.20) {
+                break;
+            }
+            // Prefer more room when several tight spots are usable.
+            margin = self.extras.bumpers.iter().map(|b| b.pos)
+                .chain(self.extras.portals.iter().map(|p| p.pos))
+                .chain(self.extras.wells.iter().map(|w| w.pos))
+                .chain(self.sim.balls().iter().map(|b| b.pos))
+                .map(|q| path.distance(q)).fold(0.20, f32::min);
+        }
+        let pos = best.unwrap_or(EXIT_PAD);
+        let path = Flight::new(pos, vel);
+        if !self.route_clear(path, EXIT_MARGIN) || !self.reserved().all(|other| path.separated(other)) {
+            return;
+        }
+        self.waiting.pop_front();
+        self.pending.push(Pending { portal, id, left: PORTAL_DELAY, pos, vel });
+    }
+
+    fn in_transit(&self) -> usize {
+        self.pending.len() + self.waiting.len()
     }
 
     fn refresh_pending_view(&mut self) {
         self.pending_view.clear();
         self.pending_view
             .extend(self.pending.iter().map(|p| (p.portal, p.left)));
+        self.pending_view.extend(self.waiting.iter().map(|(portal, _, _)| (*portal, PORTAL_DELAY)));
     }
 
     pub fn pending_portals(&self) -> &[(u8, f32)] {
@@ -517,6 +688,12 @@ impl Core {
             .filter(|b| b.is_held())
             .map(|b| b.id)
             .collect();
+        self.sim
+            .arcade
+            .as_mut()
+            .unwrap()
+            .outbound
+            .retain(|id| self.ages.iter().any(|(b, _)| b == id));
         let mut stalled = Vec::new();
         for (id, age) in &mut self.ages {
             if held.contains(id) {
@@ -538,50 +715,43 @@ impl Core {
             // `drop_at` pushed Spawned; a redrop is announced as its own event too.
             self.events.push(ArcadeEvent::Redropped { id: new });
         }
+        // Keep later placements clear until the ball has flown out of its reservation.
+        let sim = &self.sim;
+        self.launches.retain(|(id, f)| sim.ball(*id).is_some_and(|b| b.pos.distance(f.start) < EXIT_RUN));
         // Portals.
         if !self.pending.is_empty() {
             let mut i = 0;
             while i < self.pending.len() {
                 self.pending[i].left = (self.pending[i].left - dt).max(0.0);
-                // A full field keeps the portal waiting rather than losing the ball.
-                if self.pending[i].left <= 0.0 && self.balls_in_play() < MAX_BALLS {
-                    let Pending { portal, speed, .. } = self.pending.remove(i);
-                    self.emit(portal, speed);
+                // A passing ball can cross the warning. Hold the locked exit until clear.
+                let path = Flight::new(self.pending[i].pos, self.pending[i].vel);
+                if self.pending[i].left <= 0.0 && self.route_clear(path, EXIT_MARGIN) {
+                    let Pending {
+                        portal,
+                        id,
+                        pos,
+                        vel,
+                        ..
+                    } = self.pending.remove(i);
+                    self.launches.push((id, path));
+                    self.sim.spawn_ball_at(id, pos, vel, None);
+                    self.sim.arcade.as_mut().unwrap().outbound.push(id);
+                    self.ages.push((id, 0.0));
+                    self.events.push(ArcadeEvent::PortalOut {
+                        portal,
+                        pos,
+                        balls: 1,
+                    });
                 } else {
                     i += 1;
                 }
             }
             self.refresh_pending_view();
         }
-    }
-
-    /// Two balls out of `portal` at `speed`, 30 degrees either side of straight down
-    /// (one if that would pass [`MAX_BALLS`]).
-    fn emit(&mut self, portal: u8, speed: f32) {
-        let room = MAX_BALLS.saturating_sub(self.balls_in_play());
-        let n = room.min(2);
-        let a = PORTAL_ANGLE_DEG.to_radians();
-        let mut out = 0u8;
-        for k in 0..n {
-            let ang = if k == 0 { -a } else { a };
-            let vel = Vec2::new(ang.sin(), -ang.cos()) * speed;
-            let id = self.next_id;
-            self.next_id += 1;
-            if self.sim.spawn_from_portal(id, portal, vel) {
-                self.ages.push((id, 0.0));
-                out += 1;
-            }
-        }
-        if out > 0 {
-            self.events
-                .push(ArcadeEvent::PortalOut { portal, balls: out });
-        }
-    }
-
-    /// Nothing left to play with (no ball, none coming): drop one.
-    fn keep_fed(&mut self) {
-        if self.first_drop <= 0.0 && self.sim.balls().is_empty() && self.pending.is_empty() {
-            self.drop_ball();
+        if !self.waiting.is_empty() {
+            // No timer is consumed until a complete warning can be shown.
+            self.reserve_next();
+            self.refresh_pending_view();
         }
     }
 
@@ -606,6 +776,17 @@ impl Core {
         others: &[Vec2],
         ceiling: f32,
     ) -> Option<Vec2> {
+        self.place_where(xr, yr, others, ceiling, |_| true)
+    }
+
+    fn place_where(
+        &mut self,
+        xr: (f32, f32),
+        yr: (f32, f32),
+        others: &[Vec2],
+        ceiling: f32,
+        allowed: impl Fn(Vec2) -> bool,
+    ) -> Option<Vec2> {
         if xr.0 > xr.1 || yr.0 > yr.1 {
             return None;
         }
@@ -614,7 +795,10 @@ impl Core {
                 self.rng.gen_range(xr.0..=xr.1),
                 self.rng.gen_range(yr.0..=yr.1),
             );
-            if (p.x - 0.5).abs() < 0.10 && p.y > ceiling - 0.3 {
+            if !allowed(p) || ((p.x - 0.5).abs() < 0.10 && p.y > ceiling - 0.3) {
+                continue;
+            }
+            if self.reserved().any(|f| f.start.distance(p) < 0.24 || f.distance(p) <= EXIT_MARGIN) {
                 continue;
             }
             if others.iter().any(|o| o.distance(p) < 0.22) {
@@ -644,18 +828,63 @@ pub(crate) trait Rules {
 
 /// One step of any game.
 pub(crate) fn drive<G: Rules>(g: &mut G, dt: f32) {
-    let Some(fe) = g.core().begin(dt) else {
+    g.core().events.clear();
+    if !dt.is_finite() || g.core().finished {
+        return;
+    }
+    g.core().accumulator += dt.max(0.0) as f64;
+    let frame = g.core().accumulator;
+    let mut first = true;
+    while !g.core().finished {
+        let h = g.core().sim.tunables().sim_step as f64;
+        if !h.is_finite() || h <= 0.0 || g.core().accumulator + h * 1e-5 < h {
+            break;
+        }
+        g.core().accumulator = (g.core().accumulator - h).max(0.0);
+        let remaining = g.core().accumulator;
+        let fraction = if remaining < h {
+            1.0
+        } else {
+            ((frame - remaining) / frame) as f32
+        };
+        advance(g, h as f32, first, fraction);
+        first = false;
+    }
+}
+fn advance<G: Rules>(g: &mut G, dt: f32, first: bool, fraction: f32) {
+    let mut lost = false;
+    let mut collapsed = vec![];
+    let Some(fe) = g.core().begin(dt, first, fraction) else {
         return;
     };
     for ev in fe {
-        g.core().events.push(ArcadeEvent::Field(ev.clone()));
+        if let FieldEvent::WallBounce { id, .. }
+        | FieldEvent::BandBounce { id, .. }
+        | FieldEvent::StaticBumperHit { id, .. }
+        | FieldEvent::Caught { id, .. }
+        | FieldEvent::GoalConceded { id, .. }
+        | FieldEvent::PortalSunk { ball: id, .. } = ev
+        {
+            g.core()
+                .sim
+                .arcade
+                .as_mut()
+                .unwrap()
+                .outbound
+                .retain(|b| *b != id);
+        }
+        // Shatter rebuilds the bumper array before rendering. Its Popped
+        // event carries the immutable hit position instead of a stale index.
+        if G::KIND != ArcadeKind::Pegs || !matches!(ev, FieldEvent::StaticBumperHit { .. }) {
+            g.core().events.push(ArcadeEvent::Field(ev.clone()));
+        }
         match ev {
             FieldEvent::BandBounce { id, .. } | FieldEvent::Fired { id, .. } => {
                 g.core().returned(id);
                 g.on_return(id);
             }
             FieldEvent::WallBounce { id, pos } => {
-                g.core().wall_hit(id, pos);
+                g.core().wall_hit(G::KIND, id, pos);
                 g.on_field(&ev);
             }
             FieldEvent::Caught { id, .. } => g.core().touch(id),
@@ -663,17 +892,44 @@ pub(crate) fn drive<G: Rules>(g: &mut G, dt: f32) {
                 portal,
                 ball,
                 speed,
-            } => g.core().portal_sunk(portal, ball, speed),
-            FieldEvent::GoalConceded { .. } => {
-                g.core().over();
-                return;
+            } => {
+                let pos = g.core().extras.portals[portal as usize].pos;
+                g.core().events.push(ArcadeEvent::Collapsed { pos });
+                g.on_field(&ev);
+                g.core().portal_sunk(portal, ball, speed);
+                collapsed.push(portal);
+            }
+            FieldEvent::Split { parent, child, .. } => {
+                let floor = g.core().floor;
+                for id in [parent, child] {
+                    g.core().raise_speed(id, floor);
+                }
+                g.core().touch(parent);
+                g.core().disarm(parent);
+                g.core().ages.push((child, 0.0));
+                g.on_field(&ev);
+            }
+            FieldEvent::GoalConceded { id, .. } => {
+                lost = true;
+                g.core().ages.retain(|(b, _)| *b != id);
+                g.core().disarm(id);
             }
             _ => g.on_field(&ev),
         }
     }
+    collapsed.sort_unstable();
+    for i in collapsed.into_iter().rev() {
+        g.core().extras.portals.remove(i as usize);
+        g.core().apply();
+    }
     g.core().after(dt);
-    g.core().keep_fed();
     g.tick(dt);
+    if lost
+        && (G::KIND == ArcadeKind::Juggler
+            || (g.core().balls_in_play() == 0 && g.core().in_transit() == 0))
+    {
+        g.core().over();
+    }
 }
 
 /// `impl Arcade for $game` from its `Rules` impl; extra methods go in the braces.
@@ -698,6 +954,10 @@ macro_rules! arcade_impl {
             fn set_grip(&mut self, grip: $crate::sim::Grip) {
                 self.core.sim.set_grip(grip);
             }
+            fn warnings(&self)->Vec<(glam::Vec2,glam::Vec2,f32)> {
+                self.core.pending.iter().map(|p|(p.pos,p.vel,p.left)).collect()
+            }
+            fn multiplier(&self)->f32 {self.core.scale}
             fn score(&self) -> u32 {
                 self.core.score
             }
@@ -768,15 +1028,17 @@ mod tests {
     }
 
     #[test]
-    fn wall_points_follow_the_speed_squared() {
+    fn wall_points_follow_the_linear_scale() {
         for (speed, want) in [
             (0.8, 1),
-            (1.2, 2),
-            (1.6, 4),
-            (2.0, 6),
-            (2.26, 8),
-            (2.53, 10),
-            (2.6, 10),
+            (1.2, 1),
+            (1.6, 2),
+            (2.0, 3),
+            (2.6, 5),
+            (3.2, 6),
+            (4.0, 8),
+            (4.4, 9),
+            (4.799, 10),
             (0.1, 1),
             (9.0, WALL_POINTS_MAX),
         ] {
@@ -795,22 +1057,22 @@ mod tests {
         g.core.armed.push(7);
         let got = run(&mut g, 0.6);
         assert_eq!(got.len(), 1, "{got:?}");
-        assert_eq!(got[0].0, 6, "2.0 is worth 6: {got:?}");
+        assert_eq!(got[0].0, 3, "2.0 is worth 3: {got:?}");
         assert!((got[0].1 - 2.0).abs() < 0.05, "{got:?}");
-        assert_eq!(g.core.score, 6);
+        assert_eq!(g.core.score, 3);
         assert!(!g.core.armed.contains(&7));
         // Back up to the roof with no band in between: nothing.
         g.core.sim.set_ball_velocity(7, Vec2::new(0.0, 2.0));
         let again = run(&mut g, 1.2);
         assert!(again.is_empty(), "{again:?}");
-        assert_eq!(g.core.score, 6);
+        assert_eq!(g.core.score, 3);
         // A return arms it again.
         g.core.returned(7);
         assert_eq!(g.core.returns, 1);
-        assert_eq!(g.core.score, 6, "a return itself scores nothing");
+        assert_eq!(g.core.score, 3, "a return itself scores nothing");
         g.core.sim.set_ball_velocity(7, Vec2::new(0.0, 1.2));
         let third = run(&mut g, 1.5);
-        assert_eq!(third.iter().map(|s| s.0).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(third.iter().map(|s| s.0).collect::<Vec<_>>(), vec![1]);
     }
 
     #[test]
@@ -851,7 +1113,7 @@ mod tests {
         c.portal_sunk(0, 9, 1.4);
         assert!(c.armed.is_empty());
         c.after(PORTAL_DELAY + 0.01);
-        assert_eq!(c.sim.balls().len(), 2);
+        assert_eq!(c.sim.balls().len(), 1);
         assert!(c.armed.is_empty());
     }
 
@@ -886,7 +1148,99 @@ mod tests {
     }
 
     #[test]
-    fn a_sunk_ball_comes_out_as_two_after_two_seconds() {
+    fn exhausted_search_waits_in_order_then_gives_each_ball_its_full_warning() {
+        let mut c = core();
+        // Even the former y=1.04 fallback is covered by the row at y=1.10.
+        for x in 1..=9 {
+            for y in 11..=19 {
+                let p = Vec2::new(x as f32 / 10.0, y as f32 / 10.0);
+                c.extras.bumpers.push(crate::statics::StaticBumper::still(p, 0.05));
+            }
+        }
+        c.portal_sunk(0, 71, 1.4);
+        c.portal_sunk(1, 72, 1.8);
+        let velocities: Vec<_> = c.waiting.iter().map(|p| p.2).collect();
+        c.after(PORTAL_DELAY * 2.0);
+        assert!(c.pending.is_empty() && c.sim.balls().is_empty());
+        assert_eq!(c.pending_portals(), &[(0, PORTAL_DELAY), (1, PORTAL_DELAY)]);
+        // A real Pile-up board keeps this disc free, regardless of fixture count.
+        c.extras.bumpers.retain(|b| b.pos.distance(EXIT_PAD) > EXIT_RUN + EXIT_MARGIN);
+        c.after(0.01);
+        assert_eq!(c.pending[0].id, 71);
+        assert_eq!(c.pending[0].left, PORTAL_DELAY);
+        assert_eq!(c.pending[0].vel, velocities[0]);
+        let mut announced = [None, None];
+        let mut returned = [false, false];
+        for step in 0..=500 {
+            for p in &c.pending {
+                let i = (p.id - 71) as usize;
+                let locked = (p.pos, p.vel);
+                if let Some((_, original)) = announced[i] {
+                    assert_eq!(locked, original);
+                } else {
+                    assert_eq!(p.left, PORTAL_DELAY);
+                    assert_eq!(p.vel, velocities[i]);
+                    assert!(c.route_clear(Flight::new(p.pos, p.vel), EXIT_MARGIN));
+                    announced[i] = Some((step, locked));
+                }
+            }
+            for (i, id) in [71, 72].into_iter().enumerate() {
+                if let Some(b) = c.sim.ball(id) {
+                    let (start, locked) = announced[i].expect("missing preview");
+                    assert!(step - start >= 200);
+                    assert_eq!((b.pos, b.vel), locked);
+                    assert!(!returned[i]);
+                    returned[i] = true;
+                    c.sim.remove_ball(id);
+                }
+            }
+            if returned == [true, true] { break; }
+            c.after(0.01);
+        }
+        assert_eq!(returned, [true, true]);
+        assert!(c.pending_portals().is_empty());
+        assert_eq!(c.events.iter().filter(|e| matches!(e, ArcadeEvent::PortalOut { balls: 1, .. })).count(), 2);
+    }
+
+    #[test]
+    fn locked_flight_survives_crossing_ball_and_blocks_later_fixtures() {
+        let mut c = core();
+        c.portal_sunk(0, 9, 1.4);
+        let (pos, vel) = (c.pending[0].pos, c.pending[0].vel);
+        let flight = Flight::new(pos, vel);
+        let ahead = pos + flight.delta;
+        // Greater than a ball diameter from the mouth, on the launch path.
+        c.sim.spawn_ball_at(12, ahead, Vec2::X, None);
+        c.after(PORTAL_DELAY + 0.01);
+        assert_eq!((c.pending[0].pos, c.pending[0].vel, c.pending[0].left), (pos, vel, 0.0));
+        assert!(c.sim.ball(9).is_none());
+        c.sim.remove_ball(12);
+        // Even a fixture beyond the old 0.24 centre exclusion can hit the path.
+        let edge = pos + vel.normalize() * 0.245;
+        assert!(c.place_in((edge.x, edge.x), (edge.y, edge.y), &[], 3.0).is_none());
+        c.after(0.01);
+        assert_eq!((c.sim.ball(9).unwrap().pos, c.sim.ball(9).unwrap().vel), (pos, vel));
+        assert!(c.place_in((edge.x, edge.x), (edge.y, edge.y), &[], 3.0).is_none());
+        assert!(c.pending_portals().is_empty());
+        assert_eq!(c.sim.balls().len(), 1);
+    }
+
+    #[test]
+    fn concurrent_warnings_have_disjoint_paths() {
+        let mut c = core();
+        for id in 1..=8 {
+            c.portal_sunk(0, id, 2.0);
+        }
+        assert!(c.pending.len() >= 2);
+        assert_eq!(c.pending_portals().len(), 8);
+        let paths: Vec<_> = c.reserved().collect();
+        for (i, path) in paths.iter().enumerate() {
+            assert!(paths[i + 1..].iter().all(|other| path.separated(*other)));
+        }
+    }
+
+    #[test]
+    fn a_sunk_ball_returns_once_after_two_seconds() {
         let mut c = core();
         c.extras.portals.push(Portal::new(Vec2::new(0.3, 1.2)));
         c.apply();
@@ -897,25 +1251,22 @@ mod tests {
         assert!((c.pending_portals()[0].1 - 0.5).abs() < 1e-5);
         c.after(0.6);
         assert!(c.pending_portals().is_empty());
-        assert_eq!(c.sim.balls().len(), 2);
-        assert!(c.events.contains(&ArcadeEvent::PortalOut {
-            portal: 0,
-            balls: 2
-        }));
-        let mut xs = Vec::new();
-        for b in c.sim.balls() {
-            assert_eq!(b.pos, Vec2::new(0.3, 1.2));
-            // Sunk at 1.4, out at the gentle cap: 1.25 x the drop speed (0.8).
-            assert!((b.vel.length() - 1.0).abs() < 1e-4, "{:?}", b.vel);
-            let deg = b.vel.x.atan2(-b.vel.y).to_degrees();
-            assert!((deg.abs() - 30.0).abs() < 0.1, "heading {deg}");
-            xs.push(b.vel.x);
-        }
-        assert!(xs[0] * xs[1] < 0.0, "one either side");
+        assert_eq!(c.sim.balls().len(), 1);
+        assert!(c.events.iter().any(|e| matches!(
+            e,
+            ArcadeEvent::PortalOut {
+                portal: 0,
+                balls: 1,
+                ..
+            }
+        )));
+        let b = c.sim.ball(9).unwrap();
+        assert!(b.pos.y > 1.0);
+        assert!((b.vel.length() - 1.4).abs() < 1e-4);
     }
 
     #[test]
-    fn a_portal_never_passes_the_ball_cap_and_comes_out_at_least_at_drop_speed() {
+    fn a_portal_keeps_the_population_and_respects_minimum_speed() {
         let mut c = core();
         c.extras.portals.push(Portal::new(Vec2::new(0.3, 1.2)));
         c.apply();
@@ -929,21 +1280,149 @@ mod tests {
         }
         c.portal_sunk(0, 9, 0.1);
         c.after(PORTAL_DELAY + 0.01);
-        assert_eq!(c.sim.balls().len(), MAX_BALLS);
-        assert!(c.events.contains(&ArcadeEvent::PortalOut {
-            portal: 0,
-            balls: 1
-        }));
+        assert_eq!(c.sim.balls().len(), 4);
+        assert!(c.events.iter().any(|e| matches!(
+            e,
+            ArcadeEvent::PortalOut {
+                portal: 0,
+                balls: 1,
+                ..
+            }
+        )));
         let b = c.sim.balls().last().unwrap();
         assert!(b.vel.length() >= c.sim.tunables().respawn_speed - 1e-4);
-        // Nothing lost when the field is full: it waits.
+        // A fifth ball can also return without a four-ball cap.
         c.portal_sunk(0, 99, 1.0);
         c.after(PORTAL_DELAY + 0.5);
-        assert_eq!(c.sim.balls().len(), MAX_BALLS);
-        assert_eq!(c.pending_portals(), &[(0, 0.0)]);
-        c.sim.remove_ball(10);
-        c.after(0.01);
-        assert!(c.pending_portals().is_empty());
-        assert_eq!(c.sim.balls().len(), MAX_BALLS);
+        assert!(c.pending.is_empty());
+        assert_eq!(c.sim.balls().len(), 5);
+    }
+
+    #[test]
+    fn split_does_not_return_score_or_fuse() {
+        let mut g = plain();
+        let y = 0.3 - g.core.sim.tunables().band_lift;
+        g.core
+            .sim
+            .set_touches(&[Vec2::new(0.4, y), Vec2::new(0.6, y)]);
+        drive(&mut g, 0.5);
+        g.core
+            .sim
+            .spawn_ball_at(7, Vec2::new(0.5, 0.5), -Vec2::Y * 0.9, None);
+        drive(&mut g, 0.4);
+        assert_eq!(g.core.sim.balls().len(), 2);
+        assert_eq!((g.core.returns, g.core.score), (0, 0));
+        let a = g.core.sim.balls()[0].clone();
+        let b = g.core.sim.balls()[1].clone();
+        for (id, x, dir) in [(a.id, 0.47, 1.0), (b.id, 0.53, -1.0)] {
+            g.core.sim.spawn_ball_at_family(
+                id,
+                a.family,
+                Vec2::new(x, 1.0),
+                Vec2::new(dir, 0.3),
+                false,
+                None,
+            );
+        }
+        drive(&mut g, 0.02);
+        assert_eq!(g.core.sim.balls().len(), 2);
+    }
+
+    #[test]
+    fn loss_and_two_portal_entries_resolve_together() {
+        let mut g = plain();
+        for (id, x) in [(1, 0.25), (2, 0.75)] {
+            let p = Vec2::new(x, 1.35);
+            g.core.extras.portals.push(Portal::new(p));
+            g.core.sim.spawn_ball_at(id, p, Vec2::Y * 2.0, None);
+        }
+        g.core.apply();
+        g.core
+            .sim
+            .spawn_ball_at(3, Vec2::new(0.5, 0.001), -Vec2::Y, None);
+        drive(&mut g, 1.0 / 120.0);
+        assert!(!g.core.finished);
+        assert!(g.core.extras.portals.is_empty());
+        assert_eq!(g.core.pending.len(), 2);
+        assert!(g.core.sim.balls().is_empty());
+        let locked: Vec<_> = g
+            .core
+            .pending
+            .iter()
+            .map(|p| (p.id, p.pos, p.vel))
+            .collect();
+        drive(&mut g, 1.0);
+        for (p, expected) in g.core.pending.iter().zip(&locked) {
+            assert_eq!((p.id, p.pos, p.vel), *expected);
+            assert!(p.pos.y >= 1.0 && p.pos.y < 2.0);
+        }
+        drive(&mut g, 1.01);
+        assert_eq!(g.core.sim.balls().len(), 2);
+        for (id, _, v) in locked {
+            assert!((g.core.sim.ball(id).unwrap().vel - v).length() < 0.001);
+        }
+    }
+
+    #[test]
+    fn simultaneous_entries_at_one_entrance_only_take_one_ball() {
+        let mut g = plain();
+        let p = Vec2::new(0.3, 1.4);
+        g.core.extras.portals.push(Portal::new(p));
+        g.core.apply();
+        for id in [1, 2] {
+            g.core.sim.spawn_ball_at(id, p, Vec2::Y, None);
+        }
+        drive(&mut g, 0.01);
+        assert_eq!(g.core.sim.balls().len(), 1);
+        assert_eq!(g.core.pending.len(), 1);
+        assert!(g.core.extras.portals.is_empty());
+    }
+
+    #[test]
+    fn a_held_ball_survives_another_balls_concession() {
+        let mut g = plain();
+        g.core
+            .sim
+            .set_touches(&[Vec2::new(0.27, 0.25), Vec2::new(0.73, 0.25)]);
+        drive(&mut g, 0.1);
+        g.core
+            .sim
+            .spawn_ball_at(12, Vec2::new(0.5, 0.5), -Vec2::Y, None);
+        drive(&mut g, 0.25);
+        assert!(g.core.sim.ball(12).unwrap().is_held());
+        g.core
+            .sim
+            .spawn_ball_at(13, Vec2::new(0.9, 0.001), -Vec2::Y, None);
+        drive(&mut g, 0.02);
+        assert!(!g.core.finished);
+        assert!(g.core.sim.ball(12).unwrap().is_held());
+        assert!(g.core.sim.ball(13).is_none());
+    }
+
+    #[test]
+    fn full_circle_exit_directions_have_no_vertical_clamp() {
+        let mut quadrants = [0usize; 4];
+        let mut horizontal = false;
+        for seed in 0..256 {
+            let mut c = Core::new(seed, 2, Tunables::default());
+            c.first_drop = 0.0;
+            c.portal_sunk(0, 8, 4.8);
+            let v = c.pending[0].vel;
+            let p = c.pending[0].pos;
+            assert!(p.y > 1.0 && p.y < 2.0);
+            quadrants[usize::from(v.x >= 0.0) + 2 * usize::from(v.y >= 0.0)] += 1;
+            horizontal |= v.y.abs() < 0.08;
+            c.after(PORTAL_DELAY);
+            let mut g = Plain { core: c };
+            drive(&mut g, 1.0 / 120.0);
+            let b = g.core.sim.ball(8).unwrap();
+            assert!((b.vel - v).length() < 0.0001);
+            assert!((b.pos - p - v / 120.0).length() < 0.0001);
+        }
+        assert!(horizontal);
+        assert!(
+            quadrants.iter().all(|n| (35..95).contains(n)),
+            "{quadrants:?}"
+        );
     }
 }

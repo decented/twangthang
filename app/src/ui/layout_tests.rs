@@ -882,6 +882,10 @@ fn home_more_games_and_the_games_screen_fit_320_360_and_412_dp() {
             let find = |label: &str| r.boxed.iter().rev().find(|b| b.0 == label).unwrap_or_else(|| panic!("{at}: no {label:?} button")).1;
             let (settings, howto, games) = (find("Settings"), find("How to play"), find("More games"));
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+            let expected = format!("Alpha · {}", crate::util::version_label());
+            let footer = r.texts.iter().find(|t| t.s == expected).unwrap_or_else(|| panic!("{at}: missing {expected:?}"));
+            assert!(screen.contains_rect(footer.rect) && footer.visible == footer.rect, "{at}: clipped Alpha build label");
+            assert!(footer.rect.min.y >= howto.max.y.max(games.max.y), "{at}: Alpha build label overlaps menu links");
             for (name, b) in [("Settings", settings), ("How to play", howto), ("More games", games)] {
                 assert!(screen.contains_rect(b), "{at}: {name} {b:?} is not whole on screen");
                 assert!(b.height() >= 40.0, "{at}: {name} {b:?} is too short to tap");
@@ -893,6 +897,7 @@ fn home_more_games_and_the_games_screen_fit_320_360_and_412_dp() {
                 let pill = find("Update to v0.2.0");
                 assert!(screen.contains_rect(pill), "{at}: the update pill {pill:?} is not whole on screen");
                 assert!(pill.min.y >= howto.max.y && pill.min.y >= games.max.y, "{at}: the pill {pill:?} sits under the small row");
+                assert!(footer.rect.min.y >= pill.max.y, "{at}: Alpha build label overlaps update pill");
             }
         }
         for scene in [ShotScene::MoreGames, ShotScene::MoreGamesDemo] {
@@ -967,7 +972,7 @@ fn the_build_label_fits_one_line_at_320_dp() {
     let p = ctx.layer_painter(egui::LayerId::background());
     let width = |s: String, font: egui::FontId| p.layout_no_wrap(s, font, egui::Color32::WHITE).size().x;
     let w = 320.0;
-    let home = width(worst.clone(), super::theme::body(11.0));
+    let home = width(format!("Alpha · {worst}"), super::theme::body(12.0));
     assert!(home <= w - 32.0, "Home: {home}");
     let footer = width(format!("Twang Thang {worst}"), super::theme::body(12.0));
     assert!(footer <= w - 32.0, "Settings footer: {footer}");

@@ -1,180 +1,225 @@
-//! Pegs: pop every peg, clear the board.
-//!
-//! A board of [`START_PEGS`] pegs (static bumpers of radius [`PEG_RADIUS`]) in one of
-//! four patterns (rows, diamond, arc, zig-zag), y in 1.05..1.85. A ball hitting a peg
-//! pops it for [`wall_points`](super::wall_points) of the ball's speed, armed or not.
-//! Clearing the board scores +10 and puts up a new one with 2 more pegs (up to
-//! [`MAX_PEGS`]) in the next pattern. The back-wall rule applies as in every game.
-
+//! Shatter uses the former Pegs menu slot. Every wave has a deterministic layout.
 use super::{arcade_impl, ArcadeEvent, Core, Rules};
 use crate::sim::FieldEvent;
 use crate::statics::StaticBumper;
 use crate::tunables::Tunables;
 use glam::Vec2;
-use rand::Rng;
-use std::f32::consts::PI;
+use std::f32::consts::TAU;
 
-/// Pegs on the first board.
-pub const START_PEGS: usize = 12;
-/// Most pegs on a board.
-pub const MAX_PEGS: usize = 20;
-/// Radius of a peg.
-pub const PEG_RADIUS: f32 = 0.035;
-/// Bonus for clearing a board.
-pub const CLEAR_BONUS: u32 = 10;
-/// Number of patterns.
-pub const PATTERNS: usize = 4;
+const CLEAR_BONUS: u32 = 10;
+const VANISH: Vec2 = Vec2::new(0.5, 1.5);
 
-/// The Pegs game.
-pub struct Pegs {
-    core: Core,
-    /// Each peg of the board: its place, `None` once popped.
-    pegs: Vec<Option<Vec2>>,
-    /// For each bumper in the sim, which peg it is.
-    slots: Vec<usize>,
-    pattern: usize,
-    count: usize,
-    dirty: bool,
-    /// Where the last peg was and how fast the ball hit it.
-    last_pop: (Vec2, f32),
+struct Rock {
+    centre: Vec2,
+    radius: f32,
+    orbit: Option<(Vec2, f32)>,
+    active: bool,
+    broken: bool,
 }
 
-impl Pegs {
-    /// A new game with default tunables.
-    pub fn new(seed: u64) -> Pegs {
-        Pegs::with_tunables(seed, Tunables::default())
-    }
-
-    /// A new game with explicit tunables.
-    pub fn with_tunables(seed: u64, tunables: Tunables) -> Pegs {
-        let mut core = Core::new(seed, 5, tunables);
-        let pattern = core.rng.gen_range(0..PATTERNS);
-        let mut g = Pegs {
-            core,
-            pegs: Vec::new(),
-            slots: Vec::new(),
-            pattern,
-            count: START_PEGS,
-            dirty: false,
-            last_pop: (Vec2::new(0.5, 1.4), 0.0),
+impl Rock {
+    fn at(&self, wave: u32, elapsed: f32) -> Vec2 {
+        let period = match wave {
+            1..=30 => 12.0,
+            31..=40 => 10.0,
+            _ => 8.0,
         };
-        g.new_board();
-        g
-    }
-
-    /// Pegs still standing.
-    pub fn pegs_left(&self) -> usize {
-        self.pegs.iter().flatten().count()
-    }
-
-    /// Which pattern the current board uses (0 rows, 1 diamond, 2 arc, 3 zig-zag).
-    pub fn pattern(&self) -> usize {
-        self.pattern
-    }
-
-    fn new_board(&mut self) {
-        self.pegs = pattern_points(self.pattern, self.count)
-            .into_iter()
-            .map(Some)
-            .collect();
-        self.sync();
-    }
-
-    /// Rebuild the sim's bumpers from the pegs left.
-    fn sync(&mut self) {
-        self.slots.clear();
-        self.core.extras.bumpers.clear();
-        for (i, p) in self.pegs.iter().enumerate() {
-            if let Some(pos) = p {
-                self.slots.push(i);
-                self.core
-                    .extras
-                    .bumpers
-                    .push(StaticBumper::still(*pos, PEG_RADIUS));
-            }
-        }
-        self.core.apply();
-        self.dirty = false;
+        let angle = elapsed * TAU / period;
+        let offset = match self.orbit {
+            Some((axes, phase)) => axes * Vec2::from_angle(angle + phase),
+            None if wave > 20 => Vec2::new(0.03 * angle.sin(), 0.0),
+            None => Vec2::ZERO,
+        };
+        self.centre + offset
     }
 }
 
-/// `n` peg positions in a pattern, all inside x 0.15..0.85, y 1.05..1.85, none in the
-/// drop column near the top.
-pub fn pattern_points(pattern: usize, n: usize) -> Vec<Vec2> {
-    let mut pts: Vec<Vec2> = Vec::with_capacity(n);
-    match pattern % PATTERNS {
-        0 => {
-            // Rows, alternate rows shifted.
-            let rows = if n <= 15 { 3 } else { 4 };
-            for r in 0..rows {
-                let c = n / rows + usize::from(r < n % rows);
-                let y = 1.10 + 0.60 * r as f32 / (rows - 1) as f32;
-                for i in 0..c {
-                    let (x0, x1) = if r % 2 == 0 {
-                        (0.20, 0.80)
-                    } else {
-                        (0.26, 0.74)
-                    };
-                    let x = if c == 1 {
-                        0.5
-                    } else {
-                        x0 + (x1 - x0) * i as f32 / (c - 1) as f32
-                    };
-                    pts.push(Vec2::new(x, y));
-                }
-            }
-        }
+fn layout(wave: u32) -> Vec<Rock> {
+    let mut rocks = vec![];
+    let mut add = |x: f32, y: f32, size: u8, orbit: Option<(Vec2, f32)>| {
+        let size = if wave > 10 {
+            size.saturating_sub(1)
+        } else {
+            size
+        };
+        rocks.push(Rock {
+            centre: Vec2::new(x, y - if wave > 10 { 0.10 } else { 0.0 }),
+            radius: 0.035 + size as f32 * 0.010,
+            orbit,
+            active: false,
+            broken: false,
+        });
+    };
+    let wall = [0.10, 0.233, 0.367, 0.50, 0.633, 0.767, 0.90];
+    match (wave - 1) % 10 + 1 {
         1 => {
-            // A diamond outline round (0.5, 1.45).
-            let (cx, cy, hw, hh) = (0.5, 1.45, 0.30, 0.33);
-            let corners = [(cx, cy + hh), (cx + hw, cy), (cx, cy - hh), (cx - hw, cy)];
-            for i in 0..n {
-                let s = i as f32 / n as f32 * 4.0;
-                let e = (s as usize).min(3);
-                let f = s - e as f32;
-                let (a, b) = (corners[e], corners[(e + 1) % 4]);
-                pts.push(Vec2::new(a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f));
+            for x in [0.2, 0.8] {
+                add(x, 1.30, 2, None);
+                add(x, 1.70, 2, None);
+                add(if x < 0.5 { 0.33 } else { 0.67 }, 1.50, 2, None);
             }
         }
         2 => {
-            // A rainbow arc (two when the board is big).
-            let outer = if n > 14 { n * 11 / 20 } else { n };
-            let arc = |pts: &mut Vec<Vec2>, k: usize, rx: f32, ry: f32| {
-                for i in 0..k {
-                    let a = (10.0 + 160.0 * (i as f32 + 0.5) / k as f32) * PI / 180.0;
-                    pts.push(Vec2::new(0.5 + rx * a.cos(), 1.05 + ry * a.sin()));
+            for y in [1.35, 1.65] {
+                for x in [0.15, 0.35, 0.65, 0.85] {
+                    add(x, y, 2, None);
                 }
-            };
-            arc(&mut pts, outer, 0.34, 0.70);
-            arc(&mut pts, n - outer, 0.20, 0.42);
+            }
+        }
+        3 => {
+            for (x, y) in [
+                (0.12, 1.25),
+                (0.20, 1.47),
+                (0.34, 1.64),
+                (0.50, 1.72),
+                (0.66, 1.64),
+                (0.80, 1.47),
+                (0.88, 1.25),
+                (0.50, 1.40),
+            ] {
+                add(x, y, 1, None);
+            }
+        }
+        4 => {
+            for x in [0.34, 0.66] {
+                for y in [1.65, 1.20] {
+                    add(x, y, 1, None);
+                }
+            }
+            for x in [0.20, 0.80] {
+                for y in [1.52, 1.33] {
+                    add(x, y, 1, None);
+                }
+            }
+            add(0.50, 1.75, 1, None);
+            add(0.50, 1.46, 1, None);
+        }
+        5 => {
+            for y in [1.15, 1.65] {
+                for x in [0.25, 0.50, 0.75] {
+                    add(x, y, 1, None);
+                }
+            }
+            for x in [0.14, 0.38, 0.62, 0.86] {
+                add(x, 1.40, 1, None);
+            }
+        }
+        6 => {
+            for x in wall {
+                add(x, 1.30, 1, None);
+            }
+            for x in [0.18, 0.34, 0.50, 0.66, 0.82] {
+                add(x, 1.60, 1, None);
+            }
+        }
+        7 => {
+            for y in [1.20, 1.52] {
+                for (i, x) in [0.12, 0.27, 0.42, 0.58, 0.73, 0.88].into_iter().enumerate() {
+                    add(x, y + 0.12 * (i % 2) as f32, 0, None);
+                }
+            }
+        }
+        8 => {
+            for y in [1.25, 1.45, 1.65] {
+                for x in [0.10, 0.25, 0.75, 0.90] {
+                    add(x, y, 0, None);
+                }
+            }
+            for phase in [0.0, TAU / 2.0] {
+                add(0.50, 1.45, 1, Some((Vec2::new(0.09, 0.20), phase)));
+            }
+        }
+        9 => {
+            for y in [1.25, 1.55] {
+                for x in wall {
+                    add(x, y, 1, None);
+                }
+            }
         }
         _ => {
-            // A zig-zag line.
-            let v = [
-                Vec2::new(0.2, 1.1),
-                Vec2::new(0.8, 1.3),
-                Vec2::new(0.2, 1.5),
-                Vec2::new(0.8, 1.7),
-            ];
-            let seg = |i: usize| v[i + 1] - v[i];
-            let total: f32 = (0..3).map(|i| seg(i).length()).sum();
-            for i in 0..n {
-                let mut d = total * i as f32 / (n.max(2) - 1) as f32;
-                let mut s = 0;
-                while s < 2 && d > seg(s).length() {
-                    d -= seg(s).length();
-                    s += 1;
-                }
-                pts.push(v[s] + seg(s) * (d / seg(s).length()).min(1.0));
+            for i in 0..12 {
+                let p = Vec2::new(0.50, 1.48) + 0.255 * Vec2::from_angle(TAU * i as f32 / 12.0);
+                add(p.x, p.y, 0, None);
+            }
+            for i in 0..4 {
+                add(
+                    0.50,
+                    1.48,
+                    1,
+                    Some((Vec2::splat(0.10), TAU * i as f32 / 4.0)),
+                );
             }
         }
     }
-    for p in &mut pts {
-        if (p.x - 0.5).abs() < 0.10 && p.y > 1.70 {
-            p.y = 1.70;
+    rocks
+}
+
+/// The Shatter trial, retaining the original Pegs entry point.
+pub struct Pegs {
+    core: Core,
+    wave: u32,
+    age: f32,
+    rocks: Vec<Rock>,
+    slots: Vec<usize>,
+    last_pop: (Vec2, f32),
+    rock_points: u32,
+}
+
+impl Pegs {
+    /// Start the opening wave with the standard field.
+    pub fn new(seed: u64) -> Self {
+        Self::with_tunables(seed, Tunables::default())
+    }
+    /// Start with the supplied physics configuration.
+    pub fn with_tunables(seed: u64, tunables: Tunables) -> Self {
+        Self {
+            core: Core::new(seed, 5, tunables),
+            wave: 1,
+            age: 0.5,
+            rocks: layout(1),
+            slots: vec![],
+            last_pop: (Vec2::ZERO, 0.0),
+            rock_points: 0,
         }
     }
-    pts
+    /// Remaining asteroids, including those still approaching.
+    pub fn pegs_left(&self) -> usize {
+        self.rocks.iter().filter(|r| !r.broken).count()
+    }
+    /// Zero-based layout index in the ten-wave cycle.
+    pub fn pattern(&self) -> usize {
+        ((self.wave - 1) % 10) as usize
+    }
+
+    fn sync(&mut self) {
+        self.core.extras.bumpers.clear();
+        self.slots.clear();
+        if self.age >= 2.0 {
+            for (i, r) in self.rocks.iter_mut().enumerate() {
+                if r.broken {
+                    continue;
+                }
+                let p = r.at(self.wave, self.age - 2.0);
+                if !r.active {
+                    // Delay only this rock if the next 150 ms of a flight crosses it.
+                    let radius = r.radius + self.core.sim.tunables().ball_radius;
+                    if self.core.sim.balls().iter().any(|b| {
+                        let t = ((p - b.pos).dot(b.vel) / b.vel.length_squared().max(1e-6))
+                            .clamp(0.0, 0.15);
+                        (b.pos + t * b.vel).distance(p) <= radius
+                    }) {
+                        continue;
+                    }
+                    r.active = true;
+                }
+                let mut rock = StaticBumper::still(p, r.radius);
+                rock.look = 1 + i as u32 + 17 * self.wave;
+                self.core.extras.bumpers.push(rock);
+                self.slots.push(i);
+            }
+        }
+        self.core.apply();
+    }
 }
 
 impl Rules for Pegs {
@@ -183,88 +228,143 @@ impl Rules for Pegs {
         &mut self.core
     }
     fn on_field(&mut self, ev: &FieldEvent) {
-        if let FieldEvent::StaticBumperHit { id, bumper } = ev {
-            let Some(&slot) = self.slots.get(*bumper as usize) else {
+        if let FieldEvent::StaticBumperHit { id, bumper } = *ev {
+            let slot = self.slots[bumper as usize];
+            if self.rocks[slot].broken {
                 return;
-            };
-            if let Some(pos) = self.pegs[slot].take() {
-                self.dirty = true;
-                self.core.events.push(ArcadeEvent::Popped { pos });
-                // The peg has already sped the ball up; the speed at the hit is before that.
-                let gain = self.core.sim.tunables().bumper_gain.max(1.0);
-                let speed = self.core.speed_of(*id) / gain;
-                let points = super::wall_points(speed);
-                self.core.score_points(points, pos, speed);
-                self.last_pop = (pos, speed);
             }
+            self.rocks[slot].broken = true;
+            let pos = self.core.extras.bumpers[bumper as usize].pos;
+            let speed = self.core.incoming(id, bumper);
+            self.core.events.push(ArcadeEvent::Popped { pos });
+            let points = super::wall_points(speed);
+            self.rock_points += points;
+            self.core.score_points(points, pos, speed);
+            self.last_pop = (pos, speed);
         }
     }
-    fn tick(&mut self, _dt: f32) {
-        if !self.dirty {
-            return;
-        }
-        if self.pegs.iter().all(Option::is_none) {
+    fn tick(&mut self, dt: f32) {
+        self.age += dt;
+        if self.pegs_left() == 0 {
             let (pos, speed) = self.last_pop;
             self.core.score_points(CLEAR_BONUS, pos, speed);
             self.core.events.push(ArcadeEvent::BoardCleared);
-            self.count = (self.count + 2).min(MAX_PEGS);
-            self.pattern = (self.pattern + 1) % PATTERNS;
-            self.new_board();
-        } else {
-            self.sync();
+            self.wave += 1;
+            self.age = 0.0;
+            self.rocks = layout(self.wave);
         }
+        self.sync();
     }
 }
 
-arcade_impl!(Pegs {});
+arcade_impl!(Pegs {
+    fn wave(&self)->u32 {self.wave}
+    fn breakdown(&self) -> Option<(u32, u32)> {
+        Some((self.rock_points, (self.wave - 1) * CLEAR_BONUS))
+    }
+    fn approaching(&self)->Vec<(Vec2,f32)>{
+        if self.age<0.5{return vec![]}
+        let u=((self.age-0.5)/1.5).min(1.0);
+        let t=0.125+0.875*u*u/(u*u+2.5*(1.0-u).powi(2));
+        self.rocks.iter().filter(|r|!r.active&&!r.broken).map(|r|{
+            (VANISH.lerp(r.at(self.wave,(self.age-2.0).max(0.0)),t),r.radius*t)
+        }).collect()
+    }
+});
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::arcade::{wall_points, Arcade};
-
-    /// Shoot a ball straight up at the first peg at `speed`; the points of the pop.
-    fn pop_at(speed: f32) -> (u32, u32) {
-        let mut g = Pegs::new(3);
-        g.core.first_drop = 100.0;
-        let peg = g.pegs.iter().flatten().next().copied().unwrap();
-        g.core.sim.spawn_ball_at(
-            5,
-            peg - Vec2::new(0.0, 0.2),
-            Vec2::new(0.0, speed),
-            None,
-        );
-        for _ in 0..90 {
-            g.step(1.0 / 120.0);
-            let pts: Vec<u32> = g
-                .events()
-                .iter()
-                .filter_map(|e| match e {
-                    ArcadeEvent::Scored { points, .. } => Some(*points),
-                    _ => None,
-                })
-                .collect();
-            if g.events().iter().any(|e| matches!(e, ArcadeEvent::Popped { .. })) {
-                // Armed or not makes no difference to a pop.
-                return (pts[0], g.score());
+    #[test]
+    fn waves_are_repeatable_and_the_opening_lane_is_clear() {
+        for (i, n) in [6, 8, 8, 10, 10, 12, 12, 14, 14, 16]
+            .into_iter()
+            .enumerate()
+        {
+            for cycle in 0..5 {
+                assert_eq!(layout(1 + i as u32 + 10 * cycle).len(), n);
             }
         }
-        panic!("no pop at {speed}");
+        let mut g = Pegs::new(1);
+        g.step(1.0);
+        assert_eq!(g.approaching().len(), 6);
+        assert!(g.sim().extras().bumpers.is_empty());
+        g.step(1.0);
+        assert_eq!(g.sim().extras().bumpers.len(), 6);
+        assert_eq!(g.score(), 0);
+    }
+    #[test]
+    fn even_a_full_drive_through_an_open_lane_pays_nothing() {
+        let mut g = Pegs::new(1);
+        g.core.first_drop = 0.0;
+        g.age = 2.0;
+        g.sync();
+        g.core
+            .sim
+            .spawn_ball_at(5, Vec2::new(0.5, 1.1), Vec2::Y * 4.8, None);
+        g.core.armed.push(5);
+        g.step(0.22);
+        assert!(g.sim().ball(5).unwrap().vel.y < 0.0);
+        assert_eq!(g.score(), 0);
+        assert_eq!(g.breakdown(), Some((0, 0)));
+        assert!(!g.core.armed.contains(&5));
     }
 
     #[test]
-    fn a_pop_is_worth_the_ball_speed_armed_or_not() {
-        let (slow, _) = pop_at(0.8);
-        let (mid, _) = pop_at(1.6);
-        let (fast, _) = pop_at(2.4);
-        assert_eq!(slow, wall_points(0.8));
-        assert_eq!(mid, wall_points(1.6));
-        assert_eq!(fast, wall_points(2.4));
-        assert!(slow < mid && mid < fast, "{slow} {mid} {fast}");
+    fn compacted_slots_never_redirect_a_break_to_the_survivor() {
+        let mut g = Pegs::new(3);
+        g.core.first_drop = 0.0;
+        g.age = 2.0;
+        g.rocks.truncate(2);
+        g.sync();
+        let first = g.core.extras.bumpers[0].pos;
+        let second = g.core.extras.bumpers[1].pos;
+        for (id, at) in [(5, first), (6, second)] {
+            g.core.sim.spawn_ball_at(id, at - Vec2::Y * 0.10, Vec2::Y * 2.4, None);
+            g.step(0.05);
+            let pops: Vec<_> = g.events().iter().filter_map(|e| match e {
+                ArcadeEvent::Popped { pos } => Some(*pos),
+                _ => None,
+            }).collect();
+            assert_eq!(pops, vec![at]);
+            assert!(!g.events().iter().any(|e| matches!(e,
+                ArcadeEvent::Field(FieldEvent::StaticBumperHit { .. }))));
+            let awards: Vec<_> = g.events().iter().filter_map(|e| match e {
+                ArcadeEvent::Scored { points, pos, .. } => Some((*points, *pos)),
+                _ => None,
+            }).collect();
+            if id == 5 {
+                assert_eq!(g.core.extras.bumpers.len(), 1);
+                assert_eq!(g.core.extras.bumpers[0].pos, second);
+                assert_eq!(awards, vec![(wall_points(2.4), first)]);
+                assert_eq!(g.wave(), 1);
+            } else {
+                assert_eq!(awards, vec![(wall_points(2.4), second), (CLEAR_BONUS, second)]);
+                assert_eq!(g.events().iter().filter(|e| matches!(e, ArcadeEvent::BoardCleared)).count(), 1);
+                assert!(g.core.extras.bumpers.is_empty());
+                assert_eq!(g.wave(), 2);
+            }
+        }
     }
 
     #[test]
-    fn clearing_the_board_is_worth_ten() {
-        assert_eq!(CLEAR_BONUS, 10);
+    fn only_one_of_two_simultaneous_hits_breaks_the_rock() {
+        let mut g = Pegs::new(3);
+        g.core.first_drop = 100.0;
+        g.age = 2.0;
+        g.rocks.truncate(1);
+        g.sync();
+        for id in [5, 6] {
+            g.core
+                .sim
+                .spawn_ball_at(id, Vec2::new(0.2, 1.20), Vec2::Y * 2.4, None);
+        }
+        g.step(0.05);
+        assert_eq!(g.score(), wall_points(2.4) + CLEAR_BONUS);
+        assert_eq!(g.breakdown(), Some((wall_points(2.4), CLEAR_BONUS)));
+        assert_eq!(g.wave(), 2);
+        assert_eq!(g.sim().balls().len(), 2);
+        assert!(g.sim().extras().bumpers.is_empty());
     }
 }
