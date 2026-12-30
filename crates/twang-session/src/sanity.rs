@@ -171,7 +171,7 @@ pub fn snapshot_ok(s: &FieldSnapshot, t: &Tunables, elapsed_ms: u64) -> bool {
         && s.band.as_ref().is_none_or(|b| {
             in_field(b.a, t, POS_MARGIN) && in_field(b.b, t, POS_MARGIN) && b.sag.is_finite() && b.sag.abs() <= t.field_h
         })
-        && s.bumpers.iter().all(|b| in_field(b.pos, t, 0.0) && b.ttl.is_finite() && b.ttl >= 0.0)
+        && s.rocks.valid(s.owner, &s.bumpers, t)
 }
 
 #[cfg(test)]
@@ -224,7 +224,7 @@ mod tests {
     fn a_snapshot_cannot_claim_a_time_far_beyond_the_match_clock() {
         use twang_core::FieldSnapshot;
         let t = Tunables::default();
-        let snap = |time_ms: u32| FieldSnapshot { owner: 1, time_ms, balls: vec![], band: None, bumpers: vec![] };
+        let snap = |time_ms: u32| FieldSnapshot { owner: 1, time_ms, balls: vec![], band: None, bumpers: vec![], rocks: Default::default() };
         assert!(snapshot_ok(&snap(0), &t, 0));
         assert!(snapshot_ok(&snap(30_000), &t, 30_000));
         assert!(snapshot_ok(&snap(34_900), &t, 30_000), "a little ahead is fine");

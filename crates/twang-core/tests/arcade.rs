@@ -25,7 +25,7 @@ struct Run {
     pops: u32,
     /// Sum of every `Scored` event's points (must equal `score`).
     scored_sum: u32,
-    /// Points from `Scored` events at a peg pop's position (the pops and the clear bonuses).
+    /// Points at direct rock contacts and explicit wave bonuses.
     peg_points: u32,
     ring_jumps: u32,
     redrops: u32,
@@ -93,11 +93,11 @@ fn run_game(mut game: Box<dyn Arcade>, seed: u64, skill: f32, active_only: bool,
         run.min_ceiling = run
             .min_ceiling
             .min(game.sim().extras().ceiling.unwrap_or(2.0));
-        let popped: Vec<Vec2> = game
+        let impacts: Vec<Vec2> = game
             .events()
             .iter()
             .filter_map(|e| match e {
-                ArcadeEvent::Popped { pos } => Some(*pos),
+                ArcadeEvent::RockHit { pos } => Some(*pos),
                 _ => None,
             })
             .collect();
@@ -105,7 +105,9 @@ fn run_game(mut game: Box<dyn Arcade>, seed: u64, skill: f32, active_only: bool,
             match e {
                 ArcadeEvent::Scored { points, pos, .. } => {
                     run.scored_sum += points;
-                    if popped.contains(pos) {
+                    let clear = kind == ArcadeKind::Pegs && *points == 10
+                        && game.events().iter().any(|e| matches!(e, ArcadeEvent::BoardCleared));
+                    if impacts.contains(pos) || clear {
                         run.peg_points += points;
                     }
                 }
@@ -154,7 +156,7 @@ fn mid_bot_scores_only_on_eligible_actions() {
             assert!(
                 match kind {
                     ArcadeKind::Juggler => r.score == 0,
-                    ArcadeKind::Pegs => r.score == r.peg_points && (r.pops == 0) == (r.score == 0),
+                    ArcadeKind::Pegs => r.score == r.peg_points && (r.pops == 0 || r.score > 0),
                     _ => r.score > 0,
                 },
                 "{}: seed {} scored {}",
@@ -237,15 +239,13 @@ fn the_other_games_do_what_their_rules_say() {
         jug.iter().all(|r| r.max_balls == 1 && r.score == 0),
         "{jug:?}"
     );
-    // Pegs: a cleared board is announced, and a clear is worth the bonus; every pop is
-    // worth at least a point (and more when the ball is fast), so at least `pops`.
+    // Shatter pays direct hits and one bonus per board. Fragments can pop for free.
     let pegs: Vec<Run> = SEEDS
         .map(|s| run_for(ArcadeKind::Pegs, s, 1.0, false, true))
         .collect();
     assert!(pegs.iter().any(|r| r.boards >= 1), "{pegs:?}");
     for r in &pegs {
-        // (a clear's bonus is announced where the last peg was, so it is counted here too)
-        assert!(r.peg_points >= r.pops + 10 * r.boards, "{r:?}");
+        assert!(r.peg_points >= 10 * r.boards, "{r:?}");
         assert_eq!(r.score, r.peg_points, "{r:?}");
     }
     // Bullseye: still, then a line from the 5th hit, then a circle from the 10th.

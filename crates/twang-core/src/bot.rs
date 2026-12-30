@@ -395,6 +395,46 @@ impl BotController {
         }
     }
 
+    /// Match-only input. Advance the normal ball plan and its RNG exactly once,
+    /// even on a frame where the player would lift both thumbs to dodge.
+    pub fn match_touches(&mut self, sim: &FieldSim, dt: f32) -> Option<[Vec2; 2]> {
+        let hands = self.update(sim, dt);
+        if self.lift_for_arrow(sim) { None } else { Some(hands) }
+    }
+
+    fn lift_for_arrow(&self, sim: &FieldSim) -> bool {
+        // No access to shard identities, velocity, power or local flights.
+        // Ignore blind impacts and prefer collecting a ball to abandoning it.
+        if !matches!(sim.band_state(), BandState::Taut | BandState::Slack)
+            || sim.shard_warnings().next().is_none()
+            || sim.balls().iter().any(|b| b.vel.y < 0.0)
+        {
+            return false;
+        }
+        let t = sim.tunables();
+        let band = sim.band_view();
+        let lead = crate::asteroids::lead(t);
+        // The arrow conveys heading but no speed. Use the same reference
+        // speed for everyone, including skill values between the presets.
+        let reaction = self.p.reaction_base + self.p.reaction_per_speed * t.base_ball_speed;
+        let window = reaction.clamp(0.10, 0.20);
+        // One lift must cover the rest of this cue even on custom settings.
+        if t.lift_cooldown <= window + t.sim_step { return false; }
+        let coarse = |x: f32| (x * 16.0).round() / 16.0;
+        sim.shard_warnings().any(|(origin, dir, progress)| {
+            let elapsed = (progress * 10.0).floor() * 0.1 * lead;
+            if elapsed < reaction || lead - elapsed > window || dir.y >= 0.0 {
+                return false;
+            }
+            // Read the on-screen arrow in rough bins. No bounce prediction
+            // or knowledge of a rock which might intercept it first.
+            let slope = (dir.x / -dir.y * 8.0).round() / 8.0;
+            let row = coarse((band.a.y + band.b.y) * 0.5);
+            let x = coarse(origin.x) + slope * (origin.y - row);
+            (coarse(band.a.x)..=coarse(band.b.x)).contains(&x)
+        })
+    }
+
     /// Where a ball will cross `y`, unfolding side-wall bounces.
     fn predict_x(pos: Vec2, vel: Vec2, y: f32, r: f32, w: f32) -> Option<f32> {
         if vel.y >= 0.0 || pos.y < y {

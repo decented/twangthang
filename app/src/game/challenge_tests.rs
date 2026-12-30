@@ -47,6 +47,9 @@ fn the_scripted_pilot_passes_every_challenge_level_inside_its_clock_on_every_tie
                 c.at_slips(slips).1
             };
             play(&mut run, &mut pilot, limit + 1.0, None);
+            if matches!(c.kind, ChallengeKind::BumperBank | ChallengeKind::Curve) {
+                assert_eq!(run.count(), run.goal(), "level {} tier {}", l.n, slips);
+            }
             assert_eq!(
                 run.standing(),
                 Standing::Passed,

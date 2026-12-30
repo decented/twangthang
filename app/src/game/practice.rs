@@ -168,8 +168,8 @@ impl SkillBot {
             return;
         }
         if let Some(sim) = session.sim() {
-            let t = self.bot.update(sim, dt);
-            session.set_touches(&t);
+            let hands = self.bot.match_touches(sim, dt);
+            session.set_touches(hands.as_ref().map_or(&[][..], |pair| &pair[..]));
         }
     }
 }
@@ -428,6 +428,17 @@ impl PracticeMatch {
             ap.drive(&mut self.me, now);
         }
         let evs = self.me.update(now);
+        // Every field has stepped before handoff, so player and bot receive
+        // exactly the same warning window independent of update order.
+        let mut exits = self.me.practice_exits();
+        for bot in &mut self.bots { exits.extend(bot.session.practice_exits()); }
+        for e in exits {
+            if self.me.my_slot() == Some(e.to) {
+                self.me.practice_arrival(e);
+            } else if let Some(bot) = self.bots.iter_mut().find(|b| b.session.my_slot() == Some(e.to)) {
+                bot.session.practice_arrival(e);
+            }
+        }
         if let Some(sim) = self.me.sim() {
             self.fed += (ms as f64 / 1000.0).min(0.1);
             let st = sim.time();

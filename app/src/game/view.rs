@@ -48,6 +48,12 @@ pub struct FieldView {
     pub balls: Vec<ViewBall>,
     pub band: Option<ViewBand>,
     pub bumpers: Vec<Bumper>,
+    pub ghost_hp: Vec<u8>,
+    pub ghost_radius: f32,
+    pub fragments: Vec<twang_core::ChipView>,
+    pub shard_warnings: Vec<(Vec2, Vec2, f32)>,
+    pub shard_pops: Vec<(Vec2, f32)>,
+    pub rock_bursts: Vec<(Vec2, u8, f32)>,
     pub incoming: Vec<IncomingWarning>,
     /// The gravity wells showing now (fading ones included), worked out from the
     /// match seed and the field's time: the same on every phone.
@@ -92,12 +98,18 @@ impl FieldView {
             balls,
             band,
             bumpers: sim.bumpers().to_vec(),
+            ghost_hp: sim.bumpers().iter().map(|b| sim.ghost_hp(b.by)).collect(),
+            fragments: sim.chip_views().collect(),
+            shard_warnings: sim.shard_warnings().collect(),
+            shard_pops: sim.shard_pops().to_vec(),
+            rock_bursts: sim.rock_bursts().to_vec(),
             incoming,
             wells: sim.wells_at(sim.time() + lead as f64),
             hole: sim.hole_at(sim.time() + lead as f64),
             rocks: Rock::on(sim, sim.time() + lead as f64),
             rings: sim.rings_at(sim.time() + lead as f64),
             ball_radius: t.ball_radius,
+            ghost_radius: t.bumper_radius,
             touch_zone: t.touch_zone_height(),
         }
     }
@@ -143,12 +155,18 @@ impl FieldView {
             balls,
             band,
             bumpers: snap.bumpers.clone(),
+            ghost_hp: snap.rocks.live.iter().map(|r| r.1).collect(),
+            fragments: snap.rocks.chips().collect(),
+            shard_warnings: vec![],
+            shard_pops: vec![],
+            rock_bursts: snap.rocks.bursts().collect(),
             incoming: Vec::new(),
             wells,
             hole,
             rocks: Vec::new(),
             rings: Vec::new(),
             ball_radius: t.ball_radius,
+            ghost_radius: t.bumper_radius,
             touch_zone: t.touch_zone_height(),
         }
     }
@@ -248,6 +266,29 @@ pub(crate) mod tests {
         let later = FieldView::from_sim(&pinched_sim(0.3), 0.0, Vec::new()).band.unwrap();
         assert_ne!(early.state, BandState::Overcharged);
         assert!(early.charge > 0.0 && early.charge < later.charge && later.charge < 1.0, "{} then {}", early.charge, later.charge);
+    }
+
+    #[test]
+    fn asteroid_remote_frame_preserves_cracks_then_replaces_the_rock_with_chips() {
+        let t = Tunables::default();
+        let mut sim = FieldSim::new(layout_for(Mode::Party, 0, &[1, 2], 77), t.clone(), 0);
+        sim.enable_local_asteroids(77);
+        let at = Vec2::new(0.5, 1.25);
+        assert!(sim.place_ordered(77, 1, 2, at));
+        for (id, speed) in [(1, 1.6), (2, 4.8)] {
+            sim.spawn_ball_at(id, at - Vec2::Y * 0.09, Vec2::Y * speed, None);
+            sim.step(t.sim_step);
+            sim.remove_ball(id);
+            let v = FieldView::from_snapshot(&sim.snapshot(), sim.layout().clone(), &t);
+            if id == 1 {
+                assert_eq!(v.ghost_hp, vec![3]);
+            } else {
+                assert!(v.bumpers.is_empty());
+                assert_eq!(v.fragments.len(), 5);
+                assert_eq!(v.rock_bursts.len(), 1);
+                assert!(v.fragments.iter().all(|c| c.source == twang_core::RockSource::Ghost(2)));
+            }
+        }
     }
 
     #[test]

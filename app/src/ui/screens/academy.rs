@@ -503,14 +503,15 @@ impl AcademyScreen {
         }
         let thumbs: Vec<Vec2> = match st.pilot.as_mut() {
             Some(p) => p.touches(st.run.sim(), st.run.aim_point(), dt),
-            None => ctx.thumbs.points().into_iter().map(|p| vp.to_field(p)).collect(),
+            None => ctx.thumbs.field_points(st.run.sim().shard_hazard()).into_iter().map(|p| vp.to_field(p)).collect(),
         };
         let two = thumbs.len() >= 2;
         let phase = st.run.phase();
         // Thumbs up freezes the whole lesson (both fields): nothing is missed while looking away. The
         // Catch lesson's own gate ("Two thumbs down.") covers the start, and the rise and the full-screen
         // looks need no thumbs.
-        st.paused = st.pilot.is_none() && !two && matches!(phase, Phase::Split | Phase::Solo) && !st.run.waiting_for_thumbs() && !st.run.passed();
+        // Keep the field advancing while a dodge is clearing live shards.
+        st.paused = st.pilot.is_none() && !two && !st.run.sim().shard_hazard() && matches!(phase, Phase::Split | Phase::Solo) && !st.run.waiting_for_thumbs() && !st.run.passed();
         st.thumbs_field = thumbs;
         st.pulse_t = (st.pulse_t - dt).max(0.0);
         st.demo_snap_t += dt;

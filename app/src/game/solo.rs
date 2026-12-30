@@ -510,10 +510,10 @@ impl SoloProgress {
 
     fn arcade_key(k: ArcadeKind) -> String {
         match k {
-            // Keep all six unchanged boards. Never let a farmed Shatter
-            // wall score or a pre-tuning Pile-up run enter this total.
-            ArcadeKind::Pegs => "shatter@2".to_owned(),
-            ArcadeKind::PileUp => "pileup@4".to_owned(),
+            // Keep all six unchanged boards. Retain earlier Shatter
+            // and Pile Up scores outside the destructible-rock total.
+            ArcadeKind::Pegs => "shatter@3".to_owned(),
+            ArcadeKind::PileUp => "pileup@5".to_owned(),
             ArcadeKind::Fog => "nebula@1".to_owned(),
             _ => format!("{}@{ARCADE_SCORING}", k.board()),
         }
@@ -999,8 +999,8 @@ mod tests {
         assert_eq!(again.arcade_total(), 84);
         assert_eq!(again.arcade["fog"], 23);
         assert_eq!(again.arcade["nebula@1"], 14);
-        assert_eq!(again.arcade["shatter@2"], 10);
-        assert_eq!(again.arcade["pileup@4"], 10);
+        assert_eq!(again.arcade["shatter@3"], 10);
+        assert_eq!(again.arcade["pileup@5"], 10);
         assert_eq!(q.previous_arcade_total(), 71);
         assert_eq!(SoloProgress::default().arcade_scoring, ARCADE_SCORING);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1012,6 +1012,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("solo.json"), br#"{"version":2,"arcade_scoring":3,
             "arcade":{"squeeze":236,"pileup":69,"fog":23,"pegs":55,"shatter@1":309,
+            "shatter@2":77,"pileup@4":88,
             "pileup@3":16,"squeeze@3":55,"juggler@3":31,"speedball@3":7,
             "bullseye@3":38,"nebula@1":26,"orbit@3":9,"future@8":700},
             "endless":{"best_score":17,"peak_level":11}}"#).unwrap();
@@ -1028,6 +1029,18 @@ mod tests {
         let q = SoloProgress::load_or_default(&dir);
         for (key, best) in old { assert_eq!(q.arcade[&key], best); }
         assert_eq!(q.arcade_total(), 204);
+        // Simulate the previous writer updating only its own board keys.
+        let mut back = q.clone();
+        back.arcade.insert("shatter@2".into(), 90);
+        back.arcade.insert("pileup@4".into(), 100);
+        back.save(&dir).unwrap();
+        let forward = SoloProgress::load_or_default(&dir);
+        assert_eq!(forward.arcade["shatter@2"], 90);
+        assert_eq!(forward.arcade["pileup@4"], 100);
+        assert_eq!(forward.arcade_best(ArcadeKind::Pegs), 20);
+        assert_eq!(forward.arcade_best(ArcadeKind::PileUp), 18);
+        assert_eq!(forward.arcade_total(), 204);
+        assert_eq!(forward.previous_arcade_total(), 383);
         assert_eq!(q.previous_arcade_total(), 383);
         assert_eq!(q.arcade_played(), 8);
         assert_eq!(q.endless.best_score, 17);

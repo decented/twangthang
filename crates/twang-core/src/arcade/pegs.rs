@@ -161,7 +161,7 @@ pub struct Pegs {
     age: f32,
     rocks: Vec<Rock>,
     slots: Vec<usize>,
-    last_pop: (Vec2, f32),
+    last_hit: Option<(Vec2, f32)>,
     rock_points: u32,
 }
 
@@ -178,7 +178,7 @@ impl Pegs {
             age: 0.5,
             rocks: layout(1),
             slots: vec![],
-            last_pop: (Vec2::ZERO, 0.0),
+            last_hit: None,
             rock_points: 0,
         }
     }
@@ -218,6 +218,7 @@ impl Pegs {
                 self.slots.push(i);
             }
         }
+        self.core.sim.arcade.as_mut().unwrap().shatter_slots.clone_from(&self.slots);
         self.core.apply();
     }
 }
@@ -229,24 +230,31 @@ impl Rules for Pegs {
     }
     fn on_field(&mut self, ev: &FieldEvent) {
         if let FieldEvent::StaticBumperHit { id, bumper } = *ev {
-            let slot = self.slots[bumper as usize];
-            if self.rocks[slot].broken {
-                return;
-            }
-            self.rocks[slot].broken = true;
             let pos = self.core.extras.bumpers[bumper as usize].pos;
             let speed = self.core.incoming(id, bumper);
-            self.core.events.push(ArcadeEvent::Popped { pos });
+            self.core.events.push(ArcadeEvent::RockHit { pos });
             let points = super::wall_points(speed);
             self.rock_points += points;
             self.core.score_points(points, pos, speed);
-            self.last_pop = (pos, speed);
+            self.last_hit = Some((pos, speed));
         }
     }
     fn tick(&mut self, dt: f32) {
         self.age += dt;
+        // Resolve destruction once after all contacts, including fragment-only
+        // finishes. Fragment damage never enters the direct scoring path.
+        let mut last_break = Vec2::ZERO;
+        for (i, &slot) in self.slots.iter().enumerate() {
+            if self.core.sim.rock_hp(i) == 0 {
+                self.rocks[slot].broken = true;
+                let pos = self.core.extras.bumpers[i].pos;
+                self.core.events.push(ArcadeEvent::Popped { pos });
+                last_break = pos;
+            }
+        }
+        let direct = self.last_hit.take();
         if self.pegs_left() == 0 {
-            let (pos, speed) = self.last_pop;
+            let (pos, speed) = direct.unwrap_or((last_break, 0.0));
             self.core.score_points(CLEAR_BONUS, pos, speed);
             self.core.events.push(ArcadeEvent::BoardCleared);
             self.wave += 1;
@@ -312,6 +320,62 @@ mod tests {
     }
 
     #[test]
+    fn fragment_finishing_the_wave_pays_only_one_bonus() {
+        let mut g = Pegs::new(0);
+        g.core.first_drop = 0.0;
+        g.age = 2.0;
+        g.rocks.truncate(2);
+        let source = Vec2::new(0.25, 1.25);
+        // Seed zero sends its first primary about 4.5 degrees upfield.
+        let target = source + Vec2::new(0.23, 0.018);
+        g.rocks[0].centre = source;
+        g.rocks[1].centre = target;
+        g.sync();
+        let h = 1.0 / 120.0;
+        g.core.sim.spawn_ball_at(7, target - Vec2::Y * 0.10, Vec2::Y * 2.4, None);
+        g.step(h);
+        assert_eq!(g.sim().rock_hp(1), 1);
+        g.core.sim.remove_ball(7);
+        g.core.sim.spawn_ball_at(8, source - Vec2::Y * 0.10, Vec2::Y * 3.2, None);
+        g.step(h);
+        assert_eq!(g.sim().fragments().count(), 5);
+        assert_eq!(g.breakdown(), Some((10, 0)));
+        g.step(0.15);
+        assert_eq!(g.wave(), 2);
+        assert_eq!(g.breakdown(), Some((10, CLEAR_BONUS)));
+        let awards: Vec<_> = g.events().iter().filter_map(|e| match e {
+            ArcadeEvent::Scored { points, pos, speed, .. } => Some((*points, *pos, *speed)),
+            _ => None,
+        }).collect();
+        assert_eq!(awards, vec![(CLEAR_BONUS, target, 0.0)]);
+        assert!(!g.events().iter().any(|e| matches!(e, ArcadeEvent::RockHit { .. })));
+        assert_eq!(g.events().iter().filter(|e| matches!(e, ArcadeEvent::BoardCleared)).count(), 1);
+        assert_eq!(g.events().iter().filter(|e| matches!(e, ArcadeEvent::Popped { pos } if *pos == target)).count(), 1);
+        g.step(0.15);
+        assert_eq!(g.score(), 10 + CLEAR_BONUS);
+        assert!(!g.events().iter().any(|e| matches!(e, ArcadeEvent::BoardCleared | ArcadeEvent::Scored { .. })));
+    }
+
+    #[test]
+    fn same_step_partial_hits_sum_to_five_and_only_then_award_the_wave() {
+        let mut g = Pegs::new(12);
+        g.core.first_drop = 0.0;
+        g.age = 2.0;
+        g.rocks.truncate(1);
+        g.sync();
+        let pos = g.core.extras.bumpers[0].pos;
+        for (id, speed) in [(7, 1.6), (8, 2.0), (9, 4.8)] {
+            g.core.sim.spawn_ball_at(id, pos - Vec2::Y * 0.091, Vec2::Y * speed, None);
+        }
+        g.step(1.0 / 120.0);
+        assert_eq!(g.breakdown(), Some((5, CLEAR_BONUS)));
+        assert_eq!(g.wave(), 2);
+        assert_eq!(g.events().iter().filter(|e| matches!(e, ArcadeEvent::Popped { .. })).count(), 1);
+        assert_eq!(g.sim().fragments().count(), 0);
+        assert!(g.sim().ball(9).unwrap().vel.y > 0.0);
+    }
+
+    #[test]
     fn compacted_slots_never_redirect_a_break_to_the_survivor() {
         let mut g = Pegs::new(3);
         g.core.first_drop = 0.0;
@@ -321,7 +385,7 @@ mod tests {
         let first = g.core.extras.bumpers[0].pos;
         let second = g.core.extras.bumpers[1].pos;
         for (id, at) in [(5, first), (6, second)] {
-            g.core.sim.spawn_ball_at(id, at - Vec2::Y * 0.10, Vec2::Y * 2.4, None);
+            g.core.sim.spawn_ball_at(id, at - Vec2::Y * 0.10, Vec2::Y * 2.6, None);
             g.step(0.05);
             let pops: Vec<_> = g.events().iter().filter_map(|e| match e {
                 ArcadeEvent::Popped { pos } => Some(*pos),
@@ -337,10 +401,10 @@ mod tests {
             if id == 5 {
                 assert_eq!(g.core.extras.bumpers.len(), 1);
                 assert_eq!(g.core.extras.bumpers[0].pos, second);
-                assert_eq!(awards, vec![(wall_points(2.4), first)]);
+                assert_eq!(awards, vec![(wall_points(2.6), first)]);
                 assert_eq!(g.wave(), 1);
             } else {
-                assert_eq!(awards, vec![(wall_points(2.4), second), (CLEAR_BONUS, second)]);
+                assert_eq!(awards, vec![(wall_points(2.6), second), (CLEAR_BONUS, second)]);
                 assert_eq!(g.events().iter().filter(|e| matches!(e, ArcadeEvent::BoardCleared)).count(), 1);
                 assert!(g.core.extras.bumpers.is_empty());
                 assert_eq!(g.wave(), 2);
@@ -358,11 +422,11 @@ mod tests {
         for id in [5, 6] {
             g.core
                 .sim
-                .spawn_ball_at(id, Vec2::new(0.2, 1.20), Vec2::Y * 2.4, None);
+                .spawn_ball_at(id, Vec2::new(0.2, 1.20), Vec2::Y * 2.6, None);
         }
         g.step(0.05);
-        assert_eq!(g.score(), wall_points(2.4) + CLEAR_BONUS);
-        assert_eq!(g.breakdown(), Some((wall_points(2.4), CLEAR_BONUS)));
+        assert_eq!(g.score(), wall_points(2.6) + CLEAR_BONUS);
+        assert_eq!(g.breakdown(), Some((wall_points(2.6), CLEAR_BONUS)));
         assert_eq!(g.wave(), 2);
         assert_eq!(g.sim().balls().len(), 2);
         assert!(g.sim().extras().bumpers.is_empty());

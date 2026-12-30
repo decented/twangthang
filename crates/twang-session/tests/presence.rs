@@ -1426,7 +1426,16 @@ fn without_a_signer_every_seat_is_unverified_and_the_match_still_plays() {
 
 #[test]
 fn a_v3_peer_gets_the_version_reject_and_a_v3_host_is_refused() {
-    assert_eq!(proto::PROTO_VERSION, 15);
+    mixed_protocol_refusal(3);
+}
+
+#[test]
+fn asteroid_v15_peers_are_refused_both_ways_before_countdown() {
+    mixed_protocol_refusal(15);
+}
+
+fn mixed_protocol_refusal(version: u8) {
+    assert_eq!(proto::PROTO_VERSION, 16);
     // v3 client -> v4 host: the old Hello (no nonce), version byte 3.
     let mut l = Lobby::new(true);
     let mut old = l.hub.connect(LoopbackConfig::PERFECT);
@@ -1437,7 +1446,14 @@ fn a_v3_peer_gets_the_version_reject_and_a_v3_host_is_refused() {
     v3_hello.extend_from_slice(&3u64.to_le_bytes());
     v3_hello.extend_from_slice(b"Old");
     v3_hello.push(0);
-    old.send_reliable(v3_hello);
+    let mut hello = if version == 3 { v3_hello } else {
+        // Hello and Welcome are unchanged from the archived v15 codec.
+        proto::encode(&proto::ToHost::Hello {
+            name: "Old".into(), style: twang_session::Style::palette(0), nonce: [1; 32],
+        }).unwrap()
+    };
+    hello[0] = version;
+    old.send_reliable(hello);
     l.run(30);
     let got: Vec<ToClient> = std::iter::from_fn(|| old.poll())
         .filter_map(|e| if let ClientNetEvent::Reliable(b) = e { proto::decode::<ToClient>(&b).ok() } else { None })
@@ -1445,7 +1461,7 @@ fn a_v3_peer_gets_the_version_reject_and_a_v3_host_is_refused() {
     assert!(got.contains(&ToClient::Reject { reason: RejectReason::Version }), "{got:?}");
     assert_eq!(l.host.player_count(), 0);
 
-    // v3 host -> v4 client: anything tagged 3 is refused.
+    // The reverse direction must show the version error too.
     let (clock, t) = LoopClock::manual();
     let hub = LoopbackHub::new(clock, 2);
     let mut raw = RawHost { host: hub.host() };
@@ -1454,7 +1470,7 @@ fn a_v3_peer_gets_the_version_reject_and_a_v3_host_is_refused() {
     c.update(20);
     let peer = raw.pump().first().map(|p| p.0).expect("joined");
     let mut welcome = proto::encode(&ToClient::Welcome { slot: 0 }).unwrap();
-    welcome[0] = 3;
+    welcome[0] = version;
     raw.host.send_reliable(peer, welcome);
     t.store(40, Ordering::Relaxed);
     c.update(40);

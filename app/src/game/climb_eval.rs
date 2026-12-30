@@ -867,6 +867,7 @@ mod tests {
             for i in 0..1500u32 {
                 let (x, a) = (0.04 + 0.92 * (i % 50) as f32 / 49.0, -50.0 + 100.0 * (i / 50) as f32 / 29.0);
                 let mut sim = FieldSim::new(FieldLayout::new(Mode::Duel, vec![1]), Tunables::default(), 0);
+                sim.enable_local_asteroids(i as u64);
                 sim.set_extras(m.extras());
                 sim.spawn_ball(BallEntry::drop_in(i + 1, x, a.to_radians(), 0.8 * m.ball_speed));
                 let mut t = 0.0;

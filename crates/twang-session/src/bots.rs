@@ -84,6 +84,7 @@ impl BotCrew {
     /// at the same runner boundary as the host authority checkpoint.
     pub fn migration_checkpoint(&self) -> decented_net::migration::Result<Vec<u8>> {
         crate::migration::encode_component(&(
+            crate::proto::PROTO_VERSION,
             self,
             if self.armed {
                 None
@@ -98,7 +99,10 @@ impl BotCrew {
         bytes: &[u8],
         clock: crate::transport::LoopClock,
     ) -> decented_net::migration::Result<(Self, LoopbackHub)> {
-        let (mut crew, hub): (Self, Option<Vec<u8>>) = crate::migration::decode_component(bytes)?;
+        if bytes.first() != Some(&crate::proto::PROTO_VERSION) {
+            return Err(decented_net::migration::Error::Invalid("bot field protocol"));
+        }
+        let (_, mut crew, hub): (u8, Self, Option<Vec<u8>>) = crate::migration::decode_component(bytes)?;
         if crew.bots.len() > MAX_PLAYERS {
             return Err(decented_net::migration::Error::Bounds);
         }
@@ -838,6 +842,92 @@ mod migration_tests {
         assert_eq!(crew.migration_security_clocks(), vec![416]);
     }
 
+    fn certified_shard() -> (BotCrew, Context, u64, Vec<CertifiedOutput>) {
+        let (mut crew, context, key, player) = armed_bot();
+        let to = crew.bots[0].session.my_slot().unwrap();
+        let from = 1 - to;
+        let marks = vec![Watermark { player, input: 0, output_ack: 0, retired: false }];
+        let mut seq = Sequencer::arm(context.clone(),vec![0],0,marks.clone(),&key).unwrap();
+        let start = ToClient::Start(StartInfo {
+            seed: 42, mode: twang_core::Mode::Party, slots: vec![0,1,2], start_at: 0,
+            tunables: twang_core::Tunables::default(), handicaps: vec![10;3],
+        });
+        let e = twang_core::ShardExit {
+            epoch:42, from, to, lane:(0,1), x:0.5, source:twang_core::RockSource::Ghost(2),
+            placement:5, index:2, velocity:twang_core::Vec2::Y*3.2, power:1, secondary:true,
+        };
+        for (i,msg) in [start,ToClient::Shards { delivery: 1, chips:vec![e] }].iter().enumerate() {
+            let outputs = vec![Output { recipient:player, delivery:Delivery::Reliable,
+                sequence:i as u64+1, bytes:proto::encode(msg).unwrap() }];
+            let token = seq.stage(seq.next(vec![i as u8+1],0,marks.clone(),outputs).unwrap()).unwrap();
+            seq.install(token,&key).unwrap();
+            crew.migration_step(&context,player,0,0,seq.publication(),false).unwrap();
+        }
+        (crew, context, player, seq.publication().to_vec())
+    }
+
+    #[test]
+    fn shard_match_bot_duplicate_recovery_during_dodge() {
+        use twang_core::BandState;
+        let (mut live, context, player, records) = certified_shard();
+        let restore = |c: &BotCrew| {
+            BotCrew::migration_restore(&c.migration_checkpoint().unwrap(),LoopClock::manual().0).unwrap().0
+        };
+        let mut replay = restore(&live);
+        let mut lifts = 0;
+        let mut last = BandState::None;
+        for tick in 1..=150u64 {
+            let now = tick*1000/60;
+            for c in [&mut live,&mut replay] {
+                c.migration_step(&context,player,now,now,&[],false).unwrap();
+            }
+            let sim = live.bots[0].session.sim().unwrap();
+            let state = sim.band_state();
+            if state == BandState::Cooldown && last != state { lifts += 1; }
+            last = state;
+            if matches!(tick,20|35|45) {
+                if tick == 35 { assert_eq!(state,BandState::Cooldown); }
+                replay = restore(&replay);
+                replay.migration_recovery_step(&context,player,now,now,&records).unwrap();
+            }
+            assert!(sim.shard_warnings().count() + sim.chip_views().count() <= 1);
+            let other = &replay.bots[0];
+            assert_eq!(crate::migration::encode_component(sim).unwrap(),
+                crate::migration::encode_component(other.session.sim().unwrap()).unwrap());
+            assert_eq!(crate::migration::encode_component(&live.bots[0].player).unwrap(),
+                crate::migration::encode_component(&other.player).unwrap());
+        }
+        assert_eq!(lifts,1);
+        assert!(matches!(last,BandState::Slack | BandState::Taut));
+    }
+
+    #[test]
+    fn shard_certified_arrival_replay_preserves_warning_then_full_flight() {
+        let (mut crew, context, player, records) = certified_shard();
+        let field = crew.bots[0].session.asteroid_test_field();
+        let h = field.tunables().sim_step;
+        for _ in 0..35 { field.step(h); }
+        assert_eq!(field.shard_warnings().count(),1);
+        let bytes = crew.migration_checkpoint().unwrap();
+        let (mut replay,_) = BotCrew::migration_restore(&bytes,LoopClock::manual().0).unwrap();
+        replay.migration_step(&context,player,0,0,&records,true).unwrap();
+        let mut seen = false;
+        for tick in 0..145 {
+            if tick == 60 {
+                let image = replay.migration_checkpoint().unwrap();
+                replay = BotCrew::migration_restore(&image,LoopClock::manual().0).unwrap().0;
+            }
+            let a = crew.bots[0].session.asteroid_test_field();
+            let b = replay.bots[0].session.asteroid_test_field();
+            assert_eq!(crate::migration::encode_component(a).unwrap(),crate::migration::encode_component(b).unwrap());
+            assert!(b.shard_warnings().count() + b.chip_views().count() <= 1);
+            seen |= b.chip_views().next().is_some();
+            a.step(h);
+            b.step(h);
+        }
+        assert!(seen && !replay.bots[0].session.sim().unwrap().shard_hazard());
+    }
+
     #[test]
     fn certified_bot_arrival_and_original_followup_survive_checkpoint_and_lost_ack() {
         let (original, context, key, player) = armed_bot();
@@ -878,7 +968,9 @@ mod migration_tests {
             retired: false,
         }];
         let mut seq = Sequencer::arm(context.clone(), vec![0], 0, marks.clone(), &key).unwrap();
-        let outputs = [start, arrival]
+        let at = twang_core::Vec2::new(0.5, 1.25);
+        let placement = ToClient::BumperPlaced { epoch: 42, serial: 1, by: other, pos: at };
+        let outputs = [start, arrival, placement]
             .iter()
             .enumerate()
             .map(|(i, m)| Output {
@@ -906,7 +998,18 @@ mod migration_tests {
             original_bytes,
             "private staging cannot modify the live crew"
         );
+        // Stage a real break between deliveries, then replay the certified
+        // placement after restoring. The spent ghost must not come back.
+        let sim = staged.bots[0].session.asteroid_test_field();
+        assert_eq!(sim.snapshot().rocks.live, vec![(1, 5)]);
+        sim.spawn_ball_at(123, at - twang_core::Vec2::Y * 0.09, twang_core::Vec2::Y * 4.8, None);
+        sim.step(tunables.sim_step);
+        assert_eq!(sim.chip_views().count(), 5);
+        assert!(sim.bumpers().is_empty());
         let committed = staged.migration_checkpoint().unwrap();
+        let mut old = committed.clone();
+        old[0] = 15;
+        assert!(BotCrew::migration_restore(&old, LoopClock::manual().0).is_err());
         let (mut recovered, _) =
             BotCrew::migration_restore(&committed, LoopClock::manual().0).unwrap();
         assert_eq!(recovered.migration_checkpoint().unwrap(), committed);
@@ -928,7 +1031,7 @@ mod migration_tests {
         );
         assert_eq!(
             recovered.migration_cuts().unwrap(),
-            vec![(player, 2, pending.last().map_or(0, |p| p.0))]
+            vec![(player, 3, pending.last().map_or(0, |p| p.0))]
         );
         recovered
             .migration_acknowledge(&context, seq.receipt())
@@ -938,9 +1041,26 @@ mod migration_tests {
             pending,
             "transport delivery cannot prune an uncommitted input"
         );
+        // Run copies side by side through the rest of the flight, including
+        // a newly placed target in the path of a real shard.
+        let mut a = staged.bots[0].session.sim().unwrap().clone();
+        let mut b = recovered.bots[0].session.sim().unwrap().clone();
+        let v = a.chip_views().next().unwrap().velocity.normalize();
+        for field in [&mut a, &mut b] {
+            assert!(!field.place_ordered(42, 1, other, at));
+            assert!(field.place_ordered(42, 2, other, at + v * 0.20));
+            field.remove_ball(123);
+        }
+        for _ in 0..48 {
+            a.step(tunables.sim_step);
+            b.step(tunables.sim_step);
+            assert_eq!(crate::migration::encode_component(&a).unwrap(),
+                       crate::migration::encode_component(&b).unwrap());
+        }
+        assert!(b.bumpers().is_empty());
         let mut ack = marks;
         ack[0].input = pending.last().unwrap().0;
-        ack[0].output_ack = 2;
+        ack[0].output_ack = 3;
         let token = seq
             .stage(seq.next(vec![2], 0, ack, vec![]).unwrap())
             .unwrap();

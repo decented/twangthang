@@ -136,9 +136,10 @@ fn h2_a_huge_hand_off_speed_is_capped_and_positions_clamped() {
     assert!((0.0..=t.field_w).contains(&entry.x), "{entry:?}");
 }
 
-fn snapshot(owner: u8, pos: Vec2, time_ms: u32) -> Vec<u8> {
+fn snapshot(epoch: u64, owner: u8, pos: Vec2, time_ms: u32) -> Vec<u8> {
     proto::encode(&ToHost::Snapshot(FieldSnapshot {
         owner,
+        rocks: twang_core::RockFrame::new(epoch, vec![]),
         time_ms,
         balls: vec![BallSnap { id: 1, pos, vel: Vec2::new(0.0, 1.0), power: false, held: false }],
         band: None,
@@ -164,15 +165,16 @@ fn m7_snapshots_are_validated_and_rate_limited() {
     }).collect();
     r.host.start(r.now).unwrap();
     r.tick(3500);
-    for c in cs.iter_mut() {
-        drain(c);
-    }
+    let epoch = cs.iter_mut().flat_map(drain).find_map(|message| {
+        if let ToClient::Start(info) = message { Some(info.seed) } else { None }
+    }).unwrap();
+    for c in cs.iter_mut() { drain(c); }
     // A flood: 100 snapshots in one frame, plus junk ones.
     for i in 0..100 {
-        cs[0].send_lossy(snapshot(slots[0], Vec2::new(0.5, 1.0), i));
+        cs[0].send_lossy(snapshot(epoch, slots[0], Vec2::new(0.5, 1.0), i));
     }
-    cs[0].send_lossy(snapshot(slots[0], Vec2::new(f32::NAN, 1.0), 200));
-    cs[0].send_lossy(snapshot(slots[0], Vec2::new(50.0, 1.0), 201));
+    cs[0].send_lossy(snapshot(epoch, slots[0], Vec2::new(f32::NAN, 1.0), 200));
+    cs[0].send_lossy(snapshot(epoch, slots[0], Vec2::new(50.0, 1.0), 201));
     r.tick(10);
     let got = drain(&mut cs[1]).into_iter().filter(|m| matches!(m, ToClient::Snapshot(s) if s.owner == slots[0])).count();
     assert!(got <= 1, "relayed {got} snapshots in one frame");
@@ -191,20 +193,21 @@ fn a_snapshot_claiming_a_time_far_beyond_the_match_clock_is_not_relayed() {
     }).collect();
     r.host.start(r.now).unwrap();
     r.tick(3500);
-    for c in cs.iter_mut() {
-        drain(c);
-    }
+    let epoch = cs.iter_mut().flat_map(drain).find_map(|message| {
+        if let ToClient::Start(info) = message { Some(info.seed) } else { None }
+    }).unwrap();
+    for c in cs.iter_mut() { drain(c); }
     let relayed = |cs: &mut Vec<LoopbackClient>| {
         drain(&mut cs[1]).into_iter().filter(|m| matches!(m, ToClient::Snapshot(s) if s.owner == slots[0])).count()
     };
     let bad = r.host.counters().bad_input;
-    cs[0].send_lossy(snapshot(slots[0], Vec2::new(0.5, 1.0), u32::MAX));
+    cs[0].send_lossy(snapshot(epoch, slots[0], Vec2::new(0.5, 1.0), u32::MAX));
     r.tick(10);
     assert_eq!(relayed(&mut cs), 0, "a snapshot from the far future was relayed");
     assert_eq!(r.host.counters().bad_input, bad + 1);
     // A plausible time passes (about 3.5 s into the match).
     r.tick(200);
-    cs[0].send_lossy(snapshot(slots[0], Vec2::new(0.5, 1.0), 3_000));
+    cs[0].send_lossy(snapshot(epoch, slots[0], Vec2::new(0.5, 1.0), 3_000));
     r.tick(10);
     assert_eq!(relayed(&mut cs), 1);
     assert_eq!(r.host.counters().bad_input, bad + 1);
@@ -276,6 +279,44 @@ fn start(t: Tunables) -> ToClient {
 }
 
 #[test]
+fn asteroid_snapshots_recover_after_loss_and_ignore_old_matches_and_reordered_frames() {
+    let at = Vec2::new(0.4, 1.0);
+    let frame = |epoch, time_ms, serial, hp| {
+        let mut snap = FieldSnapshot {
+            owner: 0, time_ms, balls: vec![], band: None, bumpers: vec![],
+            rocks: twang_core::RockFrame::new(epoch, vec![]),
+        };
+        if hp != 0 {
+            snap.bumpers.push(twang_core::Bumper { by: 1, pos: at, ttl: 2.0 });
+            snap.rocks.live.push((serial, hp));
+        }
+        ClientNetEvent::Lossy(proto::encode(&ToClient::Snapshot(snap)).unwrap())
+    };
+    let mut messages = vec![
+        ClientNetEvent::Connected { host: None },
+        rel(&ToClient::Welcome { slot: 1 }),
+        rel(&start(Tunables::default())),
+        rel(&ToClient::BumperPlaced { epoch: 1, serial: 5, by: 0, pos: at }),
+        rel(&ToClient::BumperPlaced { epoch: 1, serial: 4, by: 0, pos: Vec2::ONE }),
+        rel(&ToClient::BumperPlaced { epoch: 9, serial: 6, by: 0, pos: Vec2::ONE }),
+        frame(1, 30, 3, 2), // first delivery already damaged
+        frame(1, 50, 0, 0), // missed destruction, full absence heals the view
+        frame(1, 40, 3, 1),
+        frame(1, 60, 8, 5), // same slot and position
+        frame(1, 70, 8, 6), // impossible HP
+        frame(9, 80, 9, 3),
+    ];
+    let mut client = ClientSession::new(Box::new(Script(std::mem::take(&mut messages))), "Me", 1);
+    client.update(100);
+    let pair = &client.snapshots()[&0];
+    assert!(pair.prev.as_ref().unwrap().0.bumpers.is_empty());
+    assert_eq!(pair.interpolated(100).rocks.live, vec![(8, 5)]);
+    let own = client.sim().unwrap().snapshot();
+    assert_eq!(own.rocks.live, vec![(5, 5)]);
+    assert_eq!(own.bumpers[0].pos, at);
+}
+
+#[test]
 fn m3_hostile_match_settings_are_refused_without_hanging_or_panicking() {
     let zero_step = Tunables { sim_step: 0.0, ..Tunables::default() };
     let wide_ball = Tunables { ball_radius: 0.6, ..Tunables::default() };
@@ -305,7 +346,7 @@ fn h2_a_client_ignores_non_finite_entries_and_hostile_clock_values() {
         rel(&start(Tunables::default())),
         rel(&ToClient::BallEnter { entry: bad, from: Some(0), arrive_at: 0, lane: None }),
         rel(&ToClient::Pong { id: 0, client_t: 0, host_t: u64::MAX }),
-        rel(&ToClient::BumperPlaced { by: 0, pos: Vec2::new(f32::NAN, 0.5) }),
+        rel(&ToClient::BumperPlaced { epoch: 1, serial: 1, by: 0, pos: Vec2::new(f32::NAN, 0.5) }),
     ]);
     let mut s = ClientSession::new(Box::new(script), "Me", 1);
     for i in 0..200 {

@@ -560,7 +560,17 @@ impl Renderer {
             if n > 0 {
                 pass.set_pipeline(&self.shape_pipe);
                 pass.set_vertex_buffer(0, self.inst_buf.slice(..(n * std::mem::size_of::<Instance>()) as u64));
-                pass.draw(0..4, 0..n as u32);
+                let mut first = 0;
+                for clip in &canvas.clips {
+                    if first < clip.start { pass.draw(0..4, first as u32..clip.start as u32); }
+                    if let Some((x, y, w, h)) = clip.pixels(screen, size_px) {
+                        pass.set_scissor_rect(x, y, w, h);
+                        pass.draw(0..4, clip.start as u32..clip.end as u32);
+                        pass.set_scissor_rect(0, 0, size_px.0, size_px.1);
+                    }
+                    first = clip.end;
+                }
+                if first < n { pass.draw(0..4, first as u32..n as u32); }
             }
         }
         // Bloom chain.

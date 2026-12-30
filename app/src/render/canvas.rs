@@ -40,10 +40,12 @@ pub enum Kind {
     /// soft blend across the middle as a fraction of the diameter. `color` is on the left
     /// of travel, `color_b` on the right.
     TwoTone = 9,
-    /// A dark, angular rock with glowing cracks: `a` centre, `radius`, `b` = (turn in
-    /// radians, shape seed), `thick` how hot the cracks are (1 = normal). `color` is the fire
+    /// A dark, angular rock with a glowing rim: `a` centre, `radius`, `b` = (turn in
+    /// radians, shape seed), `thick` how bright the rim is (1 = normal). `color` is the fire
     /// on the left of it, `color_b` on the right.
     Rock = 10,
+    /// Tumbling angular asteroid chip. `b` carries angle and facet variation.
+    Chip = 11,
 }
 
 /// One GPU instance (std430-compatible, 64 bytes).
@@ -67,15 +69,54 @@ pub struct Instance {
 #[derive(Default)]
 pub struct Canvas {
     pub items: Vec<Instance>,
+    // Non-overlapping spans in submission order. Keep the per-instance
+    // format unchanged, including on older GL adapters.
+    pub(super) clips: Vec<Clip>,
+}
+
+pub(super) struct Clip {
+    pub start: usize,
+    pub end: usize,
+    min: Vec2,
+    max: Vec2,
+}
+
+impl Clip {
+    // The shader maps logical positions through screen, not rounded ppp.
+    // Round inwards so even fractional phone scales stay within the field.
+    pub fn pixels(&self, screen: Vec2, size: (u32, u32)) -> Option<(u32, u32, u32, u32)> {
+        let extent = Vec2::new(size.0 as f32, size.1 as f32);
+        let scale = extent / screen;
+        let lo = (self.min * scale).ceil().clamp(Vec2::ZERO, extent);
+        let hi = (self.max * scale).floor().clamp(Vec2::ZERO, extent);
+        if hi.x <= lo.x || hi.y <= lo.y { return None; }
+        Some((lo.x as u32, lo.y as u32, (hi.x - lo.x) as u32, (hi.y - lo.y) as u32))
+    }
 }
 
 impl Canvas {
     pub fn new() -> Self {
-        Canvas { items: Vec::with_capacity(4096) }
+        Canvas { items: Vec::with_capacity(4096), clips: Vec::new() }
     }
 
     pub fn clear(&mut self) {
         self.items.clear();
+        self.clips.clear();
+    }
+
+    /// Restrict a newly appended run of shapes to a logical rectangle.
+    pub(crate) fn clip_since(&mut self, start: usize, min: Vec2, max: Vec2) {
+        let end = self.len();
+        if start == end { return; }
+        debug_assert!(start < end);
+        if let Some(last) = self.clips.last_mut() {
+            debug_assert!(last.end <= start);
+            if last.end == start && last.min == min && last.max == max {
+                last.end = end;
+                return;
+            }
+        }
+        self.clips.push(Clip { start, end, min, max });
     }
 
     pub fn len(&self) -> usize {
@@ -193,7 +234,11 @@ impl Canvas {
         }
     }
 
-    /// A rock with glowing cracks (see [`Kind::Rock`]).
+    pub(crate) fn chip(&mut self, c: Vec2, radius: f32, angle: f32, facet: f32, color: Rgba) {
+        self.push(Kind::Chip, c, Vec2::new(angle, facet), radius, 0.0, 0.0, color, 0.0);
+    }
+
+    /// A rock with a glowing rim (see [`Kind::Rock`]).
     #[allow(clippy::too_many_arguments)]
     pub fn rock(
         &mut self,
@@ -272,6 +317,28 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asteroid_scissors_round_inward_and_do_not_leak_between_draws() {
+        let mut c = Canvas::new();
+        let screen = Vec2::new(320.0, 480.0);
+        let min = Vec2::new(77.5, 150.0);
+        let max = Vec2::new(242.5, 480.0);
+        c.circle(Vec2::ZERO, 1.0, Rgba::WHITE);
+        c.glow(min, 15.0, Rgba::WHITE);
+        c.clip_since(1, min, max);
+        c.ring(min, 12.0, 1.8, Rgba::WHITE, 1.0);
+        c.clip_since(2, min, max);
+        c.circle(max, 2.0, Rgba::WHITE);
+        c.clip_since(4, min, max);
+        assert_eq!(c.clips.len(), 1);
+        let clip = &c.clips[0];
+        assert_eq!((clip.start, clip.end), (1, 3));
+        assert_eq!(clip.pixels(screen, (320, 480)), Some((78, 150, 164, 330)));
+        assert_eq!(clip.pixels(screen, (840, 1260)), Some((204, 394, 432, 866)));
+        c.clear();
+        assert!(c.clips.is_empty());
+    }
 
     #[test]
     fn instance_is_64_bytes_and_invisible_shapes_are_skipped() {

@@ -756,3 +756,480 @@ pub fn run(opts: Options) -> Result<(), String> {
     println!("wrote {} ({w}x{h}, scene {:?}, t={elapsed:.2}s, {} shapes)", path.display(), scene, engine.canvas.len());
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "isolated software GPU only, writes staged physics PNGs under TMPDIR"]
+fn asteroid_break_frames() -> Result<(), String> {
+    use crate::game::{FieldView, GameScene, StyledRoster};
+    use crate::platform::{Insets, Viewport};
+    use crate::render::{Canvas, FrameParams};
+    use twang_core::{FieldEvent, FieldExtras, FieldLayout, FieldSim, Mode, StaticBumper};
+
+    // Real field and renderer, without a HUD, tutorial, or controller. Only
+    // initial conditions are staged. All damage and trajectories come from step.
+    let root = std::env::temp_dir().join("asteroid-break-frames");
+    std::fs::create_dir(&root).map_err(|e| e.to_string())?;
+    let gpu = Gpu::headless()?;
+    let mut renderer = Renderer::new(&gpu.device, SHOT_FORMAT);
+    let roster = StyledRoster::default();
+    let source = Vec2::new(0.34, 1.20);
+    let target = source + Vec2::new(0.345, 0.027);
+    let h = 1.0 / 120.0;
+    for (w, height) in [(320, 480), (390, 844)] {
+        let screen = Vec2::new(w as f32, height as f32);
+        let vp = Viewport::new(screen, 1.0, Insets::phone_default(), crate::ui::hud::HUD_H);
+        let frame = Offscreen::new(&gpu.device, w, height);
+        for (points, speed, weakened) in [
+            (5, 2.6, false), (6, 3.2, false), (8, 4.0, false),
+            (10, 4.8, false), (10, 4.8, true),
+        ] {
+            let mut scene = GameScene::new(0);
+            let mut sim = FieldSim::new(FieldLayout::new(Mode::Duel, vec![]), Tunables::default(), 0);
+            sim.enable_local_asteroids(0);
+            sim.set_extras(FieldExtras {
+                no_schedule: true,
+                bumpers: vec![StaticBumper::still(source, 0.05), StaticBumper::still(target, 0.05)],
+                ..Default::default()
+            });
+            if weakened {
+                sim.spawn_ball_at(2, target - Vec2::Y * 0.09, Vec2::Y * 2.0, None);
+                sim.step(h);
+                assert_eq!(sim.rock_hp(1), 2);
+                sim.remove_ball(2);
+            }
+            sim.spawn_ball_at(1, source - Vec2::Y * 0.09, Vec2::Y * speed, None);
+            let incoming = sim.ball(1).unwrap().vel.length();
+            assert_eq!(incoming, speed);
+            let mut downstream = None;
+            let start_hp = sim.rock_hp(1);
+            for tick in 0..=52 {
+                if tick > 0 {
+                    let events = sim.step(h);
+                    let direct = events.iter().filter(|e| matches!(e, FieldEvent::StaticBumperHit { .. })).count();
+                    assert_eq!(direct, usize::from(tick == 1));
+                }
+                let view = FieldView::from_sim(&sim, 0.0, vec![]);
+                if tick > 0 { scene.update(h, Some(&view), &roster); }
+                let hp = sim.rock_hp(1);
+                if tick == 1 {
+                    assert_eq!(sim.rock_hp(0), 0);
+                    let count = if points == 5 { 0 } else { 5 };
+                    assert_eq!(view.fragments.len(), count);
+                    assert_eq!(view.rock_bursts[0].1 as usize, count);
+                    for chip in &view.fragments {
+                        assert!((chip.velocity.length() - (2.5 + 0.7 * (points - 5) as f32)).abs() < 1e-4);
+                    }
+                }
+                if hp != start_hp && downstream.is_none() {
+                    downstream = Some(tick);
+                    assert_eq!(hp, start_hp.saturating_sub(points - 5));
+                    assert_eq!(view.fragments.len(), if weakened { 9 } else { 4 });
+                    if weakened {
+                        assert_eq!(view.fragments.iter().filter(|chip| (chip.velocity.length() - 4.6).abs() < 1e-4).count(), 5);
+                    }
+                }
+                if tick == 52 {
+                    assert_eq!(downstream.is_some(), points > 5);
+                    assert_eq!(hp, start_hp.saturating_sub(points - 5));
+                    assert!(view.fragments.is_empty() && view.rock_bursts.is_empty());
+                }
+                if !matches!(tick, 0 | 1 | 4 | 16 | 52) && downstream != Some(tick) { continue; }
+                let mut canvas = Canvas::new();
+                scene.draw(&mut canvas, &vp, &view, &roster, &[]);
+                let params = FrameParams { time: sim.time() as f32, ..FrameParams::default() };
+                let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("asteroid evidence") });
+                renderer.render(&gpu.device, &gpu.queue, &mut enc, &frame.view, (w, height), screen, 1.0, &canvas, &params);
+                gpu.queue.submit(std::iter::once(enc.finish()));
+                let path = root.join(format!("{w}x{height}-hit{points}-target{start_hp}-tick{tick:02}.png"));
+                write_png(&path, w, height, &frame.read_rgba(&gpu)?)?;
+                eprintln!("{} tick={tick}/120 incoming={incoming} points={points} hp=[{},{}] bursts={:?} flights(pos,velocity)={:?}",
+                    path.display(), sim.rock_hp(0), hp, view.rock_bursts, view.fragments);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "isolated software GPU only, writes edge comparisons under TMPDIR"]
+fn asteroid_edge_pixels() -> Result<(), String> {
+    use crate::game::{FieldView, GameScene, StyledRoster};
+    use crate::platform::{Insets, Rect, Viewport};
+    use crate::render::{color::Rgba, Canvas, FrameParams};
+    use crate::ui::hud::{draw_mini_field, HUD_H};
+    use twang_core::{ChipView, FieldLayout, FieldSim, Mode, RockSource};
+
+    let root = std::env::temp_dir().join("asteroid-edge-frames");
+    std::fs::create_dir(&root).map_err(|e| e.to_string())?;
+    let gpu = Gpu::headless()?;
+    let mut renderer = Renderer::new(&gpu.device, SHOT_FORMAT);
+    let roster = StyledRoster::default();
+    let sim = FieldSim::new(FieldLayout::new(Mode::Duel, vec![]), Tunables::default(), 0);
+    let plain = FieldView::from_sim(&sim, 0.0, vec![]);
+    let mut edges = plain.clone();
+    // Deliberately cross all sides with partially visible shards, wholly
+    // off-field shards and shock rings. The mini view maps them in reverse.
+    for (p, dir) in [
+        (Vec2::new(0.0, 1.3), -Vec2::X), (Vec2::new(1.0, 0.7), Vec2::X),
+        (Vec2::new(0.3, 2.0), Vec2::Y), (Vec2::new(0.7, 0.0), -Vec2::Y),
+    ] {
+        edges.rock_bursts.push((p - dir * 0.03, 5, 0.07));
+        for distance in [0.0, 0.08] {
+            edges.fragments.push(ChipView {
+                pos: p + dir * distance, velocity: dir * 6.0, age: 0.07, source: RockSource::Ghost(2),
+            });
+        }
+    }
+    for (w, h) in [(320, 480), (390, 844)] {
+        let screen = Vec2::new(w as f32, h as f32);
+        let vp = Viewport::new(screen, 1.0, Insets::phone_default(), HUD_H);
+        let frame = Offscreen::new(&gpu.device, w, h);
+        for mini in [false, true] {
+            let bounds = if mini {
+                Rect::from_min_size(Vec2::new(110.0, 60.0), Vec2::new(56.0, 112.0))
+            } else { vp.field };
+            let name = if mini { "mini" } else { "full" };
+            let mut shot = |view: &FieldView, bloom: bool| -> Result<Vec<u8>, String> {
+                let mut canvas = Canvas::new();
+                if mini {
+                    draw_mini_field(&mut canvas, bounds, Some(view), &roster, Rgba::WHITE, 1.0, 0.0);
+                } else {
+                    GameScene::new(0).draw(&mut canvas, &vp, view, &roster, &[]);
+                }
+                // An unrelated marker after the clipped ranges must still draw.
+                canvas.circle(Vec2::splat(10.0), 3.0, Rgba::WHITE);
+                renderer.set_divisors(0, if bloom { 2 } else { 0 }, 1);
+                let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("asteroid edge") });
+                renderer.render(&gpu.device, &gpu.queue, &mut enc, &frame.view, (w, h), screen, 1.0, &canvas, &FrameParams::default());
+                gpu.queue.submit(std::iter::once(enc.finish()));
+                frame.read_rgba(&gpu)
+            };
+            let baseline = shot(&plain, false)?;
+            let clipped = shot(&edges, false)?;
+            let mut changed = 0;
+            for (i, (a, b)) in baseline.chunks_exact(4).zip(clipped.chunks_exact(4)).enumerate() {
+                if a == b { continue; }
+                let p = Vec2::new((i % w as usize) as f32 + 0.5, (i / w as usize) as f32 + 0.5);
+                assert!(bounds.contains(p), "{name} {w} leaked at {p:?} beyond {bounds:?}");
+                changed += 1;
+            }
+            assert!(changed > 0, "edge clipping discarded the entire {name} effect");
+            assert!(clipped[4 * (10 * w as usize + 10)] > 100, "scissor was not restored");
+            eprintln!("{name} {w}x{h}: {changed} changed pixels inside, zero outside");
+            write_png(&root.join(format!("{name}-{w}x{h}-raw.png")), w, h, &clipped)?;
+            write_png(&root.join(format!("{name}-{w}x{h}-bloom.png")), w, h, &shot(&edges, true)?)?;
+        }
+    }
+    Ok(())
+}
+
+// Synthetic transport only. Deliver real protocol bytes at chosen local frames.
+// No live host, wall clock, display or test hooks in the shipped game.
+#[cfg(test)]
+mod shard_receipt {
+    use super::*;
+    use crate::game::{FieldView, GameScene, StyledRoster};
+    use crate::platform::{Insets, Thumbs, TouchPhase, Viewport};
+    use crate::render::{color::Rgba, Canvas, FrameParams};
+    use crate::ui::hud::{draw_mini_field, HudLayout, HUD_H};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use twang_core::{BandState, FieldEvent, Mode, RockSource, ShardExit, SnapReason};
+    use twang_session::proto::{self, MatchPhase, MatchStateView, PlayerState, StartInfo, ToClient, ToHost};
+    use twang_session::transport::{ClientNetEvent, ClientTransport};
+    use twang_session::{BotPlayer, ClientSession, SessionEvent};
+
+    #[derive(Default, Clone)]
+    struct Link {
+        inbox: Arc<Mutex<VecDeque<ClientNetEvent>>>,
+        frames: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl ClientTransport for Link {
+        fn poll(&mut self) -> Option<ClientNetEvent> { self.inbox.lock().unwrap().pop_front() }
+        fn send_reliable(&mut self, _: Vec<u8>) {}
+        fn send_lossy(&mut self, b: Vec<u8>) { self.frames.lock().unwrap().push(b); }
+        fn rtt_ms(&self) -> Option<u32> { None }
+        fn close(&mut self) {}
+    }
+
+    impl Link {
+        fn push(&self, msg: ToClient) {
+            self.inbox.lock().unwrap().push_back(ClientNetEvent::Reliable(proto::encode(&msg).unwrap()));
+        }
+
+        fn seat(slot: u8) -> (Self, ClientSession) {
+            let link = Link::default();
+            let mut s = ClientSession::new(Box::new(link.clone()), "Test", slot);
+            link.inbox.lock().unwrap().push_back(ClientNetEvent::Connected { host: None });
+            link.push(ToClient::Welcome { slot });
+            link.push(ToClient::Start(StartInfo {
+                seed: 42, mode: Mode::Party, slots: vec![0,1,2], start_at: 0,
+                tunables: Tunables::default(), handicaps: vec![10;3],
+            }));
+            link.push(ToClient::State(MatchStateView {
+                phase: MatchPhase::Playing, start_at: 0, elapsed_ms: 1000, balls_in_play: 0,
+                players: (0..3).map(|slot| PlayerState {
+                    slot, lives: if slot == 2 { 0 } else { 3 }, score: 0, alive: slot != 2, connected: true,
+                }).collect(),
+            }));
+            s.update(1000);
+            assert_eq!(s.sim().unwrap().layout().lanes, vec![1-slot]);
+            (link, s)
+        }
+
+        fn deliver(&self, to: u8, slope: f32) {
+            self.push(ToClient::Shards { delivery: 1, chips: vec![ShardExit {
+                epoch: 42, from: 1-to, to, lane: (0,1), x: 0.5, source: RockSource::Ghost(2),
+                placement: 5 + u32::from(to), index: 2, velocity: Vec2::new(-slope, 1.0).normalize() * 8.8,
+                power: 5, secondary: false,
+            }] });
+        }
+
+        // Relay the actual client's 10 Hz output. Only the host envelope changes.
+        fn relay(&self, peer: &Self, drop_frame: bool) {
+            for bytes in self.frames.lock().unwrap().drain(..) {
+                if let ToHost::Snapshot(s) = proto::decode::<ToHost>(&bytes).unwrap() {
+                    if !drop_frame {
+                        let b = proto::encode(&ToClient::Snapshot(s)).unwrap();
+                        peer.inbox.lock().unwrap().push_back(ClientNetEvent::Lossy(b));
+                    }
+                }
+            }
+        }
+    }
+
+    fn snaps(events: &[SessionEvent]) -> usize {
+        events.iter().filter(|e| matches!(e,
+            SessionEvent::Field(FieldEvent::BandSnapped { reason: SnapReason::Fragment, .. }))).count()
+    }
+
+    #[test]
+    fn simultaneous_and_bot() {
+        // Identical late reliable deliveries, duplicate on the next frame,
+        // suppress all thumbnail traffic during the launch/contact window.
+        for bot_seat in [false, true] {
+            let mut seats = [Link::seat(0), Link::seat(1)];
+            let mut bot = BotPlayer::new(Difficulty::Normal, 77);
+            let mut hits = [vec![],vec![]];
+            let mut bot_states = vec![];
+            for tick in 1..=120 {
+                let now = 1000 + tick * 1000 / 60;
+                for (i,(link,s)) in seats.iter_mut().enumerate() {
+                    if matches!(tick, 30 | 31) { link.deliver(i as u8, 0.0); }
+                    if i == 1 && bot_seat {
+                        bot.drive(s, now);
+                    } else {
+                        s.set_touches(&[Vec2::new(0.21,0.25),Vec2::new(0.79,0.25)]);
+                    }
+                    let count = snaps(&s.update(now));
+                    if bot_seat && i == 1 && matches!(tick,30|60|69|80|100) {
+                        bot_states.push((now,s.sim().unwrap().band_state()));
+                    }
+                    if tick == 31 { assert_eq!(s.sim().unwrap().shard_warnings().count(),1); }
+                    for _ in 0..count { hits[i].push(now); }
+                }
+                for i in 0..2 {
+                    seats[i].0.relay(&seats[1-i].0, (65..=90).contains(&tick));
+                }
+            }
+            eprintln!("bot_seat={bot_seat} fragment snaps ms={hits:?} sampled_bot_band={bot_states:?}");
+            assert_eq!(hits[0].len(),1);
+            assert!(hits[0][0] >= 1500 + 650);
+            if !bot_seat { assert_eq!(hits[0],hits[1]); }
+            for (i,(_,s)) in seats.iter().enumerate() {
+                assert!(hits[i].len() <= 1 && !s.sim().unwrap().shard_hazard());
+                let pair = &s.snapshots()[&(1-i as u8)];
+                assert!(pair.latest.1 > 2500);
+                if !bot_seat { assert_eq!(pair.latest.0.band.as_ref().unwrap().state, BandState::Snapped); }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "software GPU only, isolated TMPDIR"]
+    fn frames() -> Result<(),String> {
+        let root = std::env::temp_dir().join("shard-receipt");
+        std::fs::create_dir(&root).map_err(|e| e.to_string())?;
+        let gpu = Gpu::headless()?;
+        let mut renderer = Renderer::new(&gpu.device, SHOT_FORMAT);
+        let roster = StyledRoster::default();
+        let audio = Audio::silent();
+        let mut haptics = NoHaptics::default();
+        let t = Tunables::default();
+        for (w,h) in [(320,480),(390,844)] {
+            let screen = Vec2::new(w as f32,h as f32);
+            let vp = Viewport::new(screen,1.0,Insets::phone_default(),HUD_H);
+            let mini = HudLayout::mini_field(HudLayout::new(&vp,2).cards[0]);
+            let target = Offscreen::new(&gpu.device,w,h);
+            for hz in [30u64,60] {
+                for (action, slope) in [("snap",0.0),("lift",0.0),("pinch",0.0),("left",-0.5),("right",0.5)] {
+                    // The oblique cases use lifted hands so the shard can run
+                    // out through the side after crossing the visible cue.
+                    let lift = matches!(action, "lift" | "left" | "right");
+                    let heading = Vec2::new(slope,-1.0).normalize();
+                    let (wire,mut client) = Link::seat(0);
+                    let (watch,mut observer) = Link::seat(1);
+                    let mut scene = GameScene::new(0);
+                    let mut thumbs = Thumbs::new();
+                    thumbs.set_screen(screen);
+                    thumbs.advance_clock(0.0);
+                    let mut last = 1000;
+                    let mut cue: Option<u64> = None;
+                    let mut launch = None;
+                    let mut end = None;
+                    let mut remote_seen = false;
+                    let mut count = 0;
+                    let mut pop = false;
+                    let label = format!("{w}x{h}-{hz}hz-{action}");
+                    // Synthetic send at 1.0 s, delivery at 1.5 s. No warning clock
+                    // runs in transit. Maximum speed, highest touch row.
+                    for tick in 1..=2*hz {
+                        let now = 1000 + tick*1000/hz;
+                        let previous = last;
+                        let dt = (now-last) as f32 / 1000.0;
+                        last = now;
+                        thumbs.advance_clock(dt as f64);
+                        if now == 1500 { wire.deliver(0, slope); }
+                        let react = tick == (3*hz).div_ceil(4);
+                        for (id,sign) in [(0,-1.0),(1,1.0)] {
+                            let pos = |r: f32| vp.to_screen(Vec2::new(0.5+sign*r,t.touch_zone_height()));
+                            if tick == 1 { thumbs.touch(id,TouchPhase::Started,pos(0.29)); }
+                            if react && lift { thumbs.touch(id,TouchPhase::Ended,pos(0.29)); }
+                            if react && action == "pinch" { thumbs.touch(id,TouchPhase::Moved,pos(0.1)); }
+                        }
+                        let pts: Vec<_> = thumbs.field_points(client.sim().unwrap().shard_hazard())
+                            .into_iter().map(|p| vp.to_field(p)).collect();
+                        client.set_touches(&pts);
+                        let events = client.update(now);
+                        count += snaps(&events);
+                        wire.relay(&watch,false);
+                        observer.update(now);
+                        let sim = client.sim().unwrap();
+                        let local = FieldView::from_sim(sim,0.0,vec![]);
+                        let snap = observer.snapshots()[&0].interpolated(now);
+                        let remote = FieldView::from_snapshot(&snap,observer.layout_of(0).unwrap(),&t);
+                        assert!(remote.shard_warnings.is_empty() && remote.shard_pops.is_empty());
+                        for e in &events { scene.on_event(e,Some(&local),&roster,&audio,&mut haptics); }
+                        scene.update(dt,Some(&local),&roster);
+                        pop |= !local.shard_pops.is_empty();
+                        if now < 1500 { assert!(!sim.shard_hazard()); continue; }
+                        if !local.fragments.is_empty() && launch.is_none() {
+                            launch = Some(now);
+                            assert!(now - cue.unwrap() >= 650);
+                            assert!((local.fragments[0].velocity - heading * 8.8).length() < 0.001);
+                        }
+                        if now == 2600 {
+                            match action {
+                                "snap" => assert_eq!(snap.band.as_ref().unwrap().state,BandState::Snapped),
+                                "lift" | "left" | "right" => assert!(snap.band.is_none()),
+                                _ => assert_eq!(snap.band.as_ref().unwrap().state,BandState::Overcharged),
+                            }
+                        }
+                        let stage = if now == 1500 {
+                            assert_eq!(local.shard_warnings.len(),1);
+                            let (_,dir,p) = local.shard_warnings[0];
+                            assert!((dir - heading).length() < 0.001 && p == 0.0);
+                            "cue"
+                        } else if now == 2000 {
+                            assert!(local.shard_warnings[0].2 > 0.5);
+                            "ready"
+                        } else if !remote_seen && !remote.fragments.is_empty() {
+                            remote_seen = true;
+                            "flight"
+                        } else if end.is_none() && !sim.shard_hazard() {
+                            end = Some(now);
+                            let first = cue.unwrap();
+                            assert!(previous - first >= 650);
+                            eprintln!("{label} contact_or_exit_window_ms=({},{}]",previous-first,now-first);
+                            "outcome"
+                        } else if now == 2600 {
+                            "settled"
+                        } else { continue };
+                        // Composite the receiver and a different phone's real OppCard
+                        // for inspection. The two views are separate in actual play.
+                        let mut render = |full: &FieldView, card: &FieldView| -> Result<Vec<u8>,String> {
+                            let mut c = Canvas::new();
+                            scene.draw(&mut c,&vp,full,&roster,&pts);
+                            draw_mini_field(&mut c,mini,Some(card),&roster,Rgba::WHITE,1.0,now as f32/1000.0);
+                            let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("shard receipt"),
+                            });
+                            renderer.render(&gpu.device,&gpu.queue,&mut enc,&target.view,(w,h),screen,
+                                1.0,&c,&FrameParams::default());
+                            gpu.queue.submit(std::iter::once(enc.finish()));
+                            target.read_rgba(&gpu)
+                        };
+                        let pixels = render(&local,&remote)?;
+                        write_png(&root.join(format!("{label}-{stage}-{now}.png")),w,h,&pixels)?;
+                        if matches!(stage,"cue"|"ready"|"flight") {
+                            let mut a = local.clone();
+                            let mut b = remote.clone();
+                            let bounds = if stage != "flight" {
+                                a.shard_warnings.clear();
+                                vp.field
+                            } else {
+                                b.fragments.clear();
+                                mini
+                            };
+                            let control = render(&a,&b)?;
+                            let mut bright = 0;
+                            let mut peak = 0;
+                            let mut rows = (h,0);
+                            // Require visible pixels at the true leading point
+                            // and BOTH trailing wings, at receipt and in motion.
+                            let mut marks = [false; 3];
+                            let arrow = local.shard_warnings.first().map(|&(origin, _, progress)| {
+                                let tip = vp.to_screen(origin + heading * (0.22 + 0.16 * progress));
+                                let axis = Vec2::new(heading.x,-heading.y);
+                                let across = Vec2::new(-axis.y,axis.x);
+                                let size = (vp.scale() * 0.052).clamp(3.0,15.0);
+                                let back = tip - axis * size;
+                                [tip, back + across * (0.85 * size), back - across * (0.85 * size)]
+                            });
+                            for (i,(p,q)) in pixels.chunks_exact(4).zip(control.chunks_exact(4)).enumerate() {
+                                let x = i as u32 % w;
+                                let y = i as u32 / w;
+                                let xy = Vec2::new(x as f32+0.5,y as f32+0.5);
+                                if !bounds.contains(xy) { continue; }
+                                // Encoded RGB brightness difference, not a claim
+                                // about physical panel brightness or accessibility.
+                                let value = |c: &[u8]| (54*c[0] as i32+183*c[1] as i32+19*c[2] as i32)/256;
+                                let delta = value(p)-value(q);
+                                peak = peak.max(delta);
+                                if delta >= 24 {
+                                    bright += 1;
+                                    rows = (rows.0.min(y),rows.1.max(y));
+                                    if let Some(points) = arrow {
+                                        for (mark,point) in marks.iter_mut().zip(points) {
+                                            *mark |= xy.distance(point) <= 2.0;
+                                        }
+                                    }
+                                }
+                            }
+                            eprintln!("{label} {stage} t={now} brighter_pixels={bright} peak={peak} rows={rows:?}");
+                            assert!(bright > 0);
+                            if stage != "flight" {
+                                assert_eq!(marks,[true;3],"{label} {stage} missing inbound arrow pixels");
+                                assert!(bright >= 12 && (rows.1-rows.0) as f32 >= vp.scale()*0.12);
+                                if stage == "cue" { cue = Some(now); }
+                            }
+                        }
+                    }
+                    assert!(remote_seen);
+                    assert_eq!((count,pop),match action {
+                        "snap" => (1,false), "pinch" => (0,true), _ => (0,false),
+                    });
+                    let elapsed = end.unwrap() - cue.unwrap();
+                    assert!(elapsed >= 650);
+                    assert_eq!(client.sim().unwrap().splits_minted(),0);
+                    eprintln!("{label} receipt=1500 visible={} launch={} outcome={} elapsed_ms={elapsed} snaps={count} pop={pop}",
+                        cue.unwrap(),launch.unwrap(),end.unwrap());
+                }
+            }
+        }
+        Ok(())
+    }
+}

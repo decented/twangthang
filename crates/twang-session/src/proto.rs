@@ -41,7 +41,8 @@ use twang_core::{BallEntry, BallId, Exit, FieldSnapshot, Mode, Slot, Tunables, V
 /// v14: a Bluetooth joiner gets the host's runtime key only in HostKey, after Accept
 /// (`ToClient::HostKey`, appended last).
 /// v15: `LinkKind::Relayed`, appended last (a player who came in through the host's relay).
-pub const PROTO_VERSION: u8 = 15;
+/// v16: ordered ghost placement and destructible rock frames. No v15 fallback.
+pub const PROTO_VERSION: u8 = 16;
 /// Largest encoded message, version byte included.
 pub const MAX_MSG: usize = 1024;
 /// Longest player name (characters).
@@ -137,7 +138,7 @@ pub enum ToHost {
     /// A ball crossed my goal line.
     GoalConceded { ball: BallId, last_hitter: Option<Slot> },
     /// Ghost: drop a bumper on `target`'s field.
-    PlaceBumper { target: Slot, pos: Vec2 },
+    PlaceBumper { epoch: u64, target: Slot, pos: Vec2 },
     /// Clock sync.
     Ping { id: u32, client_t: u64 },
     /// My field's counters (periodically and on match end).
@@ -174,6 +175,8 @@ pub enum ToHost {
     /// One part of a [`ToHostMigration`] (migration setup). Reliable. Appended
     /// last (v13).
     Migration(MigrationPart),
+    /// Ordered top-edge crossings, at most one fan per message.
+    Shards(#[serde(deserialize_with = "fray_session::checkpoint::bounded_vec::<_,_,5>")] Vec<twang_core::ShardExit>),
 }
 
 /// Where a ball comes in on the receiver's top edge: the sender's lane there
@@ -266,7 +269,7 @@ pub enum ToClient {
     /// Remove this ball from your field (the host moved it elsewhere).
     RemoveBall { ball: BallId },
     /// A ghost dropped a bumper on your field.
-    BumperPlaced { by: Slot, pos: Vec2 },
+    BumperPlaced { epoch: u64, serial: u32, by: Slot, pos: Vec2 },
     State(MatchStateView),
     MatchOver { winner: Option<Slot> },
     Results(ResultsView),
@@ -344,6 +347,12 @@ pub enum ToClient {
         runtime: [u8; 32],
         #[serde(with = "sig64")]
         sig: [u8; 64],
+    },
+    /// Reliable host grant. Sequence is independent of lossy field views.
+    Shards {
+        delivery: u64,
+        #[serde(deserialize_with = "fray_session::checkpoint::bounded_vec::<_,_,5>")]
+        chips: Vec<twang_core::ShardExit>,
     },
 }
 
@@ -779,10 +788,10 @@ mod tests {
     #[test]
     fn an_older_protocol_version_is_refused_at_the_version_byte() {
         // `LinkKind::Bluetooth` and split/fuse travel on the wire: old peers must be told "update", not misparse.
-        assert_eq!(PROTO_VERSION, 15);
+        assert_eq!(PROTO_VERSION, 16);
         let b = encode(&ToHost::Ready(true)).unwrap();
-        assert_eq!(b[0], 15);
-        for old in [4u8, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14] {
+        assert_eq!(b[0], 16);
+        for old in [4u8, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
             let mut v = b.clone();
             v[0] = old;
             assert_eq!(decode::<ToHost>(&v), Err(WireError::Version(old)));
@@ -960,8 +969,40 @@ mod tests {
             // Deliberately unsorted.
             balls: (0..n).rev().map(|i| BallSnap { id: i, pos: Vec2::ONE, vel: Vec2::ONE, power: true, held: true }).collect(),
             band: Some(BandSnap { a: Vec2::ONE, b: Vec2::ONE, state: BandState::Overcharged, sag: 0.3 }),
+            rocks: twang_core::RockFrame::new(7, (1..=7).map(|n| (n, 5)).collect()),
             bumpers: (0..7).map(|by| Bumper { by, pos: Vec2::ONE, ttl: 6.0 }).collect(),
         }
+    }
+
+    #[test]
+    fn asteroid_maximum_party_frame_preserves_twelve_balls_both_directions() {
+        let t = twang_core::Tunables::default();
+        let mut field = twang_core::FieldSim::new(
+            twang_core::layout_for(twang_core::Mode::Party, 7, &[0,1,2,3,4,5,6], 23), t.clone(), 7);
+        field.enable_local_asteroids(23);
+        for by in 0..7u8 {
+            let at = Vec2::new(0.08 + 0.14 * by as f32, 1.25);
+            assert!(field.place_ordered(23, 1 + u32::from(by), by, at));
+            field.spawn_ball_at(1 + u32::from(by), at - Vec2::Y * 0.09, Vec2::Y * 4.8, None);
+        }
+        field.step(t.sim_step);
+        for by in 0..7u8 {
+            assert!(field.place_ordered(23, 8 + u32::from(by), by, Vec2::new(0.5, 0.9)));
+        }
+        let mut snap = field.snapshot();
+        assert_eq!(snap.rocks.chips().count(), 35);
+        assert_eq!(snap.rocks.bursts().count(), 7);
+        assert_eq!(snap.bumpers.len(), 7);
+        let crowded = many_balls(60);
+        snap.band = crowded.band;
+        snap.balls = crowded.balls;
+        fit_snapshot(&mut snap);
+        assert!(snap.balls.len() >= 12);
+        assert!(crate::sanity::snapshot_ok(&snap, &t, 100));
+        let up = ToHost::Snapshot(snap.clone());
+        let down = ToClient::Snapshot(snap);
+        assert_eq!(decode::<ToHost>(&encode(&up).unwrap()).unwrap(), up);
+        assert_eq!(decode::<ToClient>(&encode(&down).unwrap()).unwrap(), down);
     }
 
     #[test]
@@ -1107,6 +1148,7 @@ mod tests {
                 .map(|i| BallSnap { id: i, pos: Vec2::ONE, vel: Vec2::ONE, power: true, held: true })
                 .collect(),
             band: Some(BandSnap { a: Vec2::ONE, b: Vec2::ONE, state: BandState::Holding, sag: 0.3 }),
+            rocks: twang_core::RockFrame::new(7, (1..=7).map(|n| (n, 5)).collect()),
             bumpers: (0..7).map(|by| Bumper { by, pos: Vec2::ONE, ttl: 6.0 }).collect(),
         });
         let n = encode(&snap).unwrap().len();
@@ -1171,7 +1213,7 @@ mod tests {
         assert_eq!(variant_index(&pass), 19);
         assert_eq!(variant_index(&removed), 20);
         // (v14 and v15 later bumped the version for `ToClient::HostKey` and `LinkKind::Relayed`; these two kept their indices.)
-        assert_eq!(PROTO_VERSION, 15);
+        assert_eq!(PROTO_VERSION, 16);
         // Both fit, with the name-length reason at its cap.
         assert!(encode(&pass).unwrap().len() < MAX_MSG);
         let long = ToClient::Removed { reason: "\u{1F600}".repeat(MAX_REMOVED_REASON_CHARS) };

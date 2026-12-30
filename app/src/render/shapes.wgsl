@@ -186,43 +186,6 @@ fn sd_hex(p0: vec2<f32>, r: f32) -> f32 {
     return length(q) * sign(q.y);
 }
 
-// How far `p` is from the nearest crack (the edges of a jittered Voronoi pattern), and a
-// number for the plate it is on.
-fn rock_crack(p: vec2<f32>) -> vec2<f32> {
-    let cell = floor(p);
-    let f = fract(p);
-    var near = vec2<f32>(0.0);
-    var best = 8.0;
-    var plate = 0.0;
-    for (var j = -1; j <= 1; j = j + 1) {
-        for (var i = -1; i <= 1; i = i + 1) {
-            let o = vec2<f32>(f32(i), f32(j));
-            let h = vec2<f32>(hash2(cell + o), hash2(cell + o + vec2<f32>(17.3, 5.1)));
-            let v = o + 0.12 + 0.76 * h - f;
-            let d = dot(v, v);
-            if (d < best) {
-                best = d;
-                near = v;
-                plate = h.x;
-            }
-        }
-    }
-    var edge = 8.0;
-    for (var j = -2; j <= 2; j = j + 1) {
-        for (var i = -2; i <= 2; i = i + 1) {
-            let o = vec2<f32>(f32(i), f32(j));
-            let h = vec2<f32>(hash2(cell + o), hash2(cell + o + vec2<f32>(17.3, 5.1)));
-            let v = o + 0.12 + 0.76 * h - f;
-            let across = v - near;
-            let l = length(across);
-            if (l > 1e-3) {
-                edge = min(edge, dot(0.5 * (near + v), across / l));
-            }
-        }
-    }
-    return vec2<f32>(edge, plate);
-}
-
 @fragment
 fn fs_shape(in: VOut) -> @location(0) vec4<f32> {
     let px = 1.0 / g.ppp;
@@ -292,37 +255,41 @@ fn fs_shape(in: VOut) -> @location(0) vec4<f32> {
             col = mix(in.color.rgb, in.color_b, 1.0 - smoothstep(-half_blend, half_blend, side));
         }
         case 10u: {
-            // A rock: flat sides, plates lit from the upper left, fire in the cracks.
+            // A rock: faceted silhouette with an independent outer bound.
             let q0 = (in.p - in.a) / max(r, 1e-3);
             let turn = in.b.x;
             let seed = in.b.y;
             let q = vec2<f32>(q0.x * cos(turn) + q0.y * sin(turn), q0.y * cos(turn) - q0.x * sin(turn));
-            var d = -1.0;
+            var d = length(q0) - 1.09;
             for (var i = 0; i < 9; i = i + 1) {
                 let k = f32(i);
                 let ang = (k + 0.5 * hash2(vec2<f32>(k + 1.7, seed + 3.1))) * 0.6981317;
-                let reach = 0.88 + 0.13 * hash2(vec2<f32>(k + 8.3, seed + 0.7));
+                let reach = 0.79 + 0.23 * hash2(vec2<f32>(k + 8.3, seed + 0.7));
                 d = max(d, dot(q, vec2<f32>(cos(ang), sin(ang))) - reach);
             }
             cov = fill(d * r, w);
             let tint = mix(in.color.rgb, in.color_b, smoothstep(-0.5, 0.5, q0.x));
-            // Bend the pattern a little, so the cracks are jagged rather than ruled.
-            let s0 = q * 4.2 + vec2<f32>(seed * 0.9 + 11.0, seed * 0.6 + 3.0);
-            let bend = vec2<f32>(vnoise(s0), vnoise(s0 + vec2<f32>(7.7, 2.9))) - 0.5;
             let grain = vnoise(q * 9.0 + vec2<f32>(seed + 5.0, 2.0));
-            let c = rock_crack(q * 1.3 + bend * 0.34 + vec2<f32>(seed * 1.37 + 4.0, seed * 0.73 + 9.0));
-            let nz = sqrt(max(1.0 - min(dot(q0, q0), 1.0), 0.0));
-            let diff = max(dot(vec3<f32>(q0, nz), normalize(vec3<f32>(-0.55, -0.65, 0.6))), 0.0);
-            let stone = vec3<f32>(0.011, 0.009, 0.015) + tint * 0.007;
-            let aa = 1.6 * px / max(r, 1e-3);
-            // Some cracks burn, some have nearly gone out.
-            let fire = 0.18 + 0.82 * smoothstep(0.3, 0.62, vnoise(q * 1.5 + vec2<f32>(seed, seed * 0.41 + 2.0)));
-            let hot = 1.0 - smoothstep(0.008, 0.036 + aa, c.x);
-            let warm = exp(-c.x * c.x * 130.0);
-            let rim = smoothstep(-0.07 - aa, 0.0, d);
-            col = stone * (0.35 + 3.4 * diff) * (0.5 + 0.8 * c.y) * (0.6 + 0.8 * grain)
-                + tint * (warm * 0.16 * fire + rim * 0.30) * thick
-                + mix(tint, vec3<f32>(1.0), 0.10 * fire) * hot * 1.05 * fire * thick;
+            let light = clamp(0.5 - 0.35 * q0.x - 0.5 * q0.y, 0.0, 1.0);
+            let stone = mix(vec3<f32>(0.035, 0.029, 0.05), tint, 0.13);
+            let aa = 1.4 * px / max(r, 1e-3);
+            let rim = smoothstep(-0.09 - aa, 0.0, d);
+            col = stone * (0.42 + light + 0.5 * grain) + tint * rim * 0.76 * thick;
+        }
+        case 11u: {
+            // Five uneven edges, a lit fracture plane and a dark broken face.
+            // Rotation is local to the chip, independent of its trajectory.
+            let p = (in.p - in.a) / max(r, 1e-3);
+            let axis = vec2<f32>(cos(in.b.x), sin(in.b.x));
+            let q = vec2<f32>(dot(p, axis), dot(p, vec2<f32>(-axis.y, axis.x)));
+            let cut = in.b.y * 0.16;
+            let a = max(dot(q, vec2<f32>(0.79, -0.61)) - 0.57, q.y - 0.57 + cut);
+            let b = max(dot(q, vec2<f32>(-0.96, -0.28)) - 0.67, -q.y - 0.72 + cut);
+            let d = max(max(a, b), dot(q, vec2<f32>(0.72, 0.69)) - 0.64);
+            cov = fill(d * r, w);
+            let edge = smoothstep(-0.34, -0.03, d);
+            let face = select(0.43, 0.88, q.y < q.x * 0.55 - cut);
+            col = in.color.rgb * (face + 0.58 * edge);
         }
         default: {
             cov = 0.0;

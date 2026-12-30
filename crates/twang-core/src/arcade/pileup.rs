@@ -99,8 +99,22 @@ impl Rules for PileUp {
         }
         if let crate::sim::FieldEvent::StaticBumperHit { id, bumper } = *ev {
             let pos = self.core.extras.bumpers[bumper as usize].pos;
-            self.core
-                .impact(id, Some(bumper), pos, self.core.incoming(id, bumper));
+            let speed = self.core.incoming(id, bumper);
+            self.core.events.push(ArcadeEvent::RockHit { pos });
+            self.core.score_points(super::wall_points(speed), pos, speed);
+        }
+    }
+    fn tick(&mut self, _dt: f32) {
+        let mut changed = false;
+        for i in (0..self.core.extras.bumpers.len()).rev() {
+            if self.core.sim.rock_hp(i) == 0 {
+                let pos = self.core.extras.bumpers.remove(i).pos;
+                self.placed.retain(|p| *p != pos);
+                changed = true;
+            }
+        }
+        if changed {
+            self.core.apply();
         }
     }
 }
@@ -170,6 +184,52 @@ mod tests {
     }
 
     #[test]
+    fn a_real_fragment_can_finish_a_rock_without_awarding_an_extra_hit() {
+        let mut g = PileUp::new(0);
+        g.core.first_drop = 0.0;
+        let at = Vec2::new(0.25, 1.25);
+        g.core.extras.bumpers.push(StaticBumper::still(at, BUMPER_RADIUS));
+        g.core.apply();
+        g.core.sim.spawn_ball_at(1, at - Vec2::Y * 0.09, Vec2::Y * 3.2, None);
+        g.step(1.0 / 120.0);
+        let (start, velocity) = g.sim().fragments().next().unwrap();
+        let target = start + velocity.normalize() * 0.25;
+        g.core.extras.bumpers.push(StaticBumper::still(target, BUMPER_RADIUS));
+        g.core.apply();
+        g.core.sim.spawn_ball_at(2, target - Vec2::Y * 0.09, Vec2::Y * 2.4, None);
+        g.step(1.0 / 120.0);
+        assert_eq!(g.sim().rock_hp(0), 1);
+        assert_eq!(g.score(), 6 + 4);
+        g.step(0.1);
+        assert!(g.sim().extras().bumpers.is_empty());
+        assert_eq!(g.sim().fragments().count(), 4);
+        assert_eq!(g.score(), 10);
+        assert!(!g.events().iter().any(|e| matches!(e, ArcadeEvent::Scored { .. })));
+    }
+
+    #[test]
+    fn tight_roof_ricochet_only_pays_for_live_surfaces() {
+        for (y, speed, expected) in [(1.86, 4.8, 20), (1.872, 1.6, 8)] {
+            let mut g = PileUp::new(4);
+            g.core.first_drop = 0.0;
+            let pos = Vec2::new(0.25, y);
+            g.core.extras.bumpers.push(StaticBumper::still(pos, 0.05));
+            g.placed.push(pos);
+            g.core.apply();
+            g.core.sim.spawn_ball_at(1, Vec2::new(0.25, if speed > 4.0 { 1.955 } else { 1.960 }), -Vec2::Y * speed, None);
+            for _ in 0..3 { g.step(1.0 / 120.0); }
+            // Lethal first hit removes the third surface. The slower case
+            // reaches the roof and separates even though the endpoint does not.
+            assert_eq!(g.score(), expected);
+            if speed > 4.0 {
+                assert!(g.placed.is_empty());
+            } else {
+                assert_eq!(g.sim().rock_hp(0), 0);
+            }
+        }
+    }
+
+    #[test]
     fn ricochet_uses_arrival_speed_and_contacts_must_separate() {
         let mut g = PileUp::new(4);
         g.core.first_drop = 100.0;
@@ -184,7 +244,8 @@ mod tests {
             .spawn_ball_at(1, Vec2::new(0.5, 1.7), -Vec2::Y * 4.8, None);
         g.step(0.01);
         assert_eq!(g.score(), wall_points(4.8));
-        g.core.impact(1, Some(0), p, 4.8);
+        assert!(g.core.extras.bumpers.is_empty());
+        assert_eq!(g.sim().fragments().count(), 5);
         assert_eq!(g.score(), 10);
         g.step(0.25);
         assert!(g.score() > 10);
