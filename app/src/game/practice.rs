@@ -145,6 +145,18 @@ impl SkillBot {
         self.bot = BotController::with_tuning(BotTuning::at_skill(skill), self.seed.wrapping_add(self.retunes * 0x9E37));
     }
 
+    // Only a real skill change replaces the controller. A no-op must
+    // preserve even delayed observations and the current RNG position.
+    fn set_match_skill(&mut self, skill: f32, field: Option<&twang_core::FieldSim>) {
+        let before = self.retunes;
+        self.set_skill(skill);
+        if self.retunes != before {
+            if let Some(sim) = field {
+                self.bot.resume_live_band(sim);
+            }
+        }
+    }
+
     /// Call before `session.update(now)` each frame. As a ghost, it drops a bumper
     /// on a random living field whenever it may.
     pub fn drive(&mut self, session: &mut ClientSession, now: u64) {
@@ -339,7 +351,11 @@ impl PracticeMatch {
     pub fn set_bot_skill(&mut self, skill: f32) {
         self.skill = skill;
         for b in &mut self.bots {
-            b.player.set_skill(skill);
+            let field = match b.session.phase() {
+                ClientPhase::Playing if !b.session.is_ghost() => b.session.sim(),
+                _ => None,
+            };
+            b.player.set_match_skill(skill, field);
         }
     }
 
@@ -552,6 +568,55 @@ mod tests {
         assert!(pending.iter().all(Vec::is_empty));
         assert!(previous.iter().all(Vec::is_empty));
         assert_eq!(m.host().violations().1, 0);
+    }
+
+    #[test]
+    fn live_retune_keeps_noop_parity_and_reseeds_each_playing_field() {
+        let bytes = |bot: &BotController| serde_json::to_vec(bot).unwrap();
+        for kind in [PracticeKind::Duel, PracticeKind::Party] {
+            for hz in [20, 30, 60] {
+                let dt = 1.0 / hz as f32;
+                let mut m = PracticeMatch::new(kind, Difficulty::Hard, "Me", 0, 1070);
+                m.set_bot_skill(0.93);
+                for b in &m.bots {
+                    let fresh = BotController::with_tuning(BotTuning::at_skill(0.93),
+                        b.player.seed.wrapping_add(0x9E37));
+                    assert_eq!(bytes(&b.player.bot), bytes(&fresh));
+                }
+                m.set_autopilot(true);
+                m.start();
+                for _ in 0..hz * 10 {
+                    m.advance(dt);
+                    if m.bots.iter().all(|b| *b.session.phase() == ClientPhase::Playing
+                        && b.session.sim().is_some_and(|s| s.band_view().width > 0.0)) {
+                        break;
+                    }
+                }
+                for (i, skill) in [0.85, 1.05].into_iter().enumerate() {
+                    let mut expected = Vec::new();
+                    for b in &m.bots {
+                        assert_eq!(*b.session.phase(), ClientPhase::Playing);
+                        let sim = b.session.sim().unwrap();
+                        assert!(sim.band_view().width > 0.0);
+                        let seed = b.player.seed.wrapping_add((i as u64 + 2) * 0x9E37);
+                        let mut fresh = BotController::with_tuning(BotTuning::at_skill(skill), seed);
+                        fresh.resume_live_band(sim);
+                        expected.push(bytes(&fresh));
+                    }
+                    m.set_bot_skill(skill);
+                    for (b, want) in m.bots.iter().zip(expected) {
+                        assert_eq!(bytes(&b.player.bot), want);
+                    }
+                    m.advance(dt);
+                    let before: Vec<_> = m.bots.iter().map(|b| bytes(&b.player.bot)).collect();
+                    m.set_bot_skill(skill);
+                    for (b, want) in m.bots.iter().zip(before) {
+                        assert_eq!(b.player.retunes, i as u64 + 2);
+                        assert_eq!(bytes(&b.player.bot), want);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

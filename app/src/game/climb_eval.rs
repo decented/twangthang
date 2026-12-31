@@ -267,6 +267,8 @@ pub struct Cell {
 /// How live runs of a level end: the share earning 3, 2 and 1 stars, and the share failed.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stars {
+    /// Exact live completions, before converting to rates.
+    pub completed: u32,
     /// 3 stars: finished on tier 3, no slip at all (the "Flawless" rate).
     pub three: f32,
     /// 2 stars.
@@ -322,6 +324,7 @@ pub fn measure_live(h: &mut Harness, n: usize, seeds: u32, r: &Reference) -> Sta
     }
     let k = seeds.max(1) as f32;
     Stars {
+        completed: seeds - c[0],
         three: c[3] as f32 / k,
         two: c[2] as f32 / k,
         one: c[1] as f32 / k,
@@ -1091,6 +1094,47 @@ mod tests {
     /// and <= 0.64.)
     const SEEDS: u32 = 400;
 
+    // Compare the one-sided drop directly in counts. All levels in this
+    // curve have SEEDS trials. A boss exactly 12 percentage points below
+    // its neighbours is allowed, regardless of how the rates round.
+    fn boss_gap_ok(levels: &[Stars], n: usize) -> bool {
+        let mut total = 0i64;
+        let mut neighbours = 0i64;
+        for k in n.saturating_sub(2).max(1)..=(n + 2).min(levels.len()) {
+            if k != n {
+                total += i64::from(levels[k - 1].completed);
+                neighbours += 1;
+            }
+        }
+        assert!(neighbours > 0);
+        let gap = total - neighbours * i64::from(levels[n - 1].completed);
+        100 * gap <= 12 * neighbours * i64::from(SEEDS)
+    }
+
+    #[test]
+    fn boss_gap_includes_exactly_twelve_percentage_points() {
+        let mut levels = [Stars::default(); WEAK_LEVELS];
+        // Boss 10 has four neighbours. Vary their sum by one win
+        // around 4 * (300 + 48), with 300 wins on the boss.
+        levels[9].completed = 300;
+        for n in [8, 9, 11, 12] {
+            levels[n - 1].completed = 348;
+        }
+        for (wins, allowed) in [(347, true), (348, true), (349, false)] {
+            levels[11].completed = wins;
+            assert_eq!(boss_gap_ok(&levels, 10), allowed, "level 12 wins {wins}");
+        }
+
+        // Boss 20 has only levels 18 and 19. The measured 371, 265, 270
+        // gives a gap of 96/800, exactly on the inclusive boundary.
+        levels[17].completed = 371;
+        levels[19].completed = 270;
+        for (wins, allowed) in [(264, true), (265, true), (266, false)] {
+            levels[18].completed = wins;
+            assert_eq!(boss_gap_ok(&levels, 20), allowed, "level 19 wins {wins}");
+        }
+    }
+
     /// The always-on check: the strong reference's chance of 3 stars falls along the Climb as
     /// a smooth curve (the rules of [`assert_curve`]), the challenges sit on the matches'
     /// line (within 12 points), and the Climb ends far below where it starts.
@@ -1175,7 +1219,7 @@ mod tests {
                 .collect();
             let mean = around.iter().sum::<f32>() / around.len() as f32;
             assert!(
-                mean - done[n - 1] <= 0.12,
+                boss_gap_ok(&weak, n),
                 "boss {n}: the weak player finishes {:.0}%, the levels around it {:.0}%",
                 100.0 * done[n - 1],
                 100.0 * mean
