@@ -70,11 +70,18 @@ impl Gpu {
         let info = adapter.get_info();
         log::info!("GPU adapter: {} ({:?})", info.name, info.backend);
         crate::platform::crash::note_gpu(&format!("{} ({:?}; driver {} {})", info.name, info.backend, info.driver, info.driver_info));
+        // GLES 3.0 can report zero compute and storage limits. The scene
+        // and egui use render passes with uniforms and sampled textures.
+        let limits = if info.backend == wgpu::Backend::Gl {
+            wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            wgpu::Limits::downlevel_defaults()
+        };
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("twang_device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+                required_limits: limits.using_resolution(adapter.limits()),
                 ..Default::default()
             })
             .await
