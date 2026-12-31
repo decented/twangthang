@@ -537,8 +537,8 @@ pub(crate) fn speed_base(n: usize) -> f32 {
 /// jump in difficulty): the twin rocks, level 47, and the first Party
 /// of three, boss 20. The first two-ball Party against three opponents
 /// needs a little more time to track both balls now that opponents keep
-/// their grip through a tier change. The solve offsets the slower serves
-/// with a small increase in bot skill at the same target difficulty.
+/// their grip through a tier change. See [`WANT_OFFSET`] for how the
+/// extra time at level 20 affects the skill calculation.
 fn new_element_relief(n: usize) -> f32 {
     match n {
         20 => 0.20,
@@ -950,7 +950,10 @@ pub const PAR: [f32; 18] = [
 /// the level before" check in [`build`] still holds, so an offset cannot make a level easier than that.
 /// Level 57's (+1.2, the room below challenge 58) is the last sector's: band zones left that
 /// sector's finish rate 0.2 points over its bound, a miss within seed noise.
-pub const WANT_OFFSET: [(usize, f32); 3] = [(7, 2.0), (12, -1.7), (57, 1.2)];
+/// At level 20, moving speed relief from 0.15 to 0.20 removes 0.05 × 45 = 2.25 points.
+/// Lower the target by the same amount so the solver keeps the previous nominal bot skill.
+/// The ordering check in [`build`] can still raise the target.
+pub const WANT_OFFSET: [(usize, f32); 4] = [(7, 2.0), (12, -1.7), (20, -2.25), (57, 1.2)];
 
 fn want_offset(n: usize) -> f32 {
     WANT_OFFSET
