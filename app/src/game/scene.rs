@@ -589,8 +589,9 @@ impl GameScene {
         // Camera kick: damped spring back to 0.
         let k = 220.0;
         let c = 22.0;
-        self.kick_v += (-self.kick * k - self.kick_v * c) * dt;
-        self.kick += self.kick_v * dt;
+        let h = dt.min(1.0 / 30.0);
+        self.kick_v += (-self.kick * k - self.kick_v * c) * h;
+        self.kick += self.kick_v * h;
         self.near *= 1.0 - smooth(6.0, dt);
         if let Some((_, _, age)) = self.notice.as_mut() {
             *age += dt;
@@ -1386,6 +1387,26 @@ mod tests {
         let mut canvas = Canvas::new();
         s.draw(&mut canvas, &vp, &v, &r, &[]);
         assert!(canvas.len() > 20);
+    }
+
+    #[test]
+    fn power_shot_keeps_the_camera_bounded_on_slow_frames() {
+        let mut scene = GameScene::new(1);
+        let roster = StyledRoster::default();
+        let shot = SessionEvent::Field(FieldEvent::Fired {
+            id: 1,
+            power: true,
+            speed: 3.2,
+            widen_rate: 2.0,
+            charge: 1.0,
+        });
+        scene.on_event(&shot, None, &roster, &Audio::silent(), &mut NoHaptics::default());
+        assert!(scene.kick_v.y > 0.0);
+        for frame in 1..=100 {
+            scene.update(0.1, None, &roster);
+            let offset = scene.offset();
+            assert!(offset.is_finite() && offset.length() <= 10.0, "frame {frame}: {offset:?}");
+        }
     }
 
     #[test]
