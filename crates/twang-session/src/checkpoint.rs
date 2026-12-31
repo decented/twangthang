@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash as KeyHash;
 
 pub(super) const MAGIC: &[u8] = b"twang/authority-checkpoint/v1\0";
-pub(super) const SCHEMA: u32 = 1;
+pub(crate) const SCHEMA: u32 = 2;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
     pub config: Hash,
@@ -131,6 +131,22 @@ pub(super) fn validate(host: &HostAuthority) -> Result<()> {
         }
         let slots: std::collections::BTreeSet<_> = m.slots.iter().copied().collect();
         let eliminated: std::collections::BTreeSet<_> = m.eliminated.iter().copied().collect();
+        let mut serials = std::collections::BTreeSet::new();
+        for (by, grant) in m.grants.iter().enumerate() {
+            let Some(g) = grant else { continue };
+            if !slots.contains(&(by as u8)) || !slots.contains(&g.owner) || g.owner == by as u8
+                || !m.last_bumper.contains_key(&(by as u8))
+                || g.serial == 0 || g.serial > host.counters.bumpers || !serials.insert(g.serial)
+                || g.used > 31 || (g.used == 0) != g.impact.is_none()
+                || g.impact.is_some_and(|(power,child,excess)| !(1..=9).contains(&excess)
+                    || power != excess.min(5) || (child && power >= 5)) {
+                return Err(Error::Invalid("shard placement ledger"));
+            }
+        }
+        if m.delivery > u64::from(host.counters.bumpers) * 5
+            || m.delivery < m.grants.iter().flatten().map(|g| u64::from(g.used.count_ones())).sum::<u64>() {
+            return Err(Error::Invalid("shard delivery cursor"));
+        }
         if !m.alive.is_subset(&slots)
             || !m.connected.is_subset(&slots)
             || !eliminated.is_subset(&slots)
@@ -374,6 +390,14 @@ pub(crate) fn decode_component<T: serde::de::DeserializeOwned + Serialize>(
     Ok(value)
 }
 
+// Refuse incompatible nested game images
+// before decoding their state or constructing any retained bot clients.
+pub(super) fn current_image(bytes: &[u8]) -> bool {
+    bytes.strip_prefix(MAGIC).is_some_and(|body| {
+        body.starts_with(&SCHEMA.to_be_bytes()) && body.get(4) == Some(&crate::proto::PROTO_VERSION)
+    })
+}
+
 pub(super) fn restore_with_services(
     bytes: &[u8],
     expected: &Binding,
@@ -381,7 +405,7 @@ pub(super) fn restore_with_services(
     admission: Option<super::PersonaCheck>,
     presence: Option<super::HostPresence>,
 ) -> Result<HostAuthority> {
-    if bytes.len() > MAX_IMAGE || !bytes.starts_with(MAGIC) {
+    if bytes.len() > MAX_IMAGE || !current_image(bytes) {
         return Err(Error::Invalid("twang checkpoint bounds/magic"));
     }
     let mut saved: OwnedSnapshot = options()

@@ -2010,7 +2010,7 @@ mod publication_tests {
             app: "twang-batch-test".into(),
             transport_version: 7,
             game_version: u32::from(crate::proto::PROTO_VERSION),
-            checkpoint_version: 1,
+            checkpoint_version: SCHEMA,
             host: original.public_key().to_bytes(),
             standby: standby.public_key().to_bytes(),
             controller: original.public_key().to_bytes(),
@@ -3550,9 +3550,10 @@ mod publication_tests {
         use crate::proto::{ToClient, ToHost};
         let (mut visible, root, original, standby, mut actor, mut replica) = room_with_humans(2);
         let receiver = visible.authority.players[&1].peer.unwrap();
-        let snapshot = |time_ms: u32| {
+        let snapshot = |epoch: u64, time_ms: u32| {
             crate::proto::encode(&ToHost::Snapshot(twang_core::FieldSnapshot {
                 owner: 0,
+                rocks: twang_core::RockFrame::new(epoch, vec![]),
                 time_ms,
                 balls: vec![],
                 band: None,
@@ -3572,7 +3573,7 @@ mod publication_tests {
                     .into_iter()
                     .map(|t| LossyInput {
                         player: 1,
-                        bytes: snapshot(t),
+                        bytes: snapshot(visible.authority.m.as_ref().unwrap().seed, t),
                     })
                     .collect()
             } else {
@@ -4112,8 +4113,8 @@ pub fn restore_runner(
         return Err(Error::Invalid("twang runner bounds/magic"));
     }
     let image: RunnerImage = decode_component(&bytes[PREFIX.len()..])?;
-    if image.schema != SCHEMA {
-        return Err(Error::Invalid("twang runner schema"));
+    if image.schema != SCHEMA || !super::checkpoint::current_image(&image.authority) {
+        return Err(Error::Invalid("twang runner schema or protocol"));
     }
     let (clock, time) = LoopClock::manual();
     time.store(image.logical_ms, std::sync::atomic::Ordering::Relaxed);
@@ -4728,10 +4729,22 @@ mod checkpoint_layout_pin {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    // Preserve the old fixture. Without a live match the only changes
+    // allowed are the game schema and protocol headers.
+    fn current_hex(bytes: &[u8]) -> String {
+        let mut control = bytes.to_vec();
+        let at = MAGIC.len() + 4;
+        assert_eq!(&control[at-4..at], &2u32.to_be_bytes());
+        control[at-4..at].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(control[at], 16);
+        control[at] = 15;
+        hex(&control)
+    }
+
     #[test]
     fn the_checkpoint_bytes_match_the_pinned_layout() {
         let (_, bytes) = checkpoint(&pinned_host(true)).unwrap();
-        assert_eq!(hex(&bytes), GOLDEN);
+        assert_eq!(current_hex(&bytes), GOLDEN);
     }
 
     #[test]
@@ -4739,7 +4752,7 @@ mod checkpoint_layout_pin {
         let off = pinned_host(false);
         let (binding, bytes) = checkpoint(&off).unwrap();
         assert_eq!(
-            hex(&bytes),
+            current_hex(&bytes),
             GOLDEN,
             "turning auto_rematch off must not change a byte"
         );
@@ -4748,11 +4761,11 @@ mod checkpoint_layout_pin {
             restored.cfg.auto_rematch,
             "not carried: a restored host reads the default (on)"
         );
-        // An old build's checkpoint restores on this build.
+        // A v15 image must not silently restore without asteroid physics.
         let old: Vec<u8> = (0..GOLDEN.len() / 2)
             .map(|i| u8::from_str_radix(&GOLDEN[2 * i..2 * i + 2], 16).unwrap())
             .collect();
-        let restored = restore(&old, &binding, null_host(), None, None).unwrap();
+        assert!(restore(&old, &binding, null_host(), None, None).is_err());
         assert_eq!(restored.cfg.room_name, "Pin");
         assert_eq!(restored.cfg.seed, Some(7));
         assert_eq!(restored.cfg.host_pubkey, Some([9; 32]));

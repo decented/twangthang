@@ -149,6 +149,7 @@ pub struct Thumbs {
     diary: TouchDiary,
     /// A far press waiting for its freed slot to be seen empty (rule: see module docs).
     deferred: Option<Deferred>,
+    dodging: bool,
     /// Re-grips so fast they can only be screen dropouts (see [`FLICKER_LIMIT`]).
     flickers: u32,
 }
@@ -561,6 +562,7 @@ impl Thumbs {
         }
         self.slots = [None, None];
         self.taps.clear();
+        self.dodging = false;
         self.note_slots(format!("clear ({reason}), was {before}"));
     }
 
@@ -575,6 +577,19 @@ impl Thumbs {
             None => {}
         }
         self.slots.iter().flatten().map(|h| h.pos).collect()
+    }
+
+    /// During a shard threat, lifting both thumbs removes the band on this
+    /// frame. One lost contact still uses the normal touchscreen grace.
+    pub fn field_points(&mut self, hazard: bool) -> Vec<Vec2> {
+        let points = self.points();
+        let down = self.slots.iter().flatten().filter(|h| h.lift.is_none()).count();
+        if hazard && down == 0 { self.dodging = true; }
+        if down == 2 { self.dodging = false; }
+        if self.dodging {
+            return self.slots.iter().flatten().filter(|h| h.lift.is_none()).map(|h| h.pos).collect();
+        }
+        points
     }
 
     /// Let `secs` pass on the touch clock (tests whose frames run faster than real time).
@@ -1007,6 +1022,41 @@ mod tests {
     /// Move the pinned clock to 10 s plus `ms`.
     fn after(t: &mut Thumbs, ms: f64) {
         t.diary.pin_time(10.0 + ms / 1000.0);
+    }
+
+    #[test]
+    fn shard_receipt_keeps_single_thumb_grace() {
+        for unstable in [false,true] {
+            let mut t = two_thumbs(v(400.0,900.0),v(100.0,900.0));
+            if unstable { flaky(&mut t); }
+            let (start, grace) = if unstable { (10.2,0.5) } else { (10.0,0.3) };
+            t.touch(1,TouchPhase::Ended,v(100.0,900.0));
+            t.diary.pin_time(start + grace - 0.001);
+            assert_eq!(t.field_points(true).len(),2);
+            t.diary.pin_time(start + grace + 0.001);
+            assert_eq!(t.field_points(true),vec![v(400.0,900.0)]);
+        }
+    }
+
+    #[test]
+    fn shard_dodge_requires_both_lifts_and_two_real_contacts_to_rejoin() {
+        let (a,b) = (v(310.0, 900.0), v(700.0, 900.0));
+        for delay in [0.0, 49.0] {
+            let mut t = two_thumbs(a,b);
+            t.touch(0, TouchPhase::Ended, a);
+            assert_eq!(t.field_points(true).len(), 2);
+            after(&mut t, delay);
+            t.touch(1, TouchPhase::Ended, b);
+            let mut control = t.clone();
+            assert_eq!(control.field_points(false).len(), 2);
+            assert!(t.field_points(true).is_empty());
+            after(&mut t, 151.0);
+            t.touch(2, TouchPhase::Started, a);
+            assert_eq!(t.field_points(false), vec![a]);
+            after(&mut t, 236.0);
+            t.touch(3, TouchPhase::Started, b);
+            assert_eq!(t.field_points(false).len(), 2);
+        }
     }
 
     #[test]

@@ -87,6 +87,7 @@ pub enum Hint {
     TooFast,
     LetGoSooner,
     NotSoWide,
+    Shard,
     PullHarder,
     WiderBand,
     SnapFirst,
@@ -124,6 +125,7 @@ impl Hint {
             Hint::HoldLonger => "Hold a little longer. Let it glow.".into(),
             Hint::TooFast => "Too fast! Ease off a little.".into(),
             Hint::LetGoSooner => "Let go sooner.".into(),
+            Hint::Shard => "Lift both thumbs or hold a pinch before the fragment hits.".into(),
             Hint::NotSoWide => "Not so wide.".into(),
             Hint::PullHarder => "Pull faster, but stop before the red sparks.".into(),
             Hint::WiderBand => "Wider! Stretch the band, but not all the way.".into(),
@@ -234,6 +236,7 @@ fn snap_hint(reason: SnapReason) -> Hint {
         SnapReason::Rate => Hint::TooFast,
         SnapReason::Held => Hint::LetGoSooner,
         SnapReason::Stretched => Hint::NotSoWide,
+        SnapReason::Fragment => Hint::Shard,
     }
 }
 
@@ -867,6 +870,7 @@ impl LessonRun {
             layout.planets.push(Planet { pos: Vec2::new(0.5, 1.15), radius: tun.planet_radius, influence_radius: 0.2 });
         }
         let mut sim = FieldSim::new(layout, tun.clone(), 0);
+        sim.enable_local_asteroids(sim.layout().seed);
         sim.set_handicap(lesson.setup.handicap.saturating_sub(ease).max(5));
         let mut judge = Judge::new(lesson, ease, tun);
         if lesson.kind == Kind::LaneTarget {
@@ -1051,7 +1055,7 @@ impl LessonRun {
     fn curve_aim(&self) -> Option<Vec2> {
         if !self.sim.extras().bumpers.is_empty() {
             let bx = self.band_x();
-            return self.sim.extras().bumpers.iter().min_by(|a, b| (a.pos.x - bx).abs().total_cmp(&(b.pos.x - bx).abs())).map(|b| {
+            return self.sim.extras().bumpers.iter().enumerate().filter(|(i, _)| self.sim.rock_hp(*i) > 0).map(|(_, b)| b).min_by(|a, b| (a.pos.x - bx).abs().total_cmp(&(b.pos.x - bx).abs())).map(|b| {
                 let side = if b.pos.x < 0.5 { 1.0 } else { -1.0 };
                 b.pos + Vec2::new(side * (b.radius + 0.03), -0.02)
             });
@@ -1085,7 +1089,7 @@ impl LessonRun {
     /// Bank off a bumper: the point of it where a ball from the band is reflected into a ring.
     fn bumper_bank_aim(&self) -> Option<Vec2> {
         let from = self.shot_from();
-        let b = self.sim.extras().bumpers.first()?;
+        let (_, b) = self.sim.extras().bumpers.iter().enumerate().find(|(i, _)| self.sim.rock_hp(*i) > 0)?;
         let ring = self.rings_soon().min_by(|a, b| (a.x - from.x).abs().total_cmp(&(b.x - from.x).abs()))?;
         Some(bank_point(from, ring, b.pos, b.radius + self.sim.tunables().ball_radius))
     }
@@ -1257,6 +1261,11 @@ impl LessonRun {
 
     /// Serve a ball (or start its warning): aimed within `AIM_OFFSET` of where the band is now.
     fn serve(&mut self) {
+        // A bank lesson may require more successful passes than the rock
+        // can survive. Replenish only spent targets on an empty field.
+        if matches!(self.lesson.kind, Kind::BankBumper | Kind::Curve) && self.sim.balls().is_empty() {
+            self.sim.replenish_lesson_rocks();
+        }
         let r = self.sim.tunables().ball_radius;
         let top = self.roof() - r;
         let (mid_x, band_y) = {
@@ -1499,7 +1508,11 @@ impl LessonRun {
         if self.lesson.setup.bumpers {
             for (i, p) in BUMPERS_L27.iter().enumerate() {
                 let by = 2 + i as Slot;
-                if !self.sim.bumpers().iter().any(|b| b.by == by) {
+                if !self.sim.bumpers().iter().any(|b| b.by == by)
+                    && !self.sim.rock_bursts().iter().any(|(at, _, _)| at == p)
+                    && self.sim.balls().iter().all(|b| b.pos.distance(*p)
+                        > self.sim.tunables().ball_radius + self.sim.tunables().bumper_radius)
+                {
                     self.sim.place_bumper(by, *p);
                 }
             }
@@ -2006,6 +2019,44 @@ impl LessonRun {
 mod judge_tests {
     use super::*;
     use crate::game::academy::lesson;
+
+    #[test]
+    fn bank_and_curve_restore_a_spent_rock_on_the_next_empty_serve() {
+        use crate::game::challenge::{ChallengeKind, ChallengeSpec};
+        for kind in [ChallengeKind::BumperBank, ChallengeKind::Curve] {
+            let spec = ChallengeSpec::new(kind);
+            let mut opts = RunOpts::default();
+            let at = Vec2::new(0.5, 1.25);
+            opts.extras.bumpers.push(twang_core::StaticBumper::still(at, 0.05));
+            let mut run = LessonRun::with_opts(spec.lesson(), 0, opts);
+            for id in 20..23 {
+                run.sim.spawn_ball_at(id, at - Vec2::Y * 0.09, Vec2::Y * 2.6, None);
+                run.sim.step(1.0 / 120.0);
+                assert_eq!(run.sim.rock_hp(0), 0);
+                run.clear_balls();
+                run.serve();
+                assert_eq!(run.sim.rock_hp(0), 5);
+                run.clear_balls();
+            }
+        }
+    }
+
+    #[test]
+    fn academy_field_replaces_destroyed_rocks_only_after_the_burst() {
+        let mut run = LessonRun::new(*lesson(8).unwrap(), 0);
+        let at = BUMPERS_L27[0];
+        for id in 60..63 {
+            assert_eq!(run.sim.ghost_hp(2), 5);
+            run.sim.spawn_ball_at(id, at - Vec2::Y * 0.04, Vec2::Y * 2.6, None);
+            run.sim.step(1.0 / 120.0);
+            run.clear_balls();
+            run.scripts(0.0);
+            assert!(!run.sim.bumpers().iter().any(|b| b.by == 2));
+            for _ in 0..48 { run.sim.step(1.0 / 120.0); }
+            run.scripts(0.0);
+            assert_eq!(run.sim.bumpers().iter().filter(|b| b.by == 2).count(), 1);
+        }
+    }
 
     /// A detector on its own, whether or not a lesson in the table uses it today.
     fn judge(kind: Kind, goal: u8, thr: f32, thr2: f32) -> Judge {

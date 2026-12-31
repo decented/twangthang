@@ -224,6 +224,11 @@ pub enum ArcadeEvent {
         /// Always one in Arcade.
         balls: u8,
     },
+    /// Accepted direct asteroid impact, identified before slots can compact.
+    RockHit {
+        /// Position at impact.
+        pos: Vec2,
+    },
     /// A peg popped.
     Popped {
         /// Where it was.
@@ -356,7 +361,6 @@ pub(crate) struct Core {
     accumulator: f64,
     population: usize,
     scale: f32,
-    contacts: Vec<(BallId, Option<u8>)>,
     floor: f32,
     straight: bool,
     next_id: BallId,
@@ -377,10 +381,10 @@ impl Core {
     pub fn new(seed: u64, salt: u64, tunables: Tunables) -> Core {
         let layout = FieldLayout::new(Mode::Duel, Vec::new());
         let mut sim = FieldSim::new(layout, tunables, 0);
-        sim.arcade = Some(crate::sim::ArcadePhysics {
-            brittle: salt == 5,
-            ..Default::default()
-        });
+        if matches!(salt, 2 | 5) {
+            sim.enable_local_asteroids(seed);
+        }
+        sim.arcade = Some(crate::sim::ArcadePhysics::default());
         let extras = FieldExtras {
             no_schedule: true,
             ..FieldExtras::default()
@@ -398,7 +402,6 @@ impl Core {
             accumulator: 0.0,
             population: 1,
             scale: 1.0,
-            contacts: vec![],
             floor: 0.0,
             straight: salt == 5,
             next_id: 1,
@@ -455,12 +458,6 @@ impl Core {
         self.armed.len() != n
     }
 
-    fn impact(&mut self, id: BallId, surface: Option<u8>, pos: Vec2, speed: f32) {
-        if !self.contacts.contains(&(id, surface)) {
-            self.contacts.push((id, surface));
-            self.score_points(wall_points(speed), pos, speed);
-        }
-    }
     fn wall_hit(&mut self, kind: ArcadeKind, id: BallId, pos: Vec2) {
         let Some(&(_, speed)) = self
             .sim
@@ -480,7 +477,7 @@ impl Core {
             return;
         }
         if kind == ArcadeKind::PileUp {
-            self.impact(id, None, pos, speed);
+            self.score_points(wall_points(speed), pos, speed);
         } else if self.disarm(id) {
             let factor = if kind == ArcadeKind::Juggler {
                 self.population.saturating_sub(1) as u32
@@ -561,18 +558,6 @@ impl Core {
             }
         }
         self.population = (self.balls_in_play() + self.in_transit()).max(1);
-        let top = self.top();
-        let gap = self.sim.tunables().ball_radius + 0.005;
-        self.contacts.retain(|(id, s)| {
-            self.sim.ball(*id).is_some_and(|b| match s {
-                None => top - b.pos.y <= gap,
-                Some(i) => self
-                    .extras
-                    .bumpers
-                    .get(*i as usize)
-                    .is_some_and(|rock| rock.pos.distance(b.pos) <= gap + rock.radius),
-            })
-        });
         let a = self.sim.arcade.as_mut().unwrap();
 
         a.roofs.clear();
@@ -873,9 +858,11 @@ fn advance<G: Rules>(g: &mut G, dt: f32, first: bool, fraction: f32) {
                 .outbound
                 .retain(|b| *b != id);
         }
-        // Shatter rebuilds the bumper array before rendering. Its Popped
-        // event carries the immutable hit position instead of a stale index.
-        if G::KIND != ArcadeKind::Pegs || !matches!(ev, FieldEvent::StaticBumperHit { .. }) {
+        // Destructible modes rebuild slots before rendering. Their effects
+        // carry immutable hit positions instead of stale indices.
+        if !matches!(G::KIND, ArcadeKind::Pegs | ArcadeKind::PileUp)
+            || !matches!(ev, FieldEvent::StaticBumperHit { .. })
+        {
             g.core().events.push(ArcadeEvent::Field(ev.clone()));
         }
         match ev {

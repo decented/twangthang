@@ -49,6 +49,7 @@ const FOG_EDGE: f32 = 0.18;
 
 struct Popup {
     text: String,
+    wave: bool,
     age: f32,
     color: Color32,
     at: Vec2,
@@ -58,10 +59,59 @@ struct Popup {
     drift: f32,
 }
 
+// Keep small impact awards outside the rocks. Prefer a letterbox margin
+// beside the hit. Otherwise search above/below it at the same x first.
+fn impact_label(
+    vp: &crate::platform::Viewport,
+    hit: Vec2,
+    size: egui::Vec2,
+    occupied: &[egui::Rect],
+) -> Option<egui::Rect> {
+    let padding = egui::vec2(8.0, 8.0);
+    let extent = size + padding;
+    let left = vp.insets.left;
+    let right = vp.screen.x - vp.insets.right;
+    let top = vp.field.min.y + 3.0;
+    let bottom = vp.field.max.y - 3.0;
+    if extent.x > right - left || extent.y > bottom - top { return None; }
+    let half = extent * 0.5;
+    let gutters = [0.5 * (left + vp.field.min.x), 0.5 * (right + vp.field.max.x)];
+    let near = usize::from(hit.x >= vp.field.center().x);
+    let inner = hit.x.clamp(left + half.x, right - half.x);
+    for x in [gutters[near], gutters[1 - near], inner, vp.field.center().x] {
+        if x - half.x < left || x + half.x > right { continue; }
+        let y = hit.y.clamp(top + half.y, bottom - half.y);
+        for row in 0..=((bottom - top) / extent.y).ceil() as usize {
+            let dy = row as f32 * (extent.y + 1.0);
+            for cy in [y - dy, y + dy] {
+                let rect = egui::Rect::from_center_size(Pos2::new(x, cy), extent);
+                if rect.min.y >= top && rect.max.y <= bottom
+                    && occupied.iter().all(|r| !r.intersects(rect)) {
+                    return Some(rect);
+                }
+            }
+        }
+    }
+    None
+}
+
 // The final rock and its bonus are separate scoring events at the same
 // position. Keep their values in one centred line, away from the HUD.
-fn combine_wave_awards(popups: &mut Vec<Popup>) {
+fn combine_wave_awards(popups: &mut Vec<Popup>, fragment_bonus: bool) {
+    // A fragment has no matching direct-hit popup. Leave any older score alone.
+    if fragment_bonus {
+        if let Some(bonus) = popups.last_mut() {
+            bonus.wave = true;
+            bonus.text = format!("WAVE {}", bonus.text);
+            bonus.at = Vec2::new(0.5, 1.55);
+            bonus.color = theme::GOLD;
+            bonus.size = 15.0;
+            bonus.drift = -16.0;
+        }
+        return;
+    }
     let [.., rock, bonus] = popups.as_mut_slice() else { return };
+    rock.wave = true;
     rock.text = format!("{}  WAVE {}", rock.text, bonus.text);
     rock.at = Vec2::new(0.5, rock.at.y.min(1.65));
     rock.color = theme::GOLD;
@@ -316,7 +366,7 @@ impl ArcadeRunScreen {
             }
             hands.to_vec()
         } else {
-            ctx.thumbs.points().into_iter().map(|p| vp.to_field(p)).collect()
+            ctx.thumbs.field_points(self.game.sim().shard_hazard()).into_iter().map(|p| vp.to_field(p)).collect()
         };
         self.thumbs_field = touches.clone();
         self.game.set_touches(&touches);
@@ -335,11 +385,11 @@ impl ArcadeRunScreen {
             None if at_wall => (Vec2::new(pos.x.clamp(0.1, 0.9), pos.y - 0.12), 22.0),
             None => (pos, -36.0),
         };
-        if tier == FloatTier::Hot {
+        if tier == FloatTier::Hot && !matches!(self.kind, ArcadeKind::Pegs | ArcadeKind::PileUp) {
             let c = self.fp(ctx, at);
             self.sparkles.burst(c, theme_gold(), 10);
         }
-        self.popups.push(Popup { text: format!("+{points}"), age: 0.0, color: tier.color(band), at, size: tier.size(), drift });
+        self.popups.push(Popup { wave: false, text: format!("+{points}"), age: 0.0, color: tier.color(band), at, size: tier.size(), drift });
     }
 
     /// True while a `+N` float is on screen and still young (for the screenshots).
@@ -356,13 +406,16 @@ impl ArcadeRunScreen {
     fn react(&mut self, ctx: &mut Ctx) {
         let evs: Vec<ArcadeEvent> = self.game.events().to_vec();
         let acc = Rgba::hex(accent(self.kind));
+        let mut fragment_bonus = false;
         for ev in evs {
             match ev {
                 ArcadeEvent::Field(fe) => {
                     self.scene.on_event(&SessionEvent::Field(fe), self.view.as_ref(), &self.roster, ctx.audio, ctx.haptics);
                 }
                 ArcadeEvent::Spawned { .. } | ArcadeEvent::Over => {}
-                ArcadeEvent::Scored { points, pos, .. } => {
+                ArcadeEvent::RockHit { .. } => ctx.audio.play(Sfx::Bumper),
+                ArcadeEvent::Scored { points, pos, speed, .. } => {
+                    fragment_bonus = self.kind == ArcadeKind::Pegs && speed == 0.0;
                     if self.kind == ArcadeKind::Fog { ctx.audio.play(Sfx::Twang(0.2)); }
                     self.score_flash = 1.0;
                     self.last_points = Some(points);
@@ -386,16 +439,14 @@ impl ArcadeRunScreen {
                     self.sparkles.burst(self.fp(ctx, pos), hole_teal().whiten(0.3), 22);
                     self.flares.push(Flare { at: pos, age: 0.0, color: hole_teal().whiten(0.3), size: 0.18 });
                 }
-                ArcadeEvent::Popped { pos } => {
-                    ctx.audio.play(Sfx::Bumper);
-                    self.sparkles.burst(self.fp(ctx, pos), acc, 16);
-                    self.flares.push(Flare { at: pos, age: 0.0, color: acc.whiten(0.4), size: 0.09 });
-                }
+                // GameScene draws the shared fade or shockwave at the
+                // physical break position. Exact finishes shed no sparks.
+                ArcadeEvent::Popped { .. } => {}
                 ArcadeEvent::RingMoved { pos } => {
                     self.flares.push(Flare { at: pos, age: 0.0, color: acc.whiten(0.3), size: 0.14 });
                 }
                 ArcadeEvent::BoardCleared => {
-                    combine_wave_awards(&mut self.popups);
+                    combine_wave_awards(&mut self.popups, fragment_bonus);
                     ctx.audio.play(Sfx::Twang(0.6));
                     ctx.haptics.pulse(Pulse::Catch);
                     let c = self.fp(ctx, Vec2::new(0.5, 1.45));
@@ -793,14 +844,49 @@ impl ArcadeRunScreen {
         p.text(Pos2::new(14.0, row), Align2::LEFT_CENTER, left, theme::ui_bold(11.5), theme::TEXT_DIM);
         let (label, val) = self.readout();
         p.text(Pos2::new(w - 14.0, row), Align2::RIGHT_CENTER, format!("{label} {val}"), theme::ui_bold(11.5), theme::TEXT_DIM);
-        // Popups.
-        for pop in &self.popups {
+        // Reserve the combined wave award first. Its text and animation
+        // stay unchanged. In dense rallies give newer impact labels priority.
+        let rocks = matches!(self.kind, ArcadeKind::Pegs | ArcadeKind::PileUp);
+        let mut occupied = Vec::new();
+        if rocks && !self.popups.is_empty() {
+            if let Some(view) = &self.view {
+                for &(pos, _, age) in &view.rock_bursts {
+                    if age < 0.32 {
+                        let c = self.fp(ctx, pos);
+                        occupied.push(egui::Rect::from_center_size(Pos2::new(c.x, c.y), egui::Vec2::splat(0.24 * vp.scale())));
+                    }
+                }
+                for rock in &view.rocks {
+                    let c = self.fp(ctx, rock.pos);
+                    let radius = rock.radius * vp.scale() * 1.15 + 3.0;
+                    occupied.push(egui::Rect::from_center_size(Pos2::new(c.x, c.y), egui::Vec2::splat(2.0 * radius)));
+                }
+            }
+        }
+        let mut draw = |pop: &Popup, impact: bool| {
             let k = (pop.age / FLOAT_SECS).clamp(0.0, 1.0);
             let a = (1.0 - k * k).clamp(0.0, 1.0);
             let s = self.fp(ctx, pop.at);
-            // Pops in a little big, then settles.
             let grow = 1.0 + 0.3 * (1.0 - (pop.age / 0.18).clamp(0.0, 1.0));
-            widgets::shadow_text(&p, Pos2::new(s.x, s.y + k.sqrt() * pop.drift), Align2::CENTER_CENTER, &pop.text, theme::title(pop.size * grow), pop.color.gamma_multiply(a));
+            let mut at = Pos2::new(s.x, s.y + k.sqrt() * pop.drift);
+            let mut size = pop.size * grow;
+            if impact {
+                size = (pop.size * 0.68).min(21.0);
+                let measured = p.layout_no_wrap(pop.text.clone(), theme::title(size), pop.color).size();
+                // In a saturated frame the HUD still shows the total and
+                // last hit. Omit an older float rather than paint over a rock.
+                let Some(rect) = impact_label(&vp, s, measured, &occupied) else { return };
+                at = rect.center();
+                occupied.push(rect);
+            }
+            let drawn = widgets::shadow_text(&p, at, Align2::CENTER_CENTER, &pop.text, theme::title(size), pop.color.gamma_multiply(a));
+            if rocks && !impact { occupied.push(drawn.expand(4.0)); }
+        };
+        if rocks {
+            for pop in self.popups.iter().filter(|p| p.wave) { draw(pop, false); }
+            for pop in self.popups.iter().rev().filter(|p| !p.wave) { draw(pop, true); }
+        } else {
+            for pop in &self.popups { draw(pop, false); }
         }
         // Countdown / GO.
         let center = vp.field.center();
@@ -972,13 +1058,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn asteroid_labels_clear_adjacent_cracks_and_wave_award_at_phone_sizes() {
+        use crate::platform::{Insets, Viewport};
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.begin_pass(egui::RawInput::default());
+        let p = ctx.layer_painter(egui::LayerId::background());
+        for screen in [Vec2::new(320.0, 480.0), Vec2::new(390.0, 844.0)] {
+            let vp = Viewport::new(screen, 1.0, Insets::phone_default(), HUD_H);
+            let hits = [Vec2::new(0.20, 1.30), Vec2::new(0.33, 1.50), Vec2::new(0.20, 1.30)];
+            let mut occupied: Vec<_> = hits.iter().map(|&pos| {
+                let c = vp.to_screen(pos);
+                egui::Rect::from_center_size(Pos2::new(c.x, c.y), egui::Vec2::splat(0.13 * vp.scale() + 6.0))
+            }).collect();
+            let wave = vp.to_screen(Vec2::new(0.5, 1.55));
+            occupied.push(egui::Rect::from_center_size(Pos2::new(wave.x, wave.y), egui::vec2(180.0, 30.0)));
+            for (hit, text) in hits.into_iter().zip(["+1", "+1", "+10"]) {
+                let size = p.layout_no_wrap(text.into(), theme::title(21.0), theme::GOLD).size();
+                let rect = impact_label(&vp, vp.to_screen(hit), size, &occupied).unwrap();
+                assert!(occupied.iter().all(|r| !r.intersects(rect)));
+                assert!(rect.min.x >= 0.0 && rect.max.x <= screen.x);
+                assert!(rect.min.y >= vp.field.min.y && rect.max.y <= vp.field.max.y);
+                if screen.x == 320.0 {
+                    assert!(rect.max.x <= vp.field.min.x || rect.min.x >= vp.field.max.x);
+                }
+                occupied.push(rect);
+            }
+        }
+        let _ = ctx.end_pass();
+    }
+
+    #[test]
     fn shatter_last_hit_and_bonus_share_one_readable_line() {
         let popup = |text: &str| Popup {
-            text: text.to_owned(), at: Vec2::new(0.9, 1.85), age: 0.0,
+            wave: false, text: text.to_owned(), at: Vec2::new(0.9, 1.85), age: 0.0,
             size: 38.0, drift: -36.0, color: theme::GOLD,
         };
         let mut awards = vec![popup("+1"), popup("+10"), popup("+10")];
-        combine_wave_awards(&mut awards);
+        combine_wave_awards(&mut awards, false);
+        let mut fragment_clear = vec![popup("+6"), popup("+10")];
+        combine_wave_awards(&mut fragment_clear, true);
+        assert_eq!(fragment_clear.len(), 2);
+        assert_eq!(fragment_clear[0].text, "+6");
+        assert_eq!(fragment_clear[0].at, Vec2::new(0.9, 1.85));
+        assert_eq!(fragment_clear[1].text, "WAVE +10");
+        assert_eq!(fragment_clear[1].at, Vec2::new(0.5, 1.55));
         assert_eq!(awards.len(), 2);
         assert_eq!(awards[0].text, "+1");
         assert_eq!(awards[1].text, "+10  WAVE +10");

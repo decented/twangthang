@@ -321,7 +321,7 @@ impl ArcadeResult {
             SharingScope::Score => {
                 let game = game_id?;
                 let rules = match self.kind {
-                    ArcadeKind::Pegs | ArcadeKind::PileUp => "arcade-v4-local-trial",
+                    ArcadeKind::Pegs | ArcadeKind::PileUp => "arcade-v5-local-trial",
                     _ => ARCADE_RULES,
                 };
                 let board = format!("{}-{rules}", self.kind.board());
@@ -652,8 +652,8 @@ mod tests {
         for kind in [ArcadeKind::Pegs, ArcadeKind::PileUp] {
             result.kind = kind;
             let changed = result.event_for_game(SharingScope::Score, &result.note(), Some("test-game")).unwrap();
-            assert_eq!(value(&changed, "version"), "arcade-v4-local-trial");
-            assert_eq!(value(&changed, "level"), format!("{}-arcade-v4-local-trial", kind.board()));
+            assert_eq!(value(&changed, "version"), "arcade-v5-local-trial");
+            assert_eq!(value(&changed, "level"), format!("{}-arcade-v5-local-trial", kind.board()));
         }
         result.kind = ArcadeKind::Squeeze;
         let other = result

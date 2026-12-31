@@ -99,8 +99,22 @@ impl Rules for PileUp {
         }
         if let crate::sim::FieldEvent::StaticBumperHit { id, bumper } = *ev {
             let pos = self.core.extras.bumpers[bumper as usize].pos;
-            self.core
-                .impact(id, Some(bumper), pos, self.core.incoming(id, bumper));
+            let speed = self.core.incoming(id, bumper);
+            self.core.events.push(ArcadeEvent::RockHit { pos });
+            self.core.score_points(super::wall_points(speed), pos, speed);
+        }
+    }
+    fn tick(&mut self, _dt: f32) {
+        let mut changed = false;
+        for i in (0..self.core.extras.bumpers.len()).rev() {
+            if self.core.sim.rock_hp(i) == 0 {
+                let pos = self.core.extras.bumpers.remove(i).pos;
+                self.placed.retain(|p| *p != pos);
+                changed = true;
+            }
+        }
+        if changed {
+            self.core.apply();
         }
     }
 }
@@ -170,6 +184,95 @@ mod tests {
     }
 
     #[test]
+    fn a_real_fragment_can_finish_a_rock_without_awarding_an_extra_hit() {
+        let mut g = PileUp::new(0);
+        g.core.first_drop = 0.0;
+        let at = Vec2::new(0.25, 1.25);
+        g.core.extras.bumpers.push(StaticBumper::still(at, BUMPER_RADIUS));
+        g.core.apply();
+        g.core.sim.spawn_ball_at(1, at - Vec2::Y * 0.09, Vec2::Y * 3.2, None);
+        g.step(1.0 / 120.0);
+        let fan: Vec<_> = g.sim().fragments().collect();
+        assert_eq!(fan.len(), 5);
+        assert_eq!(g.sim().rock_bursts(), &[(at, 5, 0.0)]);
+        assert_eq!(g.score(), 6);
+        for (i, &(origin, v)) in fan.iter().enumerate() {
+            assert_eq!(origin, at);
+            assert!(fan[..i].iter().all(|&(_, other)| other != v));
+        }
+        let (start, velocity) = fan[0];
+        let target = start + velocity.normalize() * 0.25;
+        g.core.extras.bumpers.push(StaticBumper::still(target, BUMPER_RADIUS));
+        g.core.apply();
+        g.core.sim.spawn_ball_at(2, target - Vec2::Y * 0.09, Vec2::Y * 2.4, None);
+        g.step(1.0 / 120.0);
+        assert_eq!(g.sim().rock_hp(0), 1);
+        assert_eq!(g.score(), 6 + 4);
+        // The second direct hit advanced the fan one tick. Inspect the
+        // original 0.1 s window one tick at a time before events are cleared.
+        let h = g.sim().tunables().sim_step;
+        let left = fan[2].1;
+        assert!(at.x + left.x * (9.0 * h) > 0.0);
+        assert!(at.x + left.x * (10.0 * h) < 0.0);
+        let exit_y = at.y - at.x * left.y / left.x;
+        assert!(exit_y > 0.0 && exit_y < g.sim().tunables().field_h);
+        for tick in 1..=13 {
+            if tick > 1 {
+                g.step(h);
+                assert!(g.events().is_empty(), "unexpected event at tick {tick}");
+            }
+            assert_eq!(g.score(), 10, "tick {tick}");
+            if tick < 8 {
+                assert_eq!(g.sim().extras().bumpers.len(), 1);
+                assert_eq!(g.sim().rock_hp(0), 1);
+            } else {
+                assert!(g.sim().extras().bumpers.is_empty());
+                let bursts = g.sim().rock_bursts();
+                assert_eq!(bursts.len(), 2);
+                assert!(bursts[1].0.distance(target) < 1e-6);
+                assert_eq!(bursts[1].1, 0);
+            }
+
+            // #0 spends its one damage on tick 8. #2 reaches the left
+            // boundary on tick 10. Track every survivor by launch velocity.
+            let live: Vec<_> = g.sim().fragments().collect();
+            let mut expected = 0;
+            for (i, &(origin, v)) in fan.iter().enumerate() {
+                let present = !(i == 0 && tick >= 8 || i == 2 && tick >= 10);
+                let actual = live.iter().find(|&&(_, velocity)| velocity == v);
+                assert_eq!(actual.is_some(), present, "chip {i}, tick {tick}");
+                if let Some(&(pos, _)) = actual {
+                    expected += 1;
+                    assert!(pos.distance(origin + v * (tick as f32 * h)) < 1e-5);
+                }
+            }
+            assert_eq!(live.len(), expected, "tick {tick}");
+        }
+    }
+
+    #[test]
+    fn tight_roof_ricochet_only_pays_for_live_surfaces() {
+        for (y, speed, expected) in [(1.86, 4.8, 20), (1.872, 1.6, 8)] {
+            let mut g = PileUp::new(4);
+            g.core.first_drop = 0.0;
+            let pos = Vec2::new(0.25, y);
+            g.core.extras.bumpers.push(StaticBumper::still(pos, 0.05));
+            g.placed.push(pos);
+            g.core.apply();
+            g.core.sim.spawn_ball_at(1, Vec2::new(0.25, if speed > 4.0 { 1.955 } else { 1.960 }), -Vec2::Y * speed, None);
+            for _ in 0..3 { g.step(1.0 / 120.0); }
+            // Lethal first hit removes the third surface. The slower case
+            // reaches the roof and separates even though the endpoint does not.
+            assert_eq!(g.score(), expected);
+            if speed > 4.0 {
+                assert!(g.placed.is_empty());
+            } else {
+                assert_eq!(g.sim().rock_hp(0), 0);
+            }
+        }
+    }
+
+    #[test]
     fn ricochet_uses_arrival_speed_and_contacts_must_separate() {
         let mut g = PileUp::new(4);
         g.core.first_drop = 100.0;
@@ -184,7 +287,8 @@ mod tests {
             .spawn_ball_at(1, Vec2::new(0.5, 1.7), -Vec2::Y * 4.8, None);
         g.step(0.01);
         assert_eq!(g.score(), wall_points(4.8));
-        g.core.impact(1, Some(0), p, 4.8);
+        assert!(g.core.extras.bumpers.is_empty());
+        assert_eq!(g.sim().fragments().count(), 5);
         assert_eq!(g.score(), 10);
         g.step(0.25);
         assert!(g.score() > 10);

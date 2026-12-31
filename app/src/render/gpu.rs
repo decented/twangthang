@@ -28,16 +28,16 @@ pub fn instance_with(backends: wgpu::Backends) -> wgpu::Instance {
     wgpu::Instance::new(wgpu::InstanceDescriptor { backends, ..wgpu::InstanceDescriptor::new_without_display_handle() })
 }
 
-/// A device and surface for `window`: every backend first (Vulkan where it
-/// exists), and if that can't open a device, OpenGL ES alone (a new GPU
-/// driver whose Vulkan device fails still gets a game). `gl_only`: straight
-/// to OpenGL ES (the first device kept failing).
+/// Try Vulkan first on Android and all backends elsewhere, then OpenGL ES
+/// alone if opening fails. `gl_only` goes straight to OpenGL ES.
 pub fn open_for_window(window: Arc<winit::window::Window>, gl_only: bool) -> Result<(Gpu, wgpu::Surface<'static>), String> {
     let first = (|| {
         if gl_only {
             return Err("the last device kept failing".to_string());
         }
-        let instance = instance();
+        // A Vulkan surface can hold the Android window even when GLES is
+        // selected. Give each backend its own attempt at the window.
+        let instance = if cfg!(target_os = "android") { instance_with(wgpu::Backends::PRIMARY) } else { instance() };
         let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
         let gpu = pollster::block_on(Gpu::new(instance, Some(&surface)))?;
         Ok::<_, String>((gpu, surface))
@@ -70,11 +70,18 @@ impl Gpu {
         let info = adapter.get_info();
         log::info!("GPU adapter: {} ({:?})", info.name, info.backend);
         crate::platform::crash::note_gpu(&format!("{} ({:?}; driver {} {})", info.name, info.backend, info.driver, info.driver_info));
+        // GLES 3.0 can report zero compute and storage limits. The scene
+        // and egui use render passes with uniforms and sampled textures.
+        let limits = if info.backend == wgpu::Backend::Gl {
+            wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            wgpu::Limits::downlevel_defaults()
+        };
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("twang_device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+                required_limits: limits.using_resolution(adapter.limits()),
                 ..Default::default()
             })
             .await

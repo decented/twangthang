@@ -145,6 +145,18 @@ impl SkillBot {
         self.bot = BotController::with_tuning(BotTuning::at_skill(skill), self.seed.wrapping_add(self.retunes * 0x9E37));
     }
 
+    // Only a real skill change replaces the controller. A no-op must
+    // preserve even delayed observations and the current RNG position.
+    fn set_match_skill(&mut self, skill: f32, field: Option<&twang_core::FieldSim>) {
+        let before = self.retunes;
+        self.set_skill(skill);
+        if self.retunes != before {
+            if let Some(sim) = field {
+                self.bot.resume_live_band(sim);
+            }
+        }
+    }
+
     /// Call before `session.update(now)` each frame. As a ghost, it drops a bumper
     /// on a random living field whenever it may.
     pub fn drive(&mut self, session: &mut ClientSession, now: u64) {
@@ -168,8 +180,8 @@ impl SkillBot {
             return;
         }
         if let Some(sim) = session.sim() {
-            let t = self.bot.update(sim, dt);
-            session.set_touches(&t);
+            let hands = self.bot.match_touches(sim, dt);
+            session.set_touches(hands.as_ref().map_or(&[][..], |pair| &pair[..]));
         }
     }
 }
@@ -339,7 +351,11 @@ impl PracticeMatch {
     pub fn set_bot_skill(&mut self, skill: f32) {
         self.skill = skill;
         for b in &mut self.bots {
-            b.player.set_skill(skill);
+            let field = match b.session.phase() {
+                ClientPhase::Playing if !b.session.is_ghost() => b.session.sim(),
+                _ => None,
+            };
+            b.player.set_match_skill(skill, field);
         }
     }
 
@@ -428,6 +444,17 @@ impl PracticeMatch {
             ap.drive(&mut self.me, now);
         }
         let evs = self.me.update(now);
+        // Every field has stepped before handoff, so player and bot receive
+        // exactly the same warning window independent of update order.
+        let mut exits = self.me.practice_exits();
+        for bot in &mut self.bots { exits.extend(bot.session.practice_exits()); }
+        for e in exits {
+            if self.me.my_slot() == Some(e.to) {
+                self.me.practice_arrival(e);
+            } else if let Some(bot) = self.bots.iter_mut().find(|b| b.session.my_slot() == Some(e.to)) {
+                bot.session.practice_arrival(e);
+            }
+        }
         if let Some(sim) = self.me.sim() {
             self.fed += (ms as f64 / 1000.0).min(0.1);
             let st = sim.time();
@@ -460,6 +487,137 @@ impl PracticeMatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_asteroid_crossings_warn_player_and_bot_once() {
+        // Two staggered host drops, one per field. Each hits a fresh rock
+        // for six points before the other field's incoming chips can land.
+        let t = Tunables {
+            respawn_speed: 3.15,
+            entry_x_min: 0.49,
+            entry_x_max: 0.51,
+            entry_max_angle_deg: 12.0,
+            ..Default::default()
+        };
+        assert_eq!(twang_session::sanity::tunables_ok(&t), Ok(()));
+        let mut m = PracticeMatch::with_balls(1, Difficulty::Normal.skill(), "Me", 0, 42, t, Some(2));
+        let centre = Vec2::new(0.5, 1.84);
+        m.set_field_extras(&twang_core::FieldExtras {
+            no_schedule: true,
+            must_touch: true,
+            bumpers: vec![twang_core::StaticBumper::still(centre, 0.05)],
+            ..Default::default()
+        });
+        m.start();
+
+        let mut intact = [false; 2];
+        let mut broken = [false; 2];
+        let mut pending: [Vec<(f32, Vec2)>; 2] = [vec![], vec![]];
+        let mut previous: [Vec<(Vec2, Vec2, f32)>; 2] = [vec![], vec![]];
+        let mut received = [0; 2];
+        for frame in 0..390 {
+            m.advance(1.0 / 60.0);
+            for (i, session) in [&m.me, &m.bots[0].session].into_iter().enumerate() {
+                let Some(sim) = session.sim() else { continue };
+                if sim.rock_hp(0) == 5 {
+                    assert!(!broken[i]);
+                    intact[i] = true;
+                } else if !broken[i] {
+                    assert!(intact[i]);
+                    assert_eq!(sim.rock_hp(0), 0);
+                    assert!(sim.rock_bursts().iter().any(|&(p, n, _)| p == centre && n == 5));
+                    broken[i] = true;
+                    // Project the observed fan to the divider independently
+                    // of the exit queue. Rays hitting a side first stay out.
+                    assert_eq!(sim.chip_views().count(), 5);
+                    for chip in sim.chip_views() {
+                        let v = chip.velocity;
+                        if v.y <= 0.0 { continue; }
+                        let flight = (2.0 - chip.pos.y) / v.y;
+                        let x = chip.pos.x + flight * v.x;
+                        if x > 0.0 && x < 1.0 && chip.age + flight <= 0.34 {
+                            let slope = (-v.x / v.y).clamp(-1.0, 1.0);
+                            pending[1 - i].push((1.0 - x, Vec2::new(slope, -1.0).normalize()));
+                        }
+                    }
+                    assert!(pending[1 - i].iter().any(|(x, d)| (x - 0.5).abs() > 0.001 && d.x.abs() > 0.001));
+                }
+
+                // The receipt frame may span multiple samples at zero progress.
+                // A replay after expiry must consume a second expectation and fail.
+                let cues: Vec<_> = sim.shard_warnings().collect();
+                for (j, &(p, d, progress)) in cues.iter().enumerate() {
+                    assert!(!cues[..j].iter().any(|&(q, e, _)| p == q && d == e));
+                    if let Some(&(_, _, last)) = previous[i].iter().find(|&&(q, e, _)| p == q && d == e) {
+                        assert!(progress >= last);
+                        continue;
+                    }
+                    assert_eq!(progress, 0.0);
+                    assert_eq!(p.y, 2.0);
+                    let k = pending[i].iter().position(|&(x, dir)| {
+                        (x - p.x).abs() < 0.0001 && dir.distance(d) < 0.0001
+                    }).unwrap_or_else(|| panic!("unexpected cue on field {i} at frame {frame}: {p:?} {d:?}"));
+                    pending[i].swap_remove(k);
+                    received[i] += 1;
+                }
+                previous[i] = cues;
+            }
+        }
+        assert_eq!(broken, [true, true]);
+        assert!(received.iter().all(|&n| n > 0));
+        assert!(pending.iter().all(Vec::is_empty));
+        assert!(previous.iter().all(Vec::is_empty));
+        assert_eq!(m.host().violations().1, 0);
+    }
+
+    #[test]
+    fn live_retune_keeps_noop_parity_and_reseeds_each_playing_field() {
+        let bytes = |bot: &BotController| serde_json::to_vec(bot).unwrap();
+        for kind in [PracticeKind::Duel, PracticeKind::Party] {
+            for hz in [20, 30, 60] {
+                let dt = 1.0 / hz as f32;
+                let mut m = PracticeMatch::new(kind, Difficulty::Hard, "Me", 0, 1070);
+                m.set_bot_skill(0.93);
+                for b in &m.bots {
+                    let fresh = BotController::with_tuning(BotTuning::at_skill(0.93),
+                        b.player.seed.wrapping_add(0x9E37));
+                    assert_eq!(bytes(&b.player.bot), bytes(&fresh));
+                }
+                m.set_autopilot(true);
+                m.start();
+                for _ in 0..hz * 10 {
+                    m.advance(dt);
+                    if m.bots.iter().all(|b| *b.session.phase() == ClientPhase::Playing
+                        && b.session.sim().is_some_and(|s| s.band_view().width > 0.0)) {
+                        break;
+                    }
+                }
+                for (i, skill) in [0.85, 1.05].into_iter().enumerate() {
+                    let mut expected = Vec::new();
+                    for b in &m.bots {
+                        assert_eq!(*b.session.phase(), ClientPhase::Playing);
+                        let sim = b.session.sim().unwrap();
+                        assert!(sim.band_view().width > 0.0);
+                        let seed = b.player.seed.wrapping_add((i as u64 + 2) * 0x9E37);
+                        let mut fresh = BotController::with_tuning(BotTuning::at_skill(skill), seed);
+                        fresh.resume_live_band(sim);
+                        expected.push(bytes(&fresh));
+                    }
+                    m.set_bot_skill(skill);
+                    for (b, want) in m.bots.iter().zip(expected) {
+                        assert_eq!(bytes(&b.player.bot), want);
+                    }
+                    m.advance(dt);
+                    let before: Vec<_> = m.bots.iter().map(|b| bytes(&b.player.bot)).collect();
+                    m.set_bot_skill(skill);
+                    for (b, want) in m.bots.iter().zip(before) {
+                        assert_eq!(b.player.retunes, i as u64 + 2);
+                        assert_eq!(bytes(&b.player.bot), want);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn custom_item_frequency_endpoints_are_valid_and_disable_items() {

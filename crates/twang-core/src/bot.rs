@@ -243,6 +243,134 @@ mod tests {
     use crate::tunables::Tunables;
 
     #[test]
+    fn live_retune_tracks_moving_band_and_finishes_real_catch() {
+        use crate::{FieldEvent, FieldLayout, Mode};
+        for hz in [20, 30, 60] {
+            let dt = 1.0 / hz as f32;
+            for sign in [-1.0_f32, 1.0] {
+                for held in [false, true] {
+                    let mut sim = FieldSim::new(FieldLayout::new(Mode::Duel, vec![1]), Tunables::default(), 0);
+                    assert!(sim.grip().is_none());
+                    let empty = sim.clone();
+                    let mid = Vec2::new(0.5 + sign * 0.27, 0.5);
+                    let half = Vec2::new(0.0775, -sign * 0.006);
+                    let start = mid - Vec2::X * (sign * 0.012);
+                    sim.set_touches(&touches_for_ends(start - half, start + half, sim.tunables()));
+                    sim.step(dt);
+                    if held {
+                        sim.spawn_ball_at(5, start + Vec2::Y * 0.09, -Vec2::Y, None);
+                        for _ in 0..hz / 3 {
+                            sim.step(dt);
+                        }
+                        assert_eq!(sim.band_view().held_ball, Some(5));
+                    } else {
+                        sim.spawn_ball_at(7, Vec2::new(1.0 - mid.x, 1.55), -Vec2::Y, None);
+                    }
+                    let prior = sim.band_view();
+                    sim.set_touches(&touches_for_ends(mid - half, mid + half, sim.tunables()));
+                    sim.step(dt);
+                    let v = sim.band_view();
+                    assert!((v.a.x - prior.a.x) * sign > 0.01);
+                    assert_eq!(v.held_ball, held.then_some(5));
+                    let p = BotTuning::at_skill(1.0);
+                    let mut cold = BotController::with_tuning(p, 1070);
+                    let mut hot = cold.clone();
+                    hot.resume_live_band(&sim);
+                    assert_eq!(cold.clone().rng.gen::<u64>(), hot.clone().rng.gen::<u64>());
+                    assert_eq!(hot.reaction, p.reaction_base);
+                    assert!(hot.seen.is_empty() && hot.plan_ball.is_none() && !hot.plan_catch);
+                    assert!(hot.aim_point.is_none());
+                    let axis = Vec2::new(hot.tilt.cos(), -hot.tilt.sin());
+                    assert!((axis * hot.width).distance(v.b - v.a) < 1e-5);
+                    assert_eq!(hot.hold_time, v.hold_charge * sim.tunables().hold_charge_time);
+                    let x = (v.a.x + v.b.x) * 0.5;
+                    assert_eq!(hot.target_x, x);
+
+                    // Replay each command on a fresh copy of the original empty
+                    // field. Its first activation adopts band_targets directly.
+                    // Do not redraw either controller or split the live step.
+                    let command = |hands: &[Vec2; 2]| {
+                        let mut probe = empty.clone();
+                        probe.set_touches(hands);
+                        probe.step(dt);
+                        probe.band_view()
+                    };
+                    let case = format!("{hz} Hz sign={sign} held={held} from={:?}/{:?}", v.a, v.b);
+                    let mut legacy = sim.clone();
+                    let old_hands = cold.match_touches(&sim, dt).expect(&case);
+                    let requested = command(&old_hands);
+                    legacy.set_touches(&old_hands);
+                    let old_events = legacy.step(dt);
+                    let old = legacy.band_view();
+                    let trace = format!("{case} cold cmd={:?}/{:?} got={:?}/{:?} cooldown={} events={old_events:?}",
+                        requested.a, requested.b, old.a, old.b, old.cooldown_frac);
+                    let cx = (requested.a.x + requested.b.x) * 0.5;
+                    assert!((cx - 0.5).abs() < 1e-5 && (cx - x).abs() > p.hand_speed * dt, "{trace}");
+                    let fraction = if held { 0.5 } else { 1.0 };
+                    assert!(old.a.distance(v.a.lerp(requested.a, fraction)) < 1e-5
+                        && old.b.distance(v.b.lerp(requested.b, fraction)) < 1e-5, "{trace}");
+                    let snaps: Vec<_> = old_events.iter().filter_map(|e| match e {
+                        FieldEvent::BandSnapped { reason, ball } => Some((*reason, *ball)),
+                        _ => None,
+                    }).collect();
+                    let released: Vec<_> = old_events.iter().filter_map(|e| match e {
+                        FieldEvent::Snapped { id } => Some(*id),
+                        _ => None,
+                    }).collect();
+                    assert!(!old_events.iter().any(|e| matches!(e,
+                        FieldEvent::Fired { .. } | FieldEvent::Dropped { .. })), "{trace}");
+                    if held {
+                        assert!((requested.width - (p.taut_width - p.width_rate * dt)).abs() < 1e-5, "{trace}");
+                        assert_eq!(snaps, vec![(crate::SnapReason::Rate, Some(5))], "{trace}");
+                        assert_eq!(released, vec![5], "{trace}");
+                        assert_eq!(old.state, BandState::Snapped, "{trace}");
+                        assert_eq!(old.held_ball, None, "{trace}");
+                        // At 120 Hz the snap freezes the ends on tick 3/6, 2/4 or 1/2.
+                        let since_snap = (1.0 - old.cooldown_frac) * sim.tunables().snap_cooldown;
+                        assert!((since_snap - dt * 0.5).abs() < 1e-5, "{trace}");
+                    } else {
+                        assert!(snaps.is_empty() && released.is_empty(), "{trace}");
+                        assert!(((old.a.x + old.b.x) * 0.5 - x).abs() > p.hand_speed * dt, "{trace}");
+                    }
+
+                    let hands = hot.match_touches(&sim, dt).expect(&case);
+                    let target = command(&hands);
+                    sim.set_touches(&hands);
+                    let events = sim.step(dt);
+                    let after = sim.band_view();
+                    let trace = format!("{case} hot cmd={:?}/{:?} got={:?}/{:?} events={events:?}",
+                        target.a, target.b, after.a, after.b);
+                    for pose in [&target, &after] {
+                        assert!(((pose.a.x + pose.b.x) * 0.5 - x).abs() <= p.hand_speed * dt + 1e-5, "{trace}");
+                        assert!((pose.width - v.width).abs() <= p.width_rate * dt + 1e-5, "{trace}");
+                    }
+                    assert!(after.a.distance(target.a) < 1e-5 && after.b.distance(target.b) < 1e-5, "{trace}");
+                    assert_eq!(after.held_ball, v.held_ball, "{trace}");
+                    assert!(!events.iter().any(|e| matches!(e, FieldEvent::BandSnapped { .. }
+                        | FieldEvent::Dropped { .. } | FieldEvent::Fired { .. })), "{trace}");
+                    if held {
+                        assert!(after.hold_charge > v.hold_charge, "{trace}");
+                        let mut fired = 0;
+                        for frame in 0..hz {
+                            let hands = hot.match_touches(&sim, dt).unwrap();
+                            sim.set_touches(&hands);
+                            for e in sim.step(dt) {
+                                match e {
+                                    FieldEvent::Fired { id: 5, .. } => fired += 1,
+                                    FieldEvent::BandSnapped { .. } | FieldEvent::Dropped { .. } =>
+                                        panic!("{trace} lost hold on follow-up frame {frame}: {e:?}"),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        assert_eq!(fired, 1, "{trace}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn anchors_are_exact() {
         assert_eq!(BotTuning::at_skill(0.0), EASY);
         assert_eq!(BotTuning::at_skill(0.5), NORMAL);
@@ -393,6 +521,65 @@ impl BotController {
             hold_time: 0.0,
             aim_point: None,
         }
+    }
+
+    /// Seed a freshly retuned controller from its own live band. Keep the
+    /// new reaction delay, empty observation queue and new RNG untouched.
+    pub fn resume_live_band(&mut self, sim: &FieldSim) {
+        let v = sim.band_view();
+        if !matches!(v.state, BandState::Slack | BandState::Taut | BandState::Holding | BandState::Overcharged) {
+            return;
+        }
+        let span = v.b - v.a;
+        self.centre_x = (v.a.x + v.b.x) * 0.5;
+        self.target_x = self.centre_x;
+        self.width = v.width;
+        // update() uses (cos(tilt), -sin(tilt)) for the band axis.
+        self.tilt = (-span.y).atan2(span.x);
+        if v.held_ball.is_some() {
+            // Full charge already triggers the ordinary release path.
+            self.hold_time = v.hold_charge * sim.tunables().hold_charge_time;
+        }
+    }
+
+    /// Match-only input. Advance the normal ball plan and its RNG exactly once,
+    /// even on a frame where the player would lift both thumbs to dodge.
+    pub fn match_touches(&mut self, sim: &FieldSim, dt: f32) -> Option<[Vec2; 2]> {
+        let hands = self.update(sim, dt);
+        if self.lift_for_arrow(sim) { None } else { Some(hands) }
+    }
+
+    fn lift_for_arrow(&self, sim: &FieldSim) -> bool {
+        // No access to shard identities, velocity, power or local flights.
+        // Ignore blind impacts and prefer collecting a ball to abandoning it.
+        if !matches!(sim.band_state(), BandState::Taut | BandState::Slack)
+            || sim.shard_warnings().next().is_none()
+            || sim.balls().iter().any(|b| b.vel.y < 0.0)
+        {
+            return false;
+        }
+        let t = sim.tunables();
+        let band = sim.band_view();
+        let lead = crate::asteroids::lead(t);
+        // The arrow conveys heading but no speed. Use the same reference
+        // speed for everyone, including skill values between the presets.
+        let reaction = self.p.reaction_base + self.p.reaction_per_speed * t.base_ball_speed;
+        let window = reaction.clamp(0.10, 0.20);
+        // One lift must cover the rest of this cue even on custom settings.
+        if t.lift_cooldown <= window + t.sim_step { return false; }
+        let coarse = |x: f32| (x * 16.0).round() / 16.0;
+        sim.shard_warnings().any(|(origin, dir, progress)| {
+            let elapsed = (progress * 10.0).floor() * 0.1 * lead;
+            if elapsed < reaction || lead - elapsed > window || dir.y >= 0.0 {
+                return false;
+            }
+            // Read the on-screen arrow in rough bins. No bounce prediction
+            // or knowledge of a rock which might intercept it first.
+            let slope = (dir.x / -dir.y * 8.0).round() / 8.0;
+            let row = coarse((band.a.y + band.b.y) * 0.5);
+            let x = coarse(origin.x) + slope * (origin.y - row);
+            (coarse(band.a.x)..=coarse(band.b.x)).contains(&x)
+        })
     }
 
     /// Where a ball will cross `y`, unfolding side-wall bounces.

@@ -2502,6 +2502,10 @@ mod tests {
     /// joiners join by LAN address and token alone (no room code) when
     /// `by_address`.
     fn seated_room_on(host_clock: Option<HostClock>, by_address: bool) -> Room {
+        seated_with_rules(host_clock, by_address, Tunables::default())
+    }
+
+    fn seated_with_rules(host_clock: Option<HostClock>, by_address: bool, rules: Tunables) -> Room {
         let one_room = ONE_ROOM.lock().unwrap_or_else(|e| e.into_inner());
         // The host clock starts with the room: the wait for the lock is not
         // session time.
@@ -2533,7 +2537,7 @@ mod tests {
                 "Armed",
                 "Host",
                 Style::palette(0),
-                Tunables::default(),
+                rules,
             ),
             Some(c) => OnlineMatch::host_on(
                 Clock::Manual(c.ms.clone()),
@@ -2548,7 +2552,7 @@ mod tests {
                 "Armed",
                 "Host",
                 Style::palette(0),
-                Tunables::default(),
+                rules,
             ),
         };
         let host_setup = setup(&cfg, &host_id);
@@ -2626,7 +2630,10 @@ mod tests {
     /// [`seated_room`] armed: the host chooses "Backup", its person says yes,
     /// and every phone reads `Armed`.
     fn armed_room() -> Room {
-        let mut room = seated_room();
+        arm_seated(seated_room())
+    }
+
+    fn arm_seated(mut room: Room) -> Room {
         let all = [true, true, true];
         let seat = slot_of(&room.phones[0], "Backup");
         room.phones[0].choose_backup(seat);
@@ -2647,6 +2654,118 @@ mod tests {
             "the armed host keeps its room"
         );
         room
+    }
+
+    /// Real QUIC clients and host images. Stage only legal room settings
+    /// and human inputs so a single fast delivery can exercise the grant.
+    #[test]
+    #[ignore = "bounded three-phone loopback with real clocks"]
+    fn armed_ghost_surplus_crossing_survives_takeover() {
+        let t = Tunables {
+            min_ball_speed: 3.2,
+            base_ball_speed: 3.2,
+            max_ball_speed: 3.2,
+            respawn_speed: 3.2,
+            max_width: 1.1,
+            bumper_radius: 0.12,
+            wells_per_window_min: 0,
+            wells_per_window_max: 0,
+            hole_life: 0.0,
+            ..Tunables::default()
+        };
+        let mut room = arm_seated(seated_with_rules(None, false, t));
+        let all = [true; 3];
+        // Only the original host leaves its field undefended.
+        for p in &mut room.phones[1..] {
+            p.set_touches(&[Vec2::new(0.02, 0.14), Vec2::new(0.98, 0.14)]);
+        }
+        assert_eq!(room.phones[0].start(), Ok(()));
+        room.run_within(&all, 45, "host eliminated, both survivors still playing", |p| {
+            p[0].me().is_ghost() && p.iter().all(|m| is_armed(&m.migration_state()))
+        });
+        let ghost = room.phones[0].me().my_slot().unwrap();
+        let check = |p: &[OnlineMatch]| {
+            for (i, m) in p.iter().enumerate() {
+                assert!(is_armed(&m.migration_state()), "seat {i}: {:?}", m.migration_state());
+                assert!(matches!(m.me().phase(), ClientPhase::Playing));
+                assert_eq!(m.me().is_ghost(), i == 0);
+                assert!(m.migration_ended().is_none());
+            }
+        };
+        let times = |p: &[OnlineMatch]| [1, 2].map(|i| p[i].me().sim().unwrap().time());
+        let mut shot = None;
+        // Time one tap ahead of a visible incoming ball. A high central
+        // asteroid gives the fan a clear path over the dividing line.
+        room.run_within(&all, 20, "incoming ball near the centre", |p| {
+            check(p);
+            for i in [1, 2] {
+                for b in p[i].me().sim().unwrap().balls() {
+                    if b.vel.y < -1.0 && b.pos.y > 1.82 && b.vel.length() > 3.05 {
+                        let x = b.pos.x + b.vel.x * ((1.55 - b.pos.y) / b.vel.y);
+                        if (0.32..=0.68).contains(&x) {
+                            shot = Some((i, Vec2::new(x, 1.55)));
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        });
+        let (i, pos) = shot.unwrap();
+        let j = 3 - i;
+        let slot = room.phones[i].me().my_slot().unwrap();
+        let now = room.phones[0].now();
+        let before = times(&room.phones);
+        room.phones[0].client_command(move |c| {
+            assert!(c.set_ghost_target(slot));
+            assert!(c.place_bumper(pos, now));
+        });
+        let mut burst = false;
+        let mut received = false;
+        room.run_within(&all, 5, "grant, surplus burst and crossing", |p| {
+            check(p);
+            let field = p[i].me().sim().unwrap();
+            if !burst && field.rock_bursts().iter().any(|b| b.0 == pos && b.1 == 5) {
+                burst = true;
+                eprintln!("five fragments on phone {i}");
+            }
+            if !received && p[j].me().sim().unwrap().shard_warnings().next().is_some() {
+                received = true;
+                eprintln!("arrival on phone {j}");
+            }
+            burst && received
+        });
+        let placements = room.events[i].iter().filter(|e| {
+            matches!(e, SessionEvent::BumperPlaced { by } if *by == ghost)
+        }).count();
+        assert_eq!(placements, 1);
+        eprintln!("one grant from {ghost:?} on phone {i} at {pos:?}");
+        let crossed = times(&room.phones);
+        room.run_within(&all, 5, "armed play after delivery", |p| {
+            check(p);
+            let t = times(p);
+            (0..2).all(|k| t[k] > crossed[k] + 0.5 && t[k] > before[k])
+        });
+        eprintln!("both fields advanced {before:?} -> {crossed:?} -> {:?}", times(&room.phones));
+        // Kill the original host exactly as in the existing takeover test.
+        let alive = [false, true, true];
+        room.run(&alive, 15, "both survivors resumed", |p| {
+            p[1..].iter().all(|m| after_takeover(&m.migration_state()))
+        });
+        assert!(room.phones[1].is_host());
+        assert_eq!(room.phones[1].authority().unwrap().human_count(), 2);
+        let resumed = times(&room.phones);
+        room.run_within(&alive, 5, "both resumed fields advance", |p| {
+            for m in &p[1..] {
+                assert!(after_takeover(&m.migration_state()));
+                assert!(m.migration_ended().is_none() && !m.me().is_ghost());
+                assert!(matches!(m.me().phase(), ClientPhase::Playing));
+            }
+            let t = times(p);
+            (0..2).all(|k| t[k] > resumed[k] + 0.5)
+        });
+        assert!(room.told[1..].iter().all(Vec::is_empty));
+        eprintln!("both resumed {resumed:?} -> {:?}", times(&room.phones));
     }
 
     /// [`armed_room`] in a match: every phone played by its bot, all playing.

@@ -652,6 +652,18 @@ impl ClientSession {
             crate::sanity::tunables_ok(sim.tunables())
                 .map_err(|_| Error::Invalid("retained field tunables"))?;
             sim.validate_checkpoint().map_err(Error::Invalid)?;
+            if self.start.as_ref().is_none_or(|st| st.seed != sim.layout().seed) {
+                return Err(Error::Invalid("retained field epoch"));
+            }
+        }
+        for (&owner, pair) in &self.snapshots {
+            let Some(st) = &self.start else { return Err(Error::Invalid("retained frame without start")) };
+            for (snap, _) in pair.prev.iter().chain(std::iter::once(&pair.latest)) {
+                if snap.owner != owner || snap.rocks.epoch != st.seed || !st.slots.contains(&owner)
+                    || !crate::sanity::snapshot_ok(snap, &st.tunables, u64::MAX) {
+                    return Err(Error::Invalid("retained remote field"));
+                }
+            }
         }
         Ok(())
     }
@@ -933,7 +945,8 @@ impl ClientSession {
         use decented_net::migration::Error;
         let root = &endpoint.descriptor().root;
         let digest = root.digest()?;
-        if root.game_version != u32::from(proto::PROTO_VERSION) {
+        if root.game_version != u32::from(proto::PROTO_VERSION)
+            || root.checkpoint_version != crate::host::checkpoint::SCHEMA {
             return Err(Error::Invalid("native migration protocol"));
         }
         let member = root.member(endpoint.player())?;
@@ -994,7 +1007,8 @@ impl ClientSession {
         promotion: &decented_net::migration::Promotion,
     ) -> decented_net::migration::Result<()> {
         use decented_net::migration::Error;
-        if root.game_version != u32::from(proto::PROTO_VERSION) {
+        if root.game_version != u32::from(proto::PROTO_VERSION)
+            || root.checkpoint_version != crate::host::checkpoint::SCHEMA {
             return Err(Error::Invalid("native migration protocol"));
         }
         promotion.verify(&root.context()?)?;
@@ -1473,6 +1487,11 @@ impl ClientSession {
     pub fn sim(&self) -> Option<&FieldSim> {
         self.sim.as_ref()
     }
+
+    #[cfg(test)]
+    pub(crate) fn asteroid_test_field(&mut self) -> &mut FieldSim {
+        self.sim.as_mut().unwrap()
+    }
     pub fn match_state(&self) -> Option<&MatchStateView> {
         self.state.as_ref()
     }
@@ -1674,6 +1693,21 @@ impl ClientSession {
         }
     }
 
+    /// Only local Climb and custom matches have field fixtures. They
+    /// never become a placement grant on a remote phone.
+    pub fn practice_exits(&mut self) -> Vec<twang_core::ShardExit> {
+        if self.extras.is_none() { return vec![]; }
+        let exits = self.sim.as_mut().map_or_else(Vec::new, |s| s.take_shard_exits(true));
+        if self.phase == ClientPhase::Playing && !self.ghost { exits } else { vec![] }
+    }
+
+    /// Hand a static rock chip to its opponent on the same loopback hub.
+    pub fn practice_arrival(&mut self, e: twang_core::ShardExit) -> bool {
+        self.phase == ClientPhase::Playing && !self.ghost && self.extras.is_some()
+            && matches!(e.source, twang_core::RockSource::Fixture(_))
+            && self.sim.as_mut().is_some_and(|s| s.warn_shard(e, 0))
+    }
+
     /// Give my own field a level's fixtures (Climb: static bumpers, target rings, fixed
     /// wells), now if a match is running and on every field I play from now on. Local
     /// only, like [`set_grip`](Self::set_grip): nothing is sent, so it is for a practice
@@ -1770,8 +1804,9 @@ impl ClientSession {
             return false;
         }
         let Some(target) = self.ghost_target else { return false };
+        let Some(epoch) = self.start.as_ref().map(|s| s.seed) else { return false };
         self.last_bumper = Some(self.clock.host_now(local_now));
-        self.send(&ToHost::PlaceBumper { target, pos });
+        self.send(&ToHost::PlaceBumper { epoch, target, pos });
         true
     }
 
@@ -1842,6 +1877,13 @@ impl ClientSession {
             self.spawn_due(host_now);
             if let Some(sim) = self.sim.as_mut() {
                 let evs = sim.step(dt);
+                let mut exits = sim.take_shard_exits(false);
+                if !self.ghost && self.phase == ClientPhase::Playing {
+                    exits.sort_by_key(|e| (e.to, e.placement, e.index));
+                    for fan in exits.chunk_by(|a,b| a.to == b.to && a.placement == b.placement) {
+                        self.send(&ToHost::Shards(fan.to_vec()));
+                    }
+                }
                 for ev in evs {
                     self.on_field_event(&ev, host_now);
                     self.events.push(SessionEvent::Field(ev));
@@ -2092,10 +2134,23 @@ impl ClientSession {
                     sim.remove_ball(ball);
                 }
             }
-            ToClient::BumperPlaced { by, pos } => {
-                let fits = self.start.as_ref().is_some_and(|s| crate::sanity::in_field(pos, &s.tunables, 0.0));
+            ToClient::Shards { delivery, chips } => {
+                if self.phase != ClientPhase::Playing || self.ghost || chips.is_empty()
+                    || chips.len() > 5 || delivery == 0 || delivery.checked_add(chips.len() as u64).is_none() {
+                    return;
+                }
+                let (Some(sim), Some(st)) = (&mut self.sim, &self.start) else { return };
+                for (i, e) in chips.into_iter().enumerate() {
+                    let twang_core::RockSource::Ghost(by) = e.source else { continue };
+                    if by != e.from && by != e.to && st.slots.contains(&by) && st.slots.contains(&e.from) {
+                        sim.warn_shard(e, delivery + i as u64);
+                    }
+                }
+            }
+            ToClient::BumperPlaced { epoch, serial, by, pos } => {
+                let fits = self.start.as_ref().is_some_and(|s| s.seed == epoch && s.slots.contains(&by) && crate::sanity::in_field(pos, &s.tunables, 0.0));
                 if let (Some(sim), true) = (self.sim.as_mut(), fits) {
-                    if sim.place_bumper(by, pos) {
+                    if sim.place_ordered(epoch, serial, by, pos) {
                         self.events.push(SessionEvent::BumperPlaced { by });
                     }
                 }
@@ -2326,6 +2381,7 @@ impl ClientSession {
         let lanes = if self.seeded_order { opponents_in_display_order(info.seed, &info.slots, &info.slots, me) } else { opponents(&info.slots, me) };
         let layout = layout_for_with(info.mode, me, &lanes, info.seed, &info.tunables);
         let mut sim = FieldSim::new(layout, info.tunables.clone(), me);
+        sim.enable_match_asteroids();
         // Only my own handicap runs on my field.
         if let Some(i) = info.slots.iter().position(|&s| s == me) {
             sim.set_handicap(info.handicaps[i]);
@@ -2392,7 +2448,7 @@ impl ClientSession {
         // Thumbnails draw these: nothing non-finite or off the field.
         // The host relays only snapshots that are not from the future; so do we.
         let elapsed = self.match_time_ms(now).unwrap_or(0);
-        if !self.start.as_ref().is_some_and(|st| crate::sanity::snapshot_ok(&s, &st.tunables, elapsed)) {
+        if !self.start.as_ref().is_some_and(|st| st.seed == s.rocks.epoch && st.slots.contains(&s.owner) && crate::sanity::snapshot_ok(&s, &st.tunables, elapsed)) {
             return;
         }
         match self.snapshots.get_mut(&s.owner) {
@@ -3016,7 +3072,7 @@ mod migration_transaction_tests {
             app: "twang-native-security-test".into(),
             transport_version: 7,
             game_version: u32::from(proto::PROTO_VERSION),
-            checkpoint_version: 1,
+            checkpoint_version: crate::host::checkpoint::SCHEMA,
             host: original.public_key().to_bytes(),
             standby: standby.public_key().to_bytes(),
             controller: original.public_key().to_bytes(),

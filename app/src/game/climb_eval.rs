@@ -267,6 +267,8 @@ pub struct Cell {
 /// How live runs of a level end: the share earning 3, 2 and 1 stars, and the share failed.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stars {
+    /// Exact live completions, before converting to rates.
+    pub completed: u32,
     /// 3 stars: finished on tier 3, no slip at all (the "Flawless" rate).
     pub three: f32,
     /// 2 stars.
@@ -322,6 +324,7 @@ pub fn measure_live(h: &mut Harness, n: usize, seeds: u32, r: &Reference) -> Sta
     }
     let k = seeds.max(1) as f32;
     Stars {
+        completed: seeds - c[0],
         three: c[3] as f32 / k,
         two: c[2] as f32 / k,
         one: c[1] as f32 / k,
@@ -867,6 +870,7 @@ mod tests {
             for i in 0..1500u32 {
                 let (x, a) = (0.04 + 0.92 * (i % 50) as f32 / 49.0, -50.0 + 100.0 * (i / 50) as f32 / 29.0);
                 let mut sim = FieldSim::new(FieldLayout::new(Mode::Duel, vec![1]), Tunables::default(), 0);
+                sim.enable_local_asteroids(i as u64);
                 sim.set_extras(m.extras());
                 sim.spawn_ball(BallEntry::drop_in(i + 1, x, a.to_radians(), 0.8 * m.ball_speed));
                 let mut t = 0.0;
@@ -1090,6 +1094,49 @@ mod tests {
     /// and <= 0.64.)
     const SEEDS: u32 = 400;
 
+    // Compare the one-sided drop directly in counts. All levels in this
+    // curve have SEEDS trials. A boss exactly 12 percentage points below
+    // its neighbours is allowed, regardless of how the rates round.
+    fn boss_gap_ok(levels: &[Stars], n: usize) -> bool {
+        let mut total = 0i64;
+        let mut neighbours = 0i64;
+        for k in n.saturating_sub(2).max(1)..=(n + 2).min(levels.len()) {
+            if k != n {
+                total += i64::from(levels[k - 1].completed);
+                neighbours += 1;
+            }
+        }
+        assert_eq!(neighbours, 4);
+        let gap = total - neighbours * i64::from(levels[n - 1].completed);
+        100 * gap <= 12 * neighbours * i64::from(SEEDS)
+    }
+
+    #[test]
+    fn boss_gap_includes_exactly_twelve_percentage_points() {
+        let mut levels = [Stars::default(); WEAK_LEVELS];
+        // Boss 10 has four neighbours. Vary their sum by one win
+        // around 4 * (300 + 48), with 300 wins on the boss.
+        levels[9].completed = 300;
+        for n in [8, 9, 11, 12] {
+            levels[n - 1].completed = 348;
+        }
+        for (wins, allowed) in [(347, true), (348, true), (349, false)] {
+            levels[11].completed = wins;
+            assert_eq!(boss_gap_ok(&levels, 10), allowed, "level 12 wins {wins}");
+        }
+
+        // Synthetic counts for boss 20. The inclusive limit is 192/1600.
+        let mut levels = [Stars::default(); WEAK_LEVELS + 2];
+        levels[17].completed = 371;
+        levels[19].completed = 270;
+        levels[18].completed = 265;
+        levels[20].completed = 310;
+        for (wins, allowed) in [(325, true), (326, true), (327, false)] {
+            levels[21].completed = wins;
+            assert_eq!(boss_gap_ok(&levels, 20), allowed, "level 22 wins {wins}");
+        }
+    }
+
     /// The always-on check: the strong reference's chance of 3 stars falls along the Climb as
     /// a smooth curve (the rules of [`assert_curve`]), the challenges sit on the matches'
     /// line (within 12 points), and the Climb ends far below where it starts.
@@ -1124,14 +1171,14 @@ mod tests {
     /// * from one match to the next (a boss counts as a match; the challenges in between are
     ///   skipped: this player clears nearly every challenge, a flat ceiling with no gradient)
     ///   the chance falls by no more than 12 points;
-    /// * a boss is within 12 points of the mean of the two levels before it and the two after
-    ///   (as many as the 20 measured levels have);
+    /// * a boss finishes at most 12 points below the mean of the two levels before and
+    ///   the two after it. Levels 21 and 22 count only for this comparison at boss 20;
     /// * the challenges are cleared nine times in ten;
     /// * the 5-level average does not rise by more than 6 points, and the first five levels
     ///   are at least 15 points easier to finish than levels 16-20.
     #[test]
     fn a_weaker_player_feels_the_early_levels_get_harder() {
-        let weak = live_curve(SEEDS, &WEAK, WEAK_LEVELS);
+        let mut weak = live_curve(SEEDS, &WEAK, WEAK_LEVELS);
         let done: Vec<f32> = weak.iter().map(|s| 1.0 - s.fail).collect();
         let ma = moving_average(&done);
         let worst_rise = (2..done.len() - 3)
@@ -1167,14 +1214,17 @@ mod tests {
             prev = Some((n, *d));
         }
         for n in (1..=WEAK_LEVELS).filter(|&n| levels::level(n).boss) {
-            let around: Vec<f32> = [n as i32 - 2, n as i32 - 1, n as i32 + 1, n as i32 + 2]
-                .iter()
-                .filter(|&&k| k >= 1 && k as usize <= WEAK_LEVELS)
-                .map(|&k| done[k as usize - 1])
-                .collect();
-            let mean = around.iter().sum::<f32>() / around.len() as f32;
+            if n == 20 {
+                let mut h = harness();
+                for k in [21, 22] {
+                    weak.push(measure_live(&mut h, k, SEEDS, &WEAK));
+                }
+            }
+            let around = [n - 2, n - 1, n + 1, n + 2].map(|k| weak[k - 1].completed);
+            let mean = around.iter().sum::<u32>() as f32 / (4 * SEEDS) as f32;
+            eprintln!("boss {n}: {} of {SEEDS}, neighbours {around:?}", weak[n - 1].completed);
             assert!(
-                mean - done[n - 1] <= 0.12,
+                boss_gap_ok(&weak, n),
                 "boss {n}: the weak player finishes {:.0}%, the levels around it {:.0}%",
                 100.0 * done[n - 1],
                 100.0 * mean

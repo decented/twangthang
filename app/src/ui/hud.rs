@@ -236,18 +236,19 @@ pub fn draw_mini_field(canvas: &mut Canvas, r: Rect, v: Option<&FieldView>, rost
     for pl in &v.layout.planets {
         canvas.circle_add(map(pl.pos), 2.0, Rgba::hex(0x8b7bff).intensity(0.7 * dim));
     }
-    for b in &v.bumpers {
-        canvas.ring(map(b.pos), 2.5, 0.8, roster.rgba(b.by).intensity(1.2), 1.0);
+    let rock_start = canvas.len();
+    for (b, &hp) in v.bumpers.iter().zip(&v.ghost_hp) {
+        let col = roster.rgba(b.by).intensity(dim);
+        crate::game::rocks::draw_body(canvas, map(b.pos), (v.ghost_radius * k_px).max(2.5),
+            1 + b.pos.x.to_bits() % 89, col, col, 0.0, 0.0, 1.0, hp);
     }
-    // The level's own rocks: too small here for cracks, so a solid dot in the rock's colour, for
-    // a bounce in the thumbnail to come off.
     for b in &v.rocks {
-        let (c, rr) = (map(b.pos), (b.radius * k_px).max(2.4));
-        let col = b.tint();
-        canvas.glow(c, rr * 2.2, col.intensity(0.35 * dim));
-        canvas.circle(c, rr, col.intensity(0.3 * dim));
-        canvas.ring(c, rr, 1.0, col.whiten(0.2).intensity(1.9 * dim), 1.0);
+        let col = b.tint().intensity(dim);
+        crate::game::rocks::draw_body(canvas, map(b.pos), (b.radius * k_px).max(2.4),
+            b.look, col, col, 0.0, 0.0, 1.0, b.hp);
     }
+    crate::game::rocks::draw_effects(canvas, v, map, k_px, dim, roster);
+    canvas.clip_since(rock_start, r.min, r.max);
     if let Some(b) = &v.band {
         if matches!(b.state, BandState::Slack | BandState::Taut | BandState::Holding | BandState::Overcharged) {
             let pts: Vec<Vec2> = b.points.iter().step_by(4).chain(b.points.last()).map(|p| map(*p)).collect();

@@ -403,7 +403,19 @@ impl HostPresence {
     #[serde(with = "checkpoint::signature_map")]sigs: BTreeMap<Slot, [u8; 64]>,
 }
 
+/// At most five unique ordinals can cross from a placed ghost. Like ball
+/// exits, contact and heading belong to the field, admission to the host.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct FanGrant {
+    serial: u32,
+    owner: Slot,
+    used: u8,
+    impact: Option<(u8, bool, u8)>,
+}
+
 #[derive(Serialize, Deserialize)]struct Match {
+    grants: [Option<FanGrant>; MAX_PLAYERS],
+    delivery: u64,
     mode: Mode,
     /// The match seed (the well and hole schedules come from it).
     seed: u64,
@@ -474,6 +486,33 @@ struct SplitBucket {
 }
 
 impl Match {
+    fn authorize_shards(&mut self, sender: Slot, chips: &[twang_core::ShardExit], width: f32) -> Option<(Slot,u64)> {
+        let first = chips.first()?;
+        let twang_core::RockSource::Ghost(by) = first.source else { return None };
+        let mut grant = self.grants.get(by as usize).copied().flatten()?;
+        if chips.len() > 5 || sender != grant.owner || !self.alive.contains(&sender)
+            || !self.alive.contains(&first.to) || self.alive.contains(&by) { return None; }
+        let alive = self.alive_vec();
+        let canonical = opponents(&alive, sender);
+        let display = crate::routing::opponents_in_display_order(self.seed, &self.slots, &alive, sender);
+        for e in chips {
+            let (i, n) = (e.lane.0 as usize, e.lane.1 as usize);
+            if e.epoch != self.seed || e.from != sender || e.to != first.to || e.source != first.source
+                || e.placement != grant.serial || !e.valid(width) || n != canonical.len()
+                || (canonical.get(i) != Some(&e.to) && display.get(i) != Some(&e.to))
+                || grant.used & (1 << e.index) != 0 { return None; }
+            let impact = (e.power, e.secondary, ((e.velocity.length()-2.5)/0.7).round() as u8);
+            if grant.impact.is_some_and(|old| old != impact) { return None; }
+            grant.impact = Some(impact);
+            grant.used |= 1 << e.index;
+        }
+        let delivery = self.delivery.checked_add(1)?;
+        self.delivery = self.delivery.checked_add(chips.len() as u64)?;
+        self.grants[by as usize] = Some(grant);
+        Some((first.to, delivery))
+    }
+
+
     /// The living players, ascending: the input to `opponents()`.
     fn alive_vec(&self) -> Vec<Slot> {
         self.alive.iter().copied().collect()
@@ -1109,6 +1148,8 @@ impl HostAuthority {
             pending_respawns: Vec::new(),
             stats: BTreeMap::new(),
             last_bumper: HashMap::new(),
+            grants: [None; MAX_PLAYERS],
+            delivery: 0,
             winner: None,
             ended_at: None,
             state_dirty: true,
@@ -2086,7 +2127,7 @@ impl HostAuthority {
                     return;
                 }
                 if let Ok(ToHost::Snapshot(snap)) = proto::decode::<ToHost>(&bytes) {
-                    if snap.owner != slot {
+                    if snap.owner != slot || self.m.as_ref().is_none_or(|m| m.seed != snap.rocks.epoch) {
                         return;
                     }
                     let elapsed = self.m.as_ref().map_or(0, |m| self.now.saturating_sub(m.start_at));
@@ -2653,10 +2694,26 @@ impl HostAuthority {
                 // for it): top that up after the usual respawn delay, as after a goal.
                 self.on_ball_dead(m);
             }
-            ToHost::PlaceBumper { target, pos } => {
+            ToHost::Shards(chips) => {
+                if self.phase != HostPhase::Playing { return; }
+                // A chip can leave at most 340 ms after its rock breaks.
+                // Allow the same two seconds of sender skew as a ball exit.
+                let fresh = chips.first().is_some_and(|e| match e.source {
+                    twang_core::RockSource::Ghost(by) => m.last_bumper.get(&by).is_some_and(|placed|
+                        self.now.saturating_sub(*placed) <= (self.cfg.tunables.bumper_lifetime * 1000.0) as u64 + 2340),
+                    _ => false,
+                });
+                if !fresh { self.counters.bad_input += 1; return; }
+                if let Some((target, delivery)) = m.authorize_shards(slot, &chips, self.cfg.tunables.field_w) {
+                    self.send_slot(target, &ToClient::Shards { delivery, chips });
+                } else {
+                    self.counters.bad_input += 1;
+                }
+            }
+            ToHost::PlaceBumper { epoch, target, pos } => {
                 let t = &self.cfg.tunables;
                 let cooldown = ((t.bumper_lifetime + t.bumper_cooldown) * 1000.0) as u64;
-                let ok = m.slots.contains(&slot)
+                let ok = epoch == m.seed && m.slots.contains(&slot)
                     && !m.alive.contains(&slot)
                     && m.alive.contains(&target)
                     && target != slot
@@ -2666,8 +2723,12 @@ impl HostAuthority {
                     && (0.0..=t.field_h).contains(&pos.y);
                 if ok {
                     m.last_bumper.insert(slot, self.now);
-                    self.counters.bumpers += 1;
-                    self.send_slot(target, &ToClient::BumperPlaced { by: slot, pos });
+                    let Some(serial) = self.counters.bumpers.checked_add(1) else { return };
+                    self.counters.bumpers = serial;
+                    m.grants[slot as usize] = Some(FanGrant {
+                        serial, owner: target, used: 0, impact: None,
+                    });
+                    self.send_slot(target, &ToClient::BumperPlaced { epoch, serial, by: slot, pos });
                 } else {
                     log::debug!("[host] bumper from {slot} on {target} refused");
                 }
@@ -3934,11 +3995,92 @@ mod tests {
             pending_respawns: Vec::new(),
             stats: BTreeMap::new(),
             last_bumper: HashMap::new(),
+            grants: [None; MAX_PLAYERS],
+            delivery: 0,
             winner: None,
             ended_at: None,
             state_dirty: false,
             last_state: 0,
         }
+    }
+
+    #[test]
+    fn shard_actual_ghost_break_routes_once_via_reliable_host_without_ball_credit() {
+        let calls = Calls::default();
+        let mut host = HostAuthority::new(Box::new(calls.clone()), HostConfig::default());
+        for p in 1..=3 {
+            host.on_net(joined(p, LinkPath::Lan));
+            host.on_net(guest_hello(p));
+        }
+        host.phase = HostPhase::Playing;
+        let mut m = empty_match();
+        m.slots.push(2);
+        let t = host.cfg.tunables.clone();
+        let pos = Vec2::new(0.5, t.field_h-0.05);
+        host.on_play_msg(&mut m, 2, ToHost::PlaceBumper { epoch:0, target:0, pos });
+        let serial = m.grants[2].unwrap().serial;
+        let mut sender = twang_core::FieldSim::new(twang_core::FieldLayout::new(Mode::Party,vec![1]),t.clone(),0);
+        sender.enable_match_asteroids();
+        assert!(sender.place_ordered(0,serial,2,pos));
+        sender.spawn_ball_at(7,pos-Vec2::Y*0.09,Vec2::Y*4.8,None);
+        for _ in 0..8 { sender.step(t.sim_step); }
+        let fan = sender.take_shard_exits(false);
+        assert!(!fan.is_empty());
+        let up = proto::encode(&ToHost::Shards(fan.clone())).unwrap();
+        for _ in 0..2 {
+            host.on_play_msg(&mut m,0,proto::decode::<ToHost>(&up).unwrap());
+        }
+        let messages: Vec<_> = calls.0.lock().unwrap().2.iter().filter_map(|(peer,b)| {
+            if let Ok(ToClient::Shards { delivery, chips }) = proto::decode::<ToClient>(b) {
+                Some((*peer,delivery,chips))
+            } else { None }
+        }).collect();
+        assert_eq!(messages,vec![(2,1,fan)]);
+        assert!(m.balls.is_empty() && m.score.is_empty());
+        let mut receiver = twang_core::FieldSim::new(twang_core::FieldLayout::new(Mode::Party,vec![0]),t.clone(),1);
+        receiver.enable_match_asteroids();
+        for (i,&e) in messages[0].2.iter().enumerate() {
+            assert!(receiver.warn_shard(e,1+i as u64));
+        }
+        assert_eq!(receiver.shard_warnings().count(),messages[0].2.len());
+    }
+
+    #[test]
+    fn shard_host_grant_is_atomic_bounded_and_spent_across_checkpoint() {
+        let mut m = empty_match();
+        m.slots.push(2);
+        m.grants[2] = Some(FanGrant { serial: 6, owner: 0, used: 0, impact: None });
+        let fan: Vec<_> = (0..5).map(|index| twang_core::ShardExit {
+            epoch: 0, from: 0, to: 1, source: twang_core::RockSource::Ghost(2),
+            placement: 6, index, x: 0.4, lane: (0,1), power: 3, secondary: true,
+            velocity: Vec2::Y * 4.6,
+        }).collect();
+        assert!(proto::encode(&ToHost::Shards(fan.clone())).unwrap().len() < proto::MAX_MSG);
+        assert!(proto::encode(&ToClient::Shards { delivery: 1, chips: fan.clone() }).unwrap().len() < proto::MAX_MSG);
+        {
+            let mut wrong = fan[0];
+            wrong.power = 5;
+            assert!(m.authorize_shards(0,&[fan[1],wrong],1.0).is_none());
+            wrong = fan[0];
+            wrong.placement -= 1;
+            assert!(m.authorize_shards(0,&[wrong],1.0).is_none());
+            wrong = fan[0];
+            wrong.velocity.x = f32::NAN;
+            assert!(m.authorize_shards(0,&[wrong],1.0).is_none());
+        }
+        let oversized = proto::encode(&ToHost::Shards(vec![fan[0];6])).unwrap();
+        assert!(proto::decode::<ToHost>(&oversized).is_err());
+        assert!(m.authorize_shards(1,&fan,1.0).is_none());
+        assert!(m.authorize_shards(0,&[fan[0];6],1.0).is_none());
+        assert_eq!(m.authorize_shards(0,&fan[..2],1.0),Some((1,1)));
+        let bytes = checkpoint::encode_component(&m).unwrap();
+        let mut restored: Match = checkpoint::decode_component(&bytes).unwrap();
+        assert!(restored.authorize_shards(0,&fan[..2],1.0).is_none());
+        assert_eq!(restored.authorize_shards(0,&fan[2..],1.0),Some((1,3)));
+        assert_eq!(restored.delivery,5);
+        assert!(restored.balls.is_empty() && restored.score.is_empty());
+        m.alive.remove(&1);
+        assert!(m.authorize_shards(0,&fan[2..],1.0).is_none());
     }
 
     #[test]
@@ -3975,5 +4117,266 @@ mod tests {
         assert_eq!(m.split_tokens(0, 2_000), SPLIT_REFILL_PER_S * TOKEN);
         assert_eq!(m.split_tokens(0, 100_000), SPLIT_BUCKET_CAP * TOKEN, "capped");
         assert_eq!(m.split_tokens(1, 1_050), SPLIT_BUCKET_CAP * TOKEN, "per slot");
+    }
+}
+
+// Natural encounters only. No writes to a field, host ledger or packet.
+// Read the same reliable envelopes that the ordinary clients exchange.
+#[cfg(all(test, feature = "native"))]
+mod natural_party {
+    use super::{HostAuthority, HostConfig, HostPhase};
+    use crate::proto::{self, ToClient, ToHost};
+    use crate::transport::{ClientNetEvent, ClientTransport, LoopbackClient};
+    use crate::{BotPlayer, ClientPhase, ClientSession, LoopClock, LoopbackConfig, LoopbackHub, SessionEvent};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{atomic::Ordering, Arc, Mutex};
+    use twang_core::{BandState, Difficulty, FieldEvent, RockSource, ShardExit, SnapReason};
+
+    #[derive(Default)]
+    struct Traffic {
+        placements: Vec<(u32,u8)>,
+        exits: Vec<ShardExit>,
+        receipts: Vec<(u64,ShardExit)>,
+    }
+
+    struct Tap(LoopbackClient, Arc<Mutex<Traffic>>);
+
+    impl ClientTransport for Tap {
+        fn poll(&mut self) -> Option<ClientNetEvent> {
+            let event = self.0.poll()?;
+            if let ClientNetEvent::Reliable(bytes) = &event {
+                match proto::decode::<ToClient>(bytes).unwrap() {
+                    ToClient::BumperPlaced { serial, by, .. } =>
+                        self.1.lock().unwrap().placements.push((serial,by)),
+                    ToClient::Shards { delivery, chips } => {
+                        for (i,e) in chips.into_iter().enumerate() {
+                            self.1.lock().unwrap().receipts.push((delivery+i as u64,e));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(event)
+        }
+
+        fn send_reliable(&mut self, bytes: Vec<u8>) {
+            if let ToHost::Shards(fan) = proto::decode::<ToHost>(&bytes).unwrap() {
+                self.1.lock().unwrap().exits.extend(fan);
+            }
+            self.0.send_reliable(bytes);
+        }
+
+        fn send_lossy(&mut self, bytes: Vec<u8>) { self.0.send_lossy(bytes); }
+        fn rtt_ms(&self) -> Option<u32> { self.0.rtt_ms() }
+        fn close(&mut self) { self.0.close(); }
+    }
+
+    #[derive(Debug, Default)]
+    struct Counts {
+        eligible: bool,
+        grants: usize,
+        hits: usize,
+        excess_breaks: usize,
+        departures: usize,
+        receipts: usize,
+        cues: usize,
+        opportunities: usize,
+        lifts: usize,
+        snaps: usize,
+        goals: u32,
+        credits: u32,
+    }
+
+    fn party(seed: u64) -> Counts {
+        let (clock,time) = LoopClock::manual();
+        let hub = LoopbackHub::new(clock,seed);
+        let mut host = HostAuthority::new(Box::new(hub.host()),HostConfig {
+            seed: Some(seed), ..HostConfig::default()
+        });
+        let mut now = 0u64;
+        let mut seats = Vec::new();
+        for slot in 0..3u8 {
+            let traffic = Arc::new(Mutex::new(Traffic::default()));
+            let link = if slot < 2 { hub.connect_bot(LoopbackConfig::PERFECT) }
+                else { hub.connect(LoopbackConfig::PERFECT) };
+            let tap = Tap(link,traffic.clone());
+            let client = ClientSession::new(Box::new(tap),"Party",slot);
+            let level = if slot == (seed%2) as u8 { Difficulty::Hard } else { Difficulty::Normal };
+            seats.push((client,BotPlayer::new(level,seed+97*u64::from(slot)),traffic));
+            for _ in 0..500 {
+                now += 10;
+                time.store(now,Ordering::Relaxed);
+                host.update(now);
+                for (s,_,_) in &mut seats { s.update(now); }
+                if seats[slot as usize].0.my_slot().is_some() { break; }
+            }
+            assert_eq!(seats[slot as usize].0.my_slot(),Some(slot));
+        }
+        assert_eq!(host.human_count(),1);
+        host.start(now).unwrap();
+        let start = now;
+        let mut c = Counts::default();
+        let mut exits = BTreeMap::new();
+        let mut received = BTreeSet::new();
+        let mut bursts = BTreeSet::new();
+        let mut deliveries = BTreeSet::new();
+        let mut goals = BTreeSet::new();
+        let mut expected = [0u32;3];
+        let mut serials = [0u32;3];
+        let mut opportunities = BTreeSet::new();
+        let mut latest = [0u32;3];
+        let mut finished = false;
+        for tick in 1..=180*60u64 {
+            now = start + tick*1000/60;
+            time.store(now,Ordering::Relaxed);
+            host.update(now);
+            let m = host.m.as_ref().unwrap();
+            assert_eq!(m.connected.len(),3);
+            if !c.eligible && !m.alive.contains(&2) && m.alive.len()==2 {
+                assert_eq!(m.lives[&2],0);
+                c.eligible = true;
+                eprintln!("seed={seed} t={now} passive eliminated, connected, two living");
+            }
+            // Each point must have a distinct actual conceded ball and the
+            // same scorer. Reports still in transit or after the final goal
+            // can remain uncredited, never the other way round.
+            c.goals = host.counters().goals;
+            c.credits = m.score.values().sum();
+            assert!(c.goals as usize <= goals.len() && c.credits <= c.goals);
+            for (&slot,&points) in &m.score { assert!(points <= expected[slot as usize]); }
+
+            for (i,(s,bot,tap)) in seats.iter_mut().enumerate() {
+                let slot = i as u8;
+                let mut active = false;
+                if let Some(sim) = s.sim() {
+                    active = matches!(sim.band_state(),BandState::Taut | BandState::Slack);
+                    // Count at most one opportunity per received fan. This
+                    // geometric observation never feeds the controller.
+                    if active && latest[i] != 0 && !sim.balls().iter().any(|b| b.vel.y < 0.0) {
+                        let band = sim.band_view();
+                        for (p,d,progress) in sim.shard_warnings() {
+                            let x = p.x + d.x * (p.y-(band.a.y+band.b.y)*0.5) / -d.y;
+                            if (band.a.x..=band.b.x).contains(&x) && opportunities.insert(latest[i]) {
+                                c.opportunities += 1;
+                                eprintln!("seed={seed} t={now} slot={i} opportunity fan={} projected={x} progress={progress}",latest[i]);
+                            }
+                        }
+                    }
+                }
+                // Seat 2 has no touches until its real elimination. Only
+                // that seat may play as ghost, using the normal random drop.
+                if (i < 2 && !s.is_ghost()) || (i == 2 && s.is_ghost() && c.eligible) {
+                    bot.drive(s,now);
+                }
+                if i<2 && active && s.sim().is_some_and(|f| f.band_state()==BandState::Cooldown) {
+                    assert!(s.sim().unwrap().shard_warnings().next().is_some());
+                    c.lifts += 1;
+                    eprintln!("seed={seed} t={now} slot={i} lift fan={}",latest[i]);
+                }
+                let events = s.update(now);
+                let wire = std::mem::take(&mut *tap.lock().unwrap());
+                for (serial,by) in wire.placements {
+                    assert!(c.eligible && by==2 && i<2);
+                    let grant = m.grants[2].unwrap();
+                    assert_eq!((grant.serial,grant.owner,grant.used),(serial,slot,0));
+                    assert!(serial > serials[i]);
+                    serials[i] = serial;
+                    c.grants += 1;
+                    eprintln!("seed={seed} t={now} grant={serial} by={by} field={i}");
+                }
+                if let Some(sim) = s.sim() {
+                    if sim.rock_bursts().iter().any(|b| b.1==5 && b.2 < 0.018) && bursts.insert(serials[i]) {
+                        c.excess_breaks += 1;
+                    }
+                }
+                for e in wire.exits {
+                    assert_eq!((e.from,e.source,e.placement),(slot,RockSource::Ghost(2),serials[i]));
+                    assert_eq!(e.lane,(0,1));
+                    assert!(bursts.contains(&e.placement));
+                    assert_eq!(e.to,1-slot);
+                    assert!(exits.insert((e.placement,e.index),e).is_none());
+                    c.departures += 1;
+                    eprintln!("seed={seed} t={now} crossing={e:?}");
+                }
+                let arrivals = wire.receipts.len();
+                for (delivery,e) in wire.receipts {
+                    assert_eq!(e.to,slot);
+                    assert_eq!(exits.get(&(e.placement,e.index)),Some(&e));
+                    assert!(deliveries.insert(delivery) && received.insert((e.placement,e.index)));
+                    let grant = m.grants[2].unwrap();
+                    assert_eq!(grant.serial,e.placement);
+                    assert_ne!(grant.used & (1 << e.index),0);
+                    let excess = ((e.velocity.length()-2.5)/0.7).round() as u8;
+                    assert_eq!(grant.impact,Some((e.power,e.secondary,excess)));
+                    c.receipts += 1;
+                    latest[i] = e.placement;
+                    eprintln!("seed={seed} t={now} receipt={delivery} slot={i} excess={excess} index={}",e.index);
+                }
+                if arrivals > 0 {
+                    let sim = s.sim().unwrap();
+                    let fresh = sim.shard_warnings().filter(|w| w.2==0.0).count();
+                    assert_eq!(fresh,arrivals,"receipt without fresh cue");
+                    for (p,d,progress) in sim.shard_warnings() {
+                        if progress == 0.0 {
+                            c.cues += 1;
+                            eprintln!("seed={seed} t={now} slot={i} cue={p:?} dir={d:?} fan={}",latest[i]);
+                        }
+                    }
+                }
+                for ev in events {
+                    match ev {
+                        SessionEvent::Field(FieldEvent::BumperHit { by,id }) => {
+                            assert_eq!(by,2);
+                            c.hits += 1;
+                            let sim = s.sim().unwrap();
+                            let burst = sim.rock_bursts().iter().find(|b| b.2 < 0.018);
+                            let speed = sim.chip_views().find(|f| f.age < 0.018).map(|f| f.velocity.length());
+                            let excess = speed.map(|v| ((v-2.5)/0.7).round() as u8);
+                            eprintln!("seed={seed} t={now} field={i} rock={} ball={id} burst={burst:?} excess={excess:?}",serials[i]);
+                        }
+                        SessionEvent::Field(FieldEvent::BandSnapped {reason:SnapReason::Fragment,..}) => {
+                            c.snaps += 1;
+                            eprintln!("seed={seed} t={now} field={i} fragment snap local_rock={} latest_received={}",serials[i],latest[i]);
+                        }
+                        SessionEvent::Field(FieldEvent::GoalConceded { id,last_hitter }) => {
+                            assert!(goals.insert(id),"duplicate goal report for {id}");
+                            if let Some(h) = last_hitter.filter(|h| *h != slot) { expected[h as usize] += 1; }
+                            eprintln!("seed={seed} t={now} field={i} goal ball={id} last={last_hitter:?}");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if host.phase()==HostPhase::Results && seats.iter().all(|(s,_,_)| *s.phase()==ClientPhase::Results) {
+                finished = true;
+                break;
+            }
+        }
+        assert_eq!(host.violations().1,0);
+        assert_eq!(c.grants,host.counters().bumpers as usize);
+        assert_eq!(c.receipts,host.m.as_ref().unwrap().delivery as usize);
+        assert_eq!(c.cues,c.receipts);
+        for key in exits.keys().filter(|key| !received.contains(*key)) {
+            eprintln!("seed={seed} unobserved receipt {key:?} at end or cap");
+        }
+        eprintln!("natural seed={seed} finished={finished} bad_input={} unmatched_departures={} {c:?}",
+            host.counters().bad_input,c.departures-c.receipts);
+        c
+    }
+
+    #[test]
+    #[ignore = "12 fixed Party seeds, at most 180 virtual seconds each"]
+    fn connected_ghost_and_match_bots() {
+        let mut eligible = 0;
+        let mut exposed = 0;
+        let mut opportunity = 0;
+        for seed in 6101..=6112 {
+            let c = party(seed);
+            eligible += usize::from(c.eligible);
+            exposed += usize::from(c.cues>0);
+            opportunity += usize::from(c.opportunities>0);
+        }
+        eprintln!("12 natural games eligible={eligible} exposed={exposed} zero_cues={} with_opportunity={opportunity}",12-exposed);
+        if opportunity==0 { eprintln!("natural free-band response unobserved"); }
     }
 }

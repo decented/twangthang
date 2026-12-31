@@ -63,6 +63,7 @@ pub fn snap_label(reason: SnapReason) -> &'static str {
         SnapReason::Rate => "Too fast",
         SnapReason::Held => "Held too long",
         SnapReason::Stretched => "Overstretched",
+        SnapReason::Fragment => "Rock fragment",
     }
 }
 
@@ -534,7 +535,7 @@ impl GameScene {
                 audio.play(Sfx::Bumper);
                 self.rock_hits.retain(|h| h.0 != *bumper);
                 self.rock_hits.push((*bumper, 0.0));
-                let rock = view.and_then(|v| v.rocks.get(*bumper as usize));
+                let rock = view.and_then(|v| v.rocks.iter().find(|r| r.slot == *bumper as usize));
                 if let (Some(b), Some((at, c))) = (view.and_then(|v| v.balls.iter().find(|b| b.id == *id)), rock.map(|r| (r.pos, r.tint()))) {
                     self.particles.burst(b.pos, &Burst { count: 16, speed: (0.2, 0.8), dir: Some(((b.pos - at).normalize_or_zero(), 1.2)), color: c.whiten(0.2).intensity(2.4), ..Burst::default() });
                 }
@@ -588,8 +589,9 @@ impl GameScene {
         // Camera kick: damped spring back to 0.
         let k = 220.0;
         let c = 22.0;
-        self.kick_v += (-self.kick * k - self.kick_v * c) * dt;
-        self.kick += self.kick_v * dt;
+        let h = dt.min(1.0 / 30.0);
+        self.kick_v += (-self.kick * k - self.kick_v * c) * h;
+        self.kick += self.kick_v * h;
         self.near *= 1.0 - smooth(6.0, dt);
         if let Some((_, _, age)) = self.notice.as_mut() {
             *age += dt;
@@ -779,14 +781,17 @@ impl GameScene {
             canvas.sphere(c, fp.s(pl.radius), Rgba::hex(0x8b7bff));
         }
         self.draw_fixtures(canvas, &fp, v);
-        for bm in &v.bumpers {
+        let start = canvas.len();
+        for (bm, &hp) in v.bumpers.iter().zip(&v.ghost_hp) {
             let c = fp.p(bm.pos);
             let look = roster.style(bm.by);
             let life = (bm.ttl / 1.0).clamp(0.0, 1.0);
             // A two-colour player's rock runs A on the left to B on the right, like their band.
             let shape = 1 + bm.pos.x.to_bits() % 89;
-            rocks::draw_body(canvas, c, fp.s(0.05), shape, look.a_rgba(), look.b_rgba(), self.time, 0.0, life);
+            rocks::draw_body(canvas, c, fp.s(v.ghost_radius), shape, look.a_rgba(), look.b_rgba(), self.time, 0.0, life, hp);
         }
+        rocks::draw_effects(canvas, v, |p| fp.p(p), fp.s(1.0), 1.0, roster);
+        canvas.clip_since(start, vp.field.min + fp.off, vp.field.max + fp.off);
         self.draw_incoming(canvas, &fp, v, roster);
         // Sink spirals.
         for s in &self.sinks {
@@ -872,7 +877,11 @@ impl GameScene {
                     canvas.glow_line(l.lerp(r, t0), l.lerp(r, t1), 10.0 + 8.0 * pulse, c.intensity(0.22 + 0.35 * pulse));
                     canvas.polyline(&[l.lerp(r, t0), l.lerp(r, t1)], 1.5, c.whiten(0.25).intensity((1.7 + 1.6 * pulse) * shimmer), 1.0);
                 }
-                // A small arrow pointing out.
+                // Only the receiving lane gives its outward cue over to the
+                // moving inbound arrow. Its strip and neighbours stay unchanged.
+                if v.shard_warnings.iter().any(|(p, _, _)| twang_core::lane_index(p.x, n, 1.0) == i) {
+                    continue;
+                }
                 let ay = 2.0 - 0.052;
                 let tip = fp.p(Vec2::new(cx, ay + 0.014));
                 for dx in [-0.016, 0.016] {
@@ -894,15 +903,16 @@ impl GameScene {
     /// ring that flares when a ball goes through).
     fn draw_fixtures(&self, canvas: &mut Canvas, fp: &Fp, v: &FieldView) {
         let col = Rgba::hex(self.accent);
+        let start = canvas.len();
         // Every tail goes under every rock.
         for r in &v.rocks {
             rocks::draw_tail(canvas, r, |p| fp.p(p), fp.s(1.0));
         }
-        for (i, r) in v.rocks.iter().enumerate() {
+        for r in &v.rocks {
             let flare = self
                 .rock_hits
                 .iter()
-                .find(|h| h.0 as usize == i)
+                .find(|h| h.0 as usize == r.slot)
                 .map_or(0.0, |h| 1.0 - h.1 / rocks::FLARE_SECS);
             rocks::draw_body(
                 canvas,
@@ -914,8 +924,10 @@ impl GameScene {
                 self.time,
                 flare,
                 1.0,
+                r.hp,
             );
         }
+        canvas.clip_since(start, fp.vp.field.min + fp.off, fp.vp.field.max + fp.off);
         for (id, p, radius) in &v.rings {
             let c = fp.p(*p);
             let r = fp.s(*radius);
@@ -1375,6 +1387,26 @@ mod tests {
         let mut canvas = Canvas::new();
         s.draw(&mut canvas, &vp, &v, &r, &[]);
         assert!(canvas.len() > 20);
+    }
+
+    #[test]
+    fn power_shot_keeps_the_camera_bounded_on_slow_frames() {
+        let mut scene = GameScene::new(1);
+        let roster = StyledRoster::default();
+        let shot = SessionEvent::Field(FieldEvent::Fired {
+            id: 1,
+            power: true,
+            speed: 3.2,
+            widen_rate: 2.0,
+            charge: 1.0,
+        });
+        scene.on_event(&shot, None, &roster, &Audio::silent(), &mut NoHaptics::default());
+        assert!(scene.kick_v.y > 0.0);
+        for frame in 1..=100 {
+            scene.update(0.1, None, &roster);
+            let offset = scene.offset();
+            assert!(offset.is_finite() && offset.length() <= 10.0, "frame {frame}: {offset:?}");
+        }
     }
 
     #[test]
