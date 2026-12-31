@@ -1106,7 +1106,7 @@ mod tests {
                 neighbours += 1;
             }
         }
-        assert!(neighbours > 0);
+        assert_eq!(neighbours, 4);
         let gap = total - neighbours * i64::from(levels[n - 1].completed);
         100 * gap <= 12 * neighbours * i64::from(SEEDS)
     }
@@ -1125,13 +1125,15 @@ mod tests {
             assert_eq!(boss_gap_ok(&levels, 10), allowed, "level 12 wins {wins}");
         }
 
-        // Boss 20 has only levels 18 and 19. The measured 371, 265, 270
-        // gives a gap of 96/800, exactly on the inclusive boundary.
+        // Synthetic counts for boss 20. The inclusive limit is 192/1600.
+        let mut levels = [Stars::default(); WEAK_LEVELS + 2];
         levels[17].completed = 371;
         levels[19].completed = 270;
-        for (wins, allowed) in [(264, true), (265, true), (266, false)] {
-            levels[18].completed = wins;
-            assert_eq!(boss_gap_ok(&levels, 20), allowed, "level 19 wins {wins}");
+        levels[18].completed = 265;
+        levels[20].completed = 310;
+        for (wins, allowed) in [(325, true), (326, true), (327, false)] {
+            levels[21].completed = wins;
+            assert_eq!(boss_gap_ok(&levels, 20), allowed, "level 22 wins {wins}");
         }
     }
 
@@ -1169,14 +1171,14 @@ mod tests {
     /// * from one match to the next (a boss counts as a match; the challenges in between are
     ///   skipped: this player clears nearly every challenge, a flat ceiling with no gradient)
     ///   the chance falls by no more than 12 points;
-    /// * a boss is within 12 points of the mean of the two levels before it and the two after
-    ///   (as many as the 20 measured levels have);
+    /// * a boss finishes at most 12 points below the mean of the two levels before and
+    ///   the two after it. Levels 21 and 22 count only for this comparison at boss 20;
     /// * the challenges are cleared nine times in ten;
     /// * the 5-level average does not rise by more than 6 points, and the first five levels
     ///   are at least 15 points easier to finish than levels 16-20.
     #[test]
     fn a_weaker_player_feels_the_early_levels_get_harder() {
-        let weak = live_curve(SEEDS, &WEAK, WEAK_LEVELS);
+        let mut weak = live_curve(SEEDS, &WEAK, WEAK_LEVELS);
         let done: Vec<f32> = weak.iter().map(|s| 1.0 - s.fail).collect();
         let ma = moving_average(&done);
         let worst_rise = (2..done.len() - 3)
@@ -1212,12 +1214,15 @@ mod tests {
             prev = Some((n, *d));
         }
         for n in (1..=WEAK_LEVELS).filter(|&n| levels::level(n).boss) {
-            let around: Vec<f32> = [n as i32 - 2, n as i32 - 1, n as i32 + 1, n as i32 + 2]
-                .iter()
-                .filter(|&&k| k >= 1 && k as usize <= WEAK_LEVELS)
-                .map(|&k| done[k as usize - 1])
-                .collect();
-            let mean = around.iter().sum::<f32>() / around.len() as f32;
+            if n == 20 {
+                let mut h = harness();
+                for k in [21, 22] {
+                    weak.push(measure_live(&mut h, k, SEEDS, &WEAK));
+                }
+            }
+            let around = [n - 2, n - 1, n + 1, n + 2].map(|k| weak[k - 1].completed);
+            let mean = around.iter().sum::<u32>() as f32 / (4 * SEEDS) as f32;
+            eprintln!("boss {n}: {} of {SEEDS}, neighbours {around:?}", weak[n - 1].completed);
             assert!(
                 boss_gap_ok(&weak, n),
                 "boss {n}: the weak player finishes {:.0}%, the levels around it {:.0}%",
