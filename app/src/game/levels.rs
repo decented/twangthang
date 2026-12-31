@@ -535,13 +535,13 @@ pub(crate) fn speed_base(n: usize) -> f32 {
 
 /// Slower balls on the level where a new obstacle arrives (so a new thing never comes with a
 /// jump in difficulty): the twin rocks, level 47, and the first Party
-/// of three, boss 20. (At a boss the solve pays the relief back in bot skill, which a Party's
-/// bots hardly feel: the slower balls are what reach the player.) Boss 20's was 0.10 until
-/// v0.8.7: at 400 seeds the weak reference finished it about 15 points under levels 18-19
-/// (bound 12), and with the first ball coming to the player 0.15 puts it at about 11.5.
+/// of three, boss 20. The first two-ball Party against three opponents
+/// needs a little more time to track both balls now that opponents keep
+/// their grip through a tier change. The solve offsets the slower serves
+/// with a small increase in bot skill at the same target difficulty.
 fn new_element_relief(n: usize) -> f32 {
     match n {
-        20 => 0.15,
+        20 => 0.20,
         47 => 0.08,
         _ => 0.0,
     }
