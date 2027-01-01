@@ -14,7 +14,8 @@ pub enum Rival {
 impl Rival {
     #[allow(dead_code)]
     pub const ALL: [Self; 3] = [Self::Wall, Self::Sniper, Self::Rusher];
-    /// Rusher is held back until its card's advice is shown to matter.
+    /// Rusher is held back: its card's advice wins more often, but not clearly more
+    /// than the same play wins against Wall.
     pub const OFFERED: [Self; 2] = [Self::Wall, Self::Sniper];
 
     pub fn name(self) -> &'static str {
@@ -406,6 +407,26 @@ mod tests {
 
     fn sees(approaching: bool, holding: bool) -> Observation {
         Observation { approaching, holding, ..Observation::default() }
+    }
+
+    #[test]
+    fn rivals_offered_and_the_words_on_their_cards() {
+        assert_eq!(Rival::OFFERED, [Rival::Wall, Rival::Sniper]);
+        assert_eq!(Rival::Rusher.counter(), "Draw it to one side, then shoot the other way.");
+        // The card's line has the record beside it, so none runs longer than Wall's.
+        let most = Rival::Wall.habit().chars().count();
+        assert!(Rival::ALL.iter().all(|r| r.habit().chars().count() <= most));
+    }
+
+    #[test]
+    fn rivals_saves_from_0_8_34_still_load_and_take_a_rusher_result() {
+        let dir = std::env::temp_dir().join(format!("twangthang-rivals-old-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rivals.json"), r#"{"wall":{"wins":3,"losses":1},"sniper":{"wins":0,"losses":2},"rusher":{"wins":0,"losses":0}}"#).unwrap();
+        Records::record(&dir, Rival::Rusher, true).unwrap();
+        let all = Records::load(&dir).unwrap();
+        assert_eq!(Rival::ALL.map(|r| (all.get(r).wins, all.get(r).losses)), [(3, 1), (0, 2), (1, 0)]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // Any shot at the open side beats a planted Wall, and a hard one down the
