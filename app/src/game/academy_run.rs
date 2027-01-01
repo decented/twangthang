@@ -597,7 +597,7 @@ impl Judge {
                 }
             }
             (Kind::Curve, Seen::Ring { memo, vel, .. }) if memo.is_band_touch() => {
-                // A well must have turned the shot (a pass at a distance is not a curve); a bumper's bounce always did.
+                // A well must have turned the shot (a pass at a distance is not a curve); hitting a rock counts as it is, whether the ball came back off it or broke through.
                 let turned = memo.enter.map_or(0.0, |e| e.angle_to(*vel).abs().to_degrees());
                 return if memo.bumped || (memo.bent && turned >= CURVE_DEG) { self.counted() } else { Verdict::wrong(Hint::CurveIt) };
             }

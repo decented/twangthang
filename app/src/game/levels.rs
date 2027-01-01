@@ -538,10 +538,13 @@ pub(crate) fn speed_base(n: usize) -> f32 {
 /// of three, boss 20. The first two-ball Party against three opponents
 /// needs a little more time to track both balls now that opponents keep
 /// their grip through a tier change. See [`WANT_OFFSET`] for how the
-/// extra time at level 20 affects the skill calculation.
+/// extra time at level 20 affects the skill calculation. At level 21 it is
+/// exchanged for a better bot: the first rock, which a hard shot goes
+/// through, left the level too easy for a weaker player beside that boss.
 fn new_element_relief(n: usize) -> f32 {
     match n {
         20 => 0.20,
+        21 => 0.05,
         47 => 0.08,
         _ => 0.0,
     }
@@ -707,7 +710,7 @@ fn match_new(n: usize) -> &'static str {
         11 => "Gravity wells come and go. Ball paths bend near them.",
         17 => "A fixed well in a match: it stays where it is.",
         21 => {
-            "Space rocks: they bounce any ball. A ball only leaves your field once you have hit it."
+            "Space rocks: they bounce a ball, unless it is hard enough to blast through. A ball only leaves your field once you have hit it."
         }
         22 => "A second rock.",
         29 => "A third rock.",

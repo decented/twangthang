@@ -66,6 +66,17 @@ pub enum RockSource {
     Ghost(Slot),
 }
 
+/// What came of a ball touching a rock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Knock {
+    /// Nothing new: they have not been apart since the last one, or the rock is gone.
+    Nothing,
+    /// It lost hit points and holds.
+    Held,
+    /// It broke, with this many points to spare.
+    Broke(u8),
+}
+
 /// Render-only snapshot of an active chip.
 #[derive(Clone, Copy, Debug)]
 pub struct ChipView {
@@ -501,6 +512,10 @@ impl Asteroids {
     #[cfg(test)]
     pub fn weaken(&mut self, i: usize) { self.damage(i, HP - 1, None, Vec2::Y, 1.0); }
 
+    /// Take away every chip, so that only balls break rocks.
+    #[cfg(test)]
+    pub fn sweep(&mut self) { self.pieces.clear(); }
+
     pub fn pieces(&self) -> impl Iterator<Item = (Vec2, Vec2)> + '_ {
         self.pieces.iter().map(|f| (f.pos, f.velocity))
     }
@@ -626,13 +641,12 @@ impl Asteroids {
 
     /// `incoming` is the ball's velocity before it bounced and `breaker` the same as it
     /// crosses the field: a free ball runs on handicap time and a chunk does not.
-    pub fn hit(&mut self, i: usize, ball: &Ball, incoming: Vec2, breaker: Vec2, roof_line: f32) -> bool {
+    pub fn hit(&mut self, i: usize, ball: &Ball, incoming: Vec2, breaker: Vec2, roof_line: f32) -> Knock {
         if roof_line - ball.pos.y > GAP { self.roof.retain(|id| *id != ball.id); }
         let rock = self.targets_mut().nth(i).unwrap();
-        if rock.hp == 0 || rock.touching.contains(&ball.id) { return false; }
+        if rock.hp == 0 || rock.touching.contains(&ball.id) { return Knock::Nothing; }
         rock.touching.push(ball.id);
-        self.damage(i, crate::arcade::wall_points(incoming.length()) as u8, None, breaker, 1.0);
-        true
+        self.damage(i, crate::arcade::wall_points(incoming.length()) as u8, None, breaker, 1.0).map_or(Knock::Held, Knock::Broke)
     }
 
     /// The next number in 0..1 from the asteroids' own seed.
@@ -641,11 +655,12 @@ impl Asteroids {
         (self.seed >> 40) as f32 / 16777216.0
     }
 
-    fn damage(&mut self, i: usize, points: u8, secondary: Option<bool>, breaker: Vec2, fraction: f32) {
+    /// Take `points` from a rock. Returns how many were to spare if that broke it.
+    fn damage(&mut self, i: usize, points: u8, secondary: Option<bool>, breaker: Vec2, fraction: f32) -> Option<u8> {
         let rock = self.targets_mut().nth(i).unwrap();
         let before = rock.hp;
         rock.hp = before.saturating_sub(points);
-        if before == 0 || rock.hp != 0 { return; }
+        if before == 0 || rock.hp != 0 { return None; }
         let source = rock.source;
         let mut placement = rock.placement;
         let pos = rock.from.lerp(rock.at, fraction);
@@ -655,7 +670,7 @@ impl Asteroids {
         let excess = points - before;
         let count = if excess > 0 && secondary != Some(true) { FAN } else { 0 };
         self.bursts.push((pos, count as u8, 0.0));
-        if count == 0 { return; }
+        if count == 0 { return Some(excess); }
         if matches!(source, RockSource::Fixture(_)) {
             self.fixture_serial = self.fixture_serial.saturating_add(1);
             placement = self.fixture_serial;
@@ -679,6 +694,7 @@ impl Asteroids {
             self.pieces.push(Fragment { heading: Some(heading), age: 0.0, placement, index: n as u8, source, pos,
                 velocity, ttl: flight(speed), power: excess.min(5), secondary: secondary.is_some() });
         }
+        Some(excess)
     }
 }
 
@@ -763,7 +779,8 @@ mod tests {
                     sim.asteroids_mut().weaken(0);
                     sim.spawn_ball_at(7, at + contact - v * (pace / 120.0), v, None);
                     sim.step(1.0 / 120.0);
-                    assert!(sim.ball(7).unwrap().vel.normalize().dot(v.normalize()) < 0.99, "it bounced");
+                    // Whatever becomes of the ball, the chips go by how it came.
+                    assert!(sim.ball(7).unwrap().vel.distance(v) > 0.05);
                     let chips: Vec<_> = sim.chip_views().collect();
                     let seen = v * pace.min(1.0);
                     let speeds = check_fan(&chips, seen);
@@ -1113,11 +1130,11 @@ mod tests {
         let mut a = Asteroids::new(5);
         a.sync(&[], &[StaticBumper::still(Vec2::new(0.25, 1.872), 0.05)], 0.0, &[]);
         let v = ball.vel;
-        assert!(a.hit(0, ball, v, v, 1.965));
-        assert!(!a.hit(0, ball, v, v, 1.965));
+        assert_ne!(a.hit(0, ball, v, v, 1.965), Knock::Nothing);
+        assert_eq!(a.hit(0, ball, v, v, 1.965), Knock::Nothing);
         assert!(a.roof_hit(7, Vec2::new(0.25, 1.965), 0.035));
         assert!(!a.roof_hit(7, Vec2::new(0.25, 1.965), 0.035));
-        assert!(a.hit(0, ball, v, v, 1.965));
+        assert_ne!(a.hit(0, ball, v, v, 1.965), Knock::Nothing);
         assert_eq!(a.hp(0), 1);
     }
 
