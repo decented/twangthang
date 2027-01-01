@@ -12,11 +12,10 @@ pub enum Rival {
 }
 
 impl Rival {
-    #[allow(dead_code)]
     pub const ALL: [Self; 3] = [Self::Wall, Self::Sniper, Self::Rusher];
-    /// Rusher is held back: its card's advice wins more often, but not clearly more
-    /// than the same play wins against Wall.
-    pub const OFFERED: [Self; 2] = [Self::Wall, Self::Sniper];
+    /// Rusher is here for players to judge: its card's advice wins more often, but not
+    /// clearly more than the same play wins against Wall.
+    pub const OFFERED: [Self; 3] = Self::ALL;
 
     pub fn name(self) -> &'static str {
         match self {
@@ -411,7 +410,7 @@ mod tests {
 
     #[test]
     fn rivals_offered_and_the_words_on_their_cards() {
-        assert_eq!(Rival::OFFERED, [Rival::Wall, Rival::Sniper]);
+        assert_eq!(Rival::OFFERED, [Rival::Wall, Rival::Sniper, Rival::Rusher]);
         assert_eq!(Rival::Rusher.counter(), "Draw it to one side, then shoot the other way.");
         // The card's line has the record beside it, so none runs longer than Wall's.
         let most = Rival::Wall.habit().chars().count();
