@@ -188,21 +188,22 @@ mod shard_match_bot {
                     let e = ShardExit {
                         epoch: sim.layout().seed, from: 1-i as u8, to: i as u8,
                         lane: (0,1), x, source: RockSource::Ghost(2), placement: 1+k as u32,
-                        index: 0, velocity: Vec2::Y * if fast { 8.8 } else { 3.2 },
+                        index: 0, velocity: Vec2::Y * if fast { 4.0 } else { 0.8 },
                         power: if fast { 5 } else { 1 }, secondary: false,
                     };
                     assert!(sim.warn_shard(e,k+1));
                 }
             }
             for (i,(s,bot)) in seats.iter_mut().enumerate() {
-                // Count once per cue where the visible vertical path crosses
-                // the current free span without a falling ball, independent
-                // of whether this skill reacts in time.
+                // Count once per cue where the chip comes down on the current
+                // free span without a falling ball, independent of whether
+                // this skill reacts in time.
                 if i == candidate && !opportunity {
                     if let Some(sim) = s.sim() {
-                        if let Some((pos,_,_)) = sim.shard_warnings().next() {
+                        if let Some(pos) = sim.chip_views().next().map(|c| c.pos) {
                             let b = sim.band_view();
-                            if matches!(b.state,BandState::Slack | BandState::Taut)
+                            if (b.a.y..b.a.y+1.0).contains(&pos.y)
+                                && matches!(b.state,BandState::Slack | BandState::Taut)
                                 && (b.a.x..=b.b.x).contains(&pos.x)
                                 && !sim.balls().iter().any(|b| b.vel.y < 0.0)
                             {

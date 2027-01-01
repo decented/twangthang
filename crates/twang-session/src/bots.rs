@@ -885,8 +885,9 @@ mod migration_tests {
             let state = sim.band_state();
             if state == BandState::Cooldown && last != state { lifts += 1; }
             last = state;
-            if matches!(tick,20|35|45) {
-                if tick == 35 { assert_eq!(state,BandState::Cooldown); }
+            // Warned, in flight, then with the hands up.
+            if matches!(tick,20|45|60) {
+                if tick == 60 { assert_eq!(state,BandState::Cooldown); }
                 replay = restore(&replay);
                 replay.migration_recovery_step(&context,player,now,now,&records).unwrap();
             }

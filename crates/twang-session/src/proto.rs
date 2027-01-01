@@ -42,7 +42,9 @@ use twang_core::{BallEntry, BallId, Exit, FieldSnapshot, Mode, Slot, Tunables, V
 /// (`ToClient::HostKey`, appended last).
 /// v15: `LinkKind::Relayed`, appended last (a player who came in through the host's relay).
 /// v16: ordered ghost placement and destructible rock frames. No v15 fallback.
-pub const PROTO_VERSION: u8 = 16;
+/// v17: asteroid chunks fly on from whatever broke the rock, each at its own slower speed,
+/// and a rock frame gives each one's breaker heading. No v16 fallback.
+pub const PROTO_VERSION: u8 = 17;
 /// Largest encoded message, version byte included.
 pub const MAX_MSG: usize = 1024;
 /// Longest player name (characters).
@@ -788,10 +790,10 @@ mod tests {
     #[test]
     fn an_older_protocol_version_is_refused_at_the_version_byte() {
         // `LinkKind::Bluetooth` and split/fuse travel on the wire: old peers must be told "update", not misparse.
-        assert_eq!(PROTO_VERSION, 16);
+        assert_eq!(PROTO_VERSION, 17);
         let b = encode(&ToHost::Ready(true)).unwrap();
-        assert_eq!(b[0], 16);
-        for old in [4u8, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
+        assert_eq!(b[0], 17);
+        for old in [4u8, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
             let mut v = b.clone();
             v[0] = old;
             assert_eq!(decode::<ToHost>(&v), Err(WireError::Version(old)));
@@ -1213,7 +1215,7 @@ mod tests {
         assert_eq!(variant_index(&pass), 19);
         assert_eq!(variant_index(&removed), 20);
         // (v14 and v15 later bumped the version for `ToClient::HostKey` and `LinkKind::Relayed`; these two kept their indices.)
-        assert_eq!(PROTO_VERSION, 16);
+        assert_eq!(PROTO_VERSION, 17);
         // Both fit, with the name-length reason at its cap.
         assert!(encode(&pass).unwrap().len() < MAX_MSG);
         let long = ToClient::Removed { reason: "\u{1F600}".repeat(MAX_REMOVED_REASON_CHARS) };

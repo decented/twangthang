@@ -546,14 +546,14 @@ impl BotController {
     /// even on a frame where the player would lift both thumbs to dodge.
     pub fn match_touches(&mut self, sim: &FieldSim, dt: f32) -> Option<[Vec2; 2]> {
         let hands = self.update(sim, dt);
-        if self.lift_for_arrow(sim) { None } else { Some(hands) }
+        if self.lift_for_chunk(sim) { None } else { Some(hands) }
     }
 
-    fn lift_for_arrow(&self, sim: &FieldSim) -> bool {
-        // No access to shard identities, velocity, power or local flights.
-        // Ignore blind impacts and prefer collecting a ball to abandoning it.
+    fn lift_for_chunk(&self, sim: &FieldSim) -> bool {
+        // Reads only what is drawn: where a chunk is and how it moves, never its
+        // power or whose rock it came from. Prefer collecting a ball to abandoning it.
         if !matches!(sim.band_state(), BandState::Taut | BandState::Slack)
-            || sim.shard_warnings().next().is_none()
+            || sim.chip_views().next().is_none()
             || sim.balls().iter().any(|b| b.vel.y < 0.0)
         {
             return false;
@@ -561,23 +561,30 @@ impl BotController {
         let t = sim.tunables();
         let band = sim.band_view();
         let lead = crate::asteroids::lead(t);
-        // The arrow conveys heading but no speed. Use the same reference
-        // speed for everyone, including skill values between the presets.
+        // Use the same reference speed for everyone, including skill values
+        // between the presets.
         let reaction = self.p.reaction_base + self.p.reaction_per_speed * t.base_ball_speed;
+        // A bot too slow to answer an arrow never dodges, even a chunk that
+        // gives it all the time in the world.
+        if reaction > 0.9 * lead { return false; }
         let window = reaction.clamp(0.10, 0.20);
-        // One lift must cover the rest of this cue even on custom settings.
+        // One lift must cover the crossing even on custom settings.
         if t.lift_cooldown <= window + t.sim_step { return false; }
         let coarse = |x: f32| (x * 16.0).round() / 16.0;
-        sim.shard_warnings().any(|(origin, dir, progress)| {
-            let elapsed = (progress * 10.0).floor() * 0.1 * lead;
-            if elapsed < reaction || lead - elapsed > window || dir.y >= 0.0 {
+        let row = (band.a.y + band.b.y) * 0.5;
+        sim.chip_views().any(|c| {
+            // The arrow announced a received chunk before it arrived.
+            let seen = c.age + if c.heading.is_none() { lead } else { 0.0 };
+            // When it crosses comes from the chunk itself: a bin of height is
+            // a long time for a slow one.
+            let drop = row - c.pos.y;
+            if seen < reaction || !(0.0..=window).contains(&(drop / c.velocity.y)) {
                 return false;
             }
-            // Read the on-screen arrow in rough bins. No bounce prediction
-            // or knowledge of a rock which might intercept it first.
-            let slope = (dir.x / -dir.y * 8.0).round() / 8.0;
-            let row = coarse((band.a.y + band.b.y) * 0.5);
-            let x = coarse(origin.x) + slope * (origin.y - row);
+            // Where it crosses is read in rough bins. No knowledge of a rock
+            // which might intercept it first.
+            let slope = (c.velocity.x / c.velocity.y * 8.0).round() / 8.0;
+            let x = coarse(c.pos.x) + slope * drop;
             (coarse(band.a.x)..=coarse(band.b.x)).contains(&x)
         })
     }

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash as KeyHash;
 
 pub(super) const MAGIC: &[u8] = b"twang/authority-checkpoint/v1\0";
-pub(crate) const SCHEMA: u32 = 2;
+pub(crate) const SCHEMA: u32 = 3;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
     pub config: Hash,
@@ -138,8 +138,7 @@ pub(super) fn validate(host: &HostAuthority) -> Result<()> {
                 || !m.last_bumper.contains_key(&(by as u8))
                 || g.serial == 0 || g.serial > host.counters.bumpers || !serials.insert(g.serial)
                 || g.used > 31 || (g.used == 0) != g.impact.is_none()
-                || g.impact.is_some_and(|(power,child,excess)| !(1..=9).contains(&excess)
-                    || power != excess.min(5) || (child && power >= 5)) {
+                || g.impact.is_some_and(|(power,child)| !(1..=5).contains(&power) || (child && power >= 5)) {
                 return Err(Error::Invalid("shard placement ledger"));
             }
         }

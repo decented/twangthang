@@ -878,7 +878,8 @@ fn asteroid_edge_pixels() -> Result<(), String> {
         edges.rock_bursts.push((p - dir * 0.03, 5, 0.07));
         for distance in [0.0, 0.08] {
             edges.fragments.push(ChipView {
-                pos: p + dir * distance, velocity: dir * 6.0, age: 0.07, source: RockSource::Ghost(2),
+                pos: p + dir * distance, velocity: dir * 4.0, age: 0.07, source: RockSource::Ghost(2),
+                placement: 1, index: 0, heading: Some(dir),
             });
         }
     }
@@ -983,7 +984,7 @@ mod shard_receipt {
         fn deliver(&self, to: u8, slope: f32) {
             self.push(ToClient::Shards { delivery: 1, chips: vec![ShardExit {
                 epoch: 42, from: 1-to, to, lane: (0,1), x: 0.5, source: RockSource::Ghost(2),
-                placement: 5 + u32::from(to), index: 2, velocity: Vec2::new(-slope, 1.0).normalize() * 8.8,
+                placement: 5 + u32::from(to), index: 2, velocity: Vec2::new(-slope, 1.0).normalize() * 4.0,
                 power: 5, secondary: false,
             }] });
         }
@@ -1119,7 +1120,7 @@ mod shard_receipt {
                         if !local.fragments.is_empty() && launch.is_none() {
                             launch = Some(now);
                             assert!(now - cue.unwrap() >= 650);
-                            assert!((local.fragments[0].velocity - heading * 8.8).length() < 0.001);
+                            assert!((local.fragments[0].velocity - heading * 4.0).length() < 0.001);
                         }
                         if now == 2600 {
                             match action {

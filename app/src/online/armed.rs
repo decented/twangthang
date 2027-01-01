@@ -2694,13 +2694,14 @@ mod tests {
         };
         let times = |p: &[OnlineMatch]| [1, 2].map(|i| p[i].me().sim().unwrap().time());
         let mut shot = None;
-        // Time one tap ahead of a visible incoming ball. A high central
-        // asteroid gives the fan a clear path over the dividing line.
-        room.run_within(&all, 20, "incoming ball near the centre", |p| {
+        // Time one tap ahead of a visible returned ball. The chunks fly on the
+        // way it was going, and from a high central asteroid some of them have a
+        // clear path over the dividing line.
+        room.run_within(&all, 20, "rising ball near the centre", |p| {
             check(p);
             for i in [1, 2] {
                 for b in p[i].me().sim().unwrap().balls() {
-                    if b.vel.y < -1.0 && b.pos.y > 1.82 && b.vel.length() > 3.05 {
+                    if b.vel.y > 1.0 && (0.4..1.0).contains(&b.pos.y) && b.vel.length() > 3.05 {
                         let x = b.pos.x + b.vel.x * ((1.55 - b.pos.y) / b.vel.y);
                         if (0.32..=0.68).contains(&x) {
                             shot = Some((i, Vec2::new(x, 1.55)));
