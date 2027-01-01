@@ -195,9 +195,7 @@ impl Screen for SoloScreen {
                     act = Some(*a);
                 }
                 let ic = if i == 0 { Color32::from_rgb(6, 10, 24) } else { c };
-                if r.width() >= 320.0 {
-                    paint_icon(ui.painter(), Pos2::new(r.min.x + 38.0, r.center().y), CARD_ICONS[i], ic, self.t);
-                }
+                paint_icon(ui.painter(), Pos2::new(r.min.x + 38.0, r.center().y), CARD_ICONS[i], ic, self.t);
                 let tint = if i == 0 { Color32::from_rgb(6, 10, 24).gamma_multiply(0.8) } else { c.gamma_multiply(0.9) };
                 if r.height() >= 80.0 {
                     ui.painter().text(Pos2::new(r.max.x - 14.0, r.min.y + 14.0), Align2::RIGHT_CENTER, sub2, theme::ui_bold(11.5), tint);

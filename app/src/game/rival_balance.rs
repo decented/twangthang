@@ -68,7 +68,7 @@ fn normal() -> Plan {
     Plan { tuning: Difficulty::Normal.tuning(), aims: false, either_side: false, far: false }
 }
 
-/// Exactly the card's words, on top of the Normal bot's hands, eyes and aim.
+/// The card's words, on top of the Normal bot's hands, eyes and aim. Rusher's player does one thing more.
 fn counter(who: Rival) -> Plan {
     let n = normal();
     match who {
@@ -76,7 +76,9 @@ fn counter(who: Rival) -> Plan {
         Rival::Wall => Plan { aims: true, ..n },
         // "Aim far away from it." Either side will do when it stands in the middle.
         Rival::Sniper => Plan { aims: true, either_side: true, far: true, ..n },
-        // "Slow the ball down with a wide band." And never a shot.
+        // "Slow the ball down with a wide band." It also never catches, which the card doesn't say and
+        // which gives most of the gain (about 28 points of 37, against 3 for the width alone), here and
+        // against Wall. So Rusher's R3 figure doesn't show that slow balls beat it.
         Rival::Rusher => Plan { tuning: BotTuning { catch_chance: 0.0, taut_width: 0.55, ..n.tuning }, ..n },
     }
 }

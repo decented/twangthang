@@ -114,8 +114,8 @@ impl Records {
     }
 }
 
-// All distances use field units. These limits affect only the proposed
-// local thumb path. The normal reaction queue still delays the entire pose.
+// All distances use field units. These limits affect only a rival's
+// own thumb path. The normal reaction queue still delays the entire pose.
 #[derive(Clone, Copy, Debug)]
 enum Movement {
     Wall { slide: f32, recenter: f32 },
