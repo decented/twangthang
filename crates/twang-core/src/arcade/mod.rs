@@ -842,6 +842,10 @@ fn advance<G: Rules>(g: &mut G, dt: f32, first: bool, fraction: f32) {
     let Some(fe) = g.core().begin(dt, first, fraction) else {
         return;
     };
+    let shot: Vec<BallId> = fe.iter().filter_map(|e| match e {
+        FieldEvent::Fired { id, .. } => Some(*id),
+        _ => None,
+    }).collect();
     for ev in fe {
         if let FieldEvent::WallBounce { id, .. }
         | FieldEvent::BandBounce { id, .. }
@@ -902,6 +906,15 @@ fn advance<G: Rules>(g: &mut G, dt: f32, first: bool, fraction: f32) {
                 g.core().disarm(id);
             }
             _ => g.on_field(&ev),
+        }
+    }
+    // Each return may have raised the speed a little more: balls fired together stay level.
+    if shot.len() > 1 {
+        let top = shot.iter().map(|id| g.core().speed_of(*id)).fold(0.0, f32::max);
+        for id in shot {
+            if g.core().speed_of(id) + 1e-3 < top {
+                g.core().raise_speed(id, top);
+            }
         }
     }
     collapsed.sort_unstable();
