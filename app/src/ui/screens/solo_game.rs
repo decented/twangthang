@@ -1059,7 +1059,7 @@ mod tests {
     #[test]
     fn climb_serves_the_levels_ball_count_and_endless_leaves_it_to_the_host() {
         let h = harness("balls", 3, true);
-        for (lvl, want) in [(1usize, Some(1u8)), (14, Some(1)), (29, Some(1)), (31, Some(2)), (39, Some(3)), (55, Some(3)), (10, None), (40, None), (60, None)] {
+        for (lvl, want) in [(1usize, Some(1u8)), (14, Some(1)), (29, Some(1)), (31, Some(2)), (39, Some(3)), (55, Some(3)), (10, Some(1)), (20, None), (40, None), (60, None)] {
             let s = SoloGameScreen::climb(lvl, "Me", 0, 10, Tunables::default(), &h.opts);
             assert_eq!(s.practice().host().config().initial_balls, want, "level {lvl}");
         }
