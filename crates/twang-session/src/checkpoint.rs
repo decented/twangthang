@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash as KeyHash;
 
 pub(super) const MAGIC: &[u8] = b"twang/authority-checkpoint/v1\0";
-pub(crate) const SCHEMA: u32 = 3;
+pub(crate) const SCHEMA: u32 = 4;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
     pub config: Hash,
@@ -132,18 +132,19 @@ pub(super) fn validate(host: &HostAuthority) -> Result<()> {
         let slots: std::collections::BTreeSet<_> = m.slots.iter().copied().collect();
         let eliminated: std::collections::BTreeSet<_> = m.eliminated.iter().copied().collect();
         let mut serials = std::collections::BTreeSet::new();
-        for (by, grant) in m.grants.iter().enumerate() {
-            let Some(g) = grant else { continue };
-            if !slots.contains(&(by as u8)) || !slots.contains(&g.owner) || g.owner == by as u8
-                || !m.last_bumper.contains_key(&(by as u8))
+        for g in &m.grants {
+            if !slots.contains(&g.by) || m.alive.contains(&g.by) || !m.alive.contains(&g.owner)
+                || !m.last_bumper.contains_key(&g.by)
+                || m.standing(g.by) > twang_core::MAX_PLACED_ROCKS || m.kept(g.by) > super::ROCKS_KEPT
                 || g.serial == 0 || g.serial > host.counters.bumpers || !serials.insert(g.serial)
+                || g.broken.is_some_and(|at| at > host.now) || (g.used > 0 && g.broken.is_none())
                 || g.used > 31 || (g.used == 0) != g.impact.is_none()
                 || g.impact.is_some_and(|(power,child)| !(1..=5).contains(&power) || (child && power >= 5)) {
                 return Err(Error::Invalid("shard placement ledger"));
             }
         }
         if m.delivery > u64::from(host.counters.bumpers) * 5
-            || m.delivery < m.grants.iter().flatten().map(|g| u64::from(g.used.count_ones())).sum::<u64>() {
+            || m.delivery < m.grants.iter().map(|g| u64::from(g.used.count_ones())).sum::<u64>() {
             return Err(Error::Invalid("shard delivery cursor"));
         }
         if !m.alive.is_subset(&slots)

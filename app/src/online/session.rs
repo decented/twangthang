@@ -1497,7 +1497,7 @@ pub(crate) mod testkit {
             let seat = |slot: Slot, bot: bool| LobbyPlayer { slot, name: format!("S{slot}"), style: slot.into(), ready: true, link: LinkKind::Lan, rtt_ms: None, handicap: 10, bot };
             let lobby = ToClient::Lobby(LobbyView { room_name: "Host".into(), players: vec![seat(0, false), seat(1, false), seat(2, true), seat(3, true)], pending: Vec::new(), host_slot: Some(0) });
             let start = ToClient::Start(StartInfo { seed: 1, mode: twang_core::Mode::Party, slots: vec![0, 1, 2, 3], start_at: 0, tunables: Tunables::default(), handicaps: vec![10; 4] });
-            let players = [(0, false), (1, false), (2, true), (3, true)].map(|(slot, alive)| PlayerState { slot, lives: if alive { 3 } else { 0 }, score: 0, alive, connected: true }).to_vec();
+            let players = [(0, false), (1, false), (2, true), (3, true)].map(|(slot, alive)| PlayerState { slot, lives: if alive { 3 } else { 0 }, score: 0, alive, connected: true, rocks: 0 }).to_vec();
             let state = ToClient::State(MatchStateView { phase: MatchPhase::Playing, start_at: 0, elapsed_ms: 5_000, players, balls_in_play: 1 });
             h.send(&[lobby, start, state]);
             h.m.as_mut().expect("match").advance(0.1);

@@ -99,11 +99,11 @@ pub const FIRE_MEDALS: Medals = Medals { bronze: 14, silver: 26, gold: 57 };
 pub const SNAP_MEDALS: Medals = Medals { bronze: 50, silver: 90, gold: 168 };
 /// Medal thresholds of [`SplitDrill`] (balls split).
 ///
-/// Set from the test pilots, seeds 1..=12: the perfect pinch splits 17 or 18 balls
+/// Set from the test pilots, seeds 1..=12: the perfect pinch splits 23 or 24 balls
 /// (the cycle of fall, split, halves leaving and the gap caps it), the competent one
-/// (hand speed 0.8, 0.45 s reaction, 0.12 catch error) 9 to 14. Gold 15 sits just
-/// under perfect, silver 8 just under competent, bronze about half of silver.
-pub const SPLIT_MEDALS: Medals = Medals { bronze: 4, silver: 8, gold: 15 };
+/// (hand speed 0.8, 0.45 s reaction, 0.12 catch error) 11 to 18. Gold 21 sits just
+/// under perfect, silver 10 just under competent, bronze half of silver.
+pub const SPLIT_MEDALS: Medals = Medals { bronze: 5, silver: 10, gold: 21 };
 /// Medal thresholds of [`LanesDrill`] (balls sent out the highlighted lane).
 ///
 /// Set from the test pilots, seeds 1..=12: the perfect pilot scores 24 every time,

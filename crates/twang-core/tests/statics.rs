@@ -45,7 +45,7 @@ fn a_static_bumper_reflects_exactly_like_a_ghosts() {
     let (a, b) = (ghost.ball(1).unwrap(), fixed.ball(1).unwrap());
     assert_eq!((a.pos, a.vel), (b.pos, b.vel), "identical physics");
     assert!(
-        b.vel.y > 0.0 && close(b.vel.length(), 0.9055 * t.bumper_gain, 1e-3),
+        b.vel.y > 0.0 && close(b.vel.length(), 0.9055, 1e-3),
         "{:?}",
         b.vel
     );

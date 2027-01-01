@@ -49,9 +49,6 @@ pub struct FieldView {
     pub band: Option<ViewBand>,
     pub bumpers: Vec<Bumper>,
     pub ghost_hp: Vec<u8>,
-    /// Placement serial of each rock in `bumpers`, the same on every phone and on the
-    /// chunks it breaks into.
-    pub ghost_placement: Vec<u32>,
     pub ghost_radius: f32,
     pub fragments: Vec<twang_core::ChipView>,
     pub shard_pops: Vec<(Vec2, f32)>,
@@ -100,8 +97,7 @@ impl FieldView {
             balls,
             band,
             bumpers: sim.bumpers().to_vec(),
-            ghost_hp: sim.bumpers().iter().map(|b| sim.ghost_hp(b.by)).collect(),
-            ghost_placement: sim.bumpers().iter().map(|b| sim.ghost_placement(b.by)).collect(),
+            ghost_hp: sim.bumpers().iter().map(|b| sim.placed_hp(b.serial)).collect(),
             // Smooth at any fps, like the balls. Chunks do not run on handicap time.
             fragments: sim.chip_views()
                 .map(|c| twang_core::ChipView { pos: c.pos + c.velocity * lead, age: c.age + lead, ..c })
@@ -159,9 +155,8 @@ impl FieldView {
             layout,
             balls,
             band,
-            bumpers: snap.bumpers.clone(),
-            ghost_hp: snap.rocks.live.iter().map(|r| r.1).collect(),
-            ghost_placement: snap.rocks.live.iter().map(|r| r.0).collect(),
+            bumpers: snap.rocks.rocks().map(|r| r.0).collect(),
+            ghost_hp: snap.rocks.rocks().map(|r| r.1).collect(),
             fragments: snap.rocks.chips().collect(),
             shard_pops: vec![],
             rock_bursts: snap.rocks.bursts().collect(),
@@ -287,8 +282,8 @@ pub(crate) mod tests {
             let v = FieldView::from_snapshot(&sim.snapshot(), sim.layout().clone(), &t);
             if id == 1 {
                 assert_eq!(v.ghost_hp, vec![3]);
-                assert_eq!(v.ghost_placement, vec![6]);
-                assert_eq!(FieldView::from_sim(&sim, 0.0, vec![]).ghost_placement, vec![6]);
+                assert_eq!(v.bumpers[0].serial, 6);
+                assert_eq!(FieldView::from_sim(&sim, 0.0, vec![]).bumpers, v.bumpers);
             } else {
                 assert!(v.bumpers.is_empty());
                 assert_eq!(v.fragments.len(), 5);

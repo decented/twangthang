@@ -233,6 +233,7 @@ impl Script {
                 score: 0,
                 alive,
                 connected: true,
+                rocks: 0,
             })
             .collect();
         self.send(ToClient::State(MatchStateView {

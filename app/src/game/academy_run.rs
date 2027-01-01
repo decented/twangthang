@@ -1205,7 +1205,7 @@ impl LessonRun {
         match self.lesson.kind {
             Kind::AfterSnap => false, // served by the snap
             Kind::LanesChange => self.judge.armed_lanes,
-            Kind::GhostBumper => self.sim.bumpers().iter().any(|b| b.ttl > 3.4),
+            Kind::GhostBumper => self.bumper_live(),
             Kind::Hole => self.sim.hole().is_some(),
             _ if matches!(self.lesson.feed, Feed::Rain { .. }) => false,
             _ => !matches!(self.lesson.feed, Feed::None),
@@ -1337,7 +1337,7 @@ impl LessonRun {
         }
         // The held ball: how long, for the low catch and for balls that are let go.
         let bv = self.sim.band_view();
-        self.track_hold(dt, bv.held_ball, &mut verdicts);
+        self.track_hold(dt, &mut verdicts);
         // A frame fact for the detectors that watch time.
         let mid = matches!(bv.state, BandState::Slack | BandState::Taut | BandState::Holding | BandState::Overcharged).then(|| (bv.a + bv.b) * 0.5);
         let touches = thumbs.len();
@@ -1601,9 +1601,12 @@ impl LessonRun {
                     let bv = self.sim.band_view();
                     (bv.a.y + bv.b.y) * 0.5
                 };
+                // A ball that joins one already held carries on the same hold.
+                if self.hold_id.is_none_or(|h| !self.sim.ball(h).is_some_and(|b| b.is_held())) {
+                    self.held_t = 0.0;
+                    self.ok_sent = false;
+                }
                 self.hold_id = Some(*id);
-                self.held_t = 0.0;
-                self.ok_sent = false;
                 self.memo.insert(*id, Memo::NONE);
                 if self.catches() {
                     verdicts.push(self.judge.observe(&Seen::Caught { band_y, bumper_live: bl }));
@@ -1719,9 +1722,8 @@ impl LessonRun {
     }
 
     /// Hold bookkeeping each frame.
-    fn track_hold(&mut self, dt: f32, held: Option<BallId>, verdicts: &mut Vec<Verdict>) {
-        let Some(id) = held else { return };
-        if self.hold_id != Some(id) {
+    fn track_hold(&mut self, dt: f32, verdicts: &mut Vec<Verdict>) {
+        if !self.hold_id.and_then(|id| self.sim.ball(id)).is_some_and(|b| b.is_held()) {
             return;
         }
         self.held_t += dt;
@@ -1737,9 +1739,12 @@ impl LessonRun {
             _ => None,
         };
         if remove_after.is_some_and(|r| self.held_t >= r) {
-            self.sim.remove_ball(id);
+            let held: Vec<BallId> = self.sim.balls().iter().filter(|b| b.is_held()).map(|b| b.id).collect();
+            for id in held {
+                self.sim.remove_ball(id);
+                self.memo.remove(&id);
+            }
             self.hold_id = None;
-            self.memo.remove(&id);
             self.serve_after_empty();
         }
     }
@@ -2043,7 +2048,7 @@ mod judge_tests {
         let mut run = LessonRun::new(*lesson(8).unwrap(), 0);
         let at = BUMPERS_L27[0];
         for id in 60..63 {
-            assert_eq!(run.sim.ghost_hp(2), 5);
+            assert_eq!(run.sim.placed_hp(run.sim.bumpers()[0].serial), 5);
             run.sim.spawn_ball_at(id, at - Vec2::Y * 0.04, Vec2::Y * 2.6, None);
             run.sim.step(1.0 / 120.0);
             run.clear_balls();
@@ -2182,6 +2187,28 @@ mod judge_tests {
             let a = deg.to_radians();
             (self, Vec2::new(a.sin(), a.cos()))
         }
+    }
+
+    /// Two balls held at once are both taken off when the first has been held long enough.
+    #[test]
+    fn a_lesson_lets_go_of_every_held_ball() {
+        let mut run = LessonRun::new(*lesson(1).unwrap(), 0);
+        let thumbs = twang_core::touches_for_ends(Vec2::new(0.42, 0.45), Vec2::new(0.58, 0.45), run.sim.tunables());
+        for id in [901, 902] {
+            run.sim.spawn_ball_at(id, Vec2::new(0.5, 0.52), Vec2::new(0.0, -1.0), None);
+            for _ in 0..12 {
+                run.sim.set_touches(&thumbs);
+                run.sim.step(1.0 / 60.0);
+            }
+        }
+        let held = |r: &LessonRun| r.sim.balls().iter().filter(|b| b.is_held()).count();
+        assert_eq!(held(&run), 2);
+        run.hold_id = Some(902);
+        run.track_hold(REMOVE_CATCH_AFTER * 0.5, &mut Vec::new());
+        assert_eq!(held(&run), 2);
+        run.track_hold(REMOVE_CATCH_AFTER * 0.6, &mut Vec::new());
+        assert_eq!(held(&run), 0);
+        assert!(run.hold_id.is_none());
     }
 
     /// With no easing (a Climb challenge) the count of wrong tries is never reset by an ease

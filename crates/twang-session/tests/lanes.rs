@@ -285,7 +285,7 @@ impl Rig {
         let epoch = self.start_info().seed;
         let time_ms = self.now.saturating_sub(start_at) as u32;
         for raw in self.raws.iter_mut() {
-            let snap = FieldSnapshot { rocks: twang_core::RockFrame::new(epoch, vec![]), owner: raw.slot, time_ms, balls: vec![], band: None, bumpers: vec![] };
+            let snap = FieldSnapshot { rocks: twang_core::RockFrame::new(epoch, &[]), owner: raw.slot, time_ms, balls: vec![], band: None };
             raw.c.send_lossy(proto::encode(&ToHost::Snapshot(snap)).unwrap());
         }
         self.tick(10);
@@ -531,7 +531,7 @@ fn a_frozen_snapshot_clock_cannot_sink_after_the_window_closes() {
     let snap = |r: &mut Rig, time_ms: u32| {
         let epoch = r.start_info().seed;
         for raw in r.raws.iter_mut() {
-            let s = FieldSnapshot { rocks: twang_core::RockFrame::new(epoch, vec![]), owner: raw.slot, time_ms, balls: vec![], band: None, bumpers: vec![] };
+            let s = FieldSnapshot { rocks: twang_core::RockFrame::new(epoch, &[]), owner: raw.slot, time_ms, balls: vec![], band: None };
             raw.c.send_lossy(proto::encode(&ToHost::Snapshot(s)).unwrap());
         }
         r.tick(10);
@@ -704,5 +704,5 @@ fn a_v7_peer_is_refused_at_the_version_byte() {
         .collect();
     assert!(got.contains(&ToClient::Reject { reason: RejectReason::Version }), "{got:?}");
     assert_eq!(host.player_count(), 0);
-    assert_eq!(proto::PROTO_VERSION, 17);
+    assert_eq!(proto::PROTO_VERSION, 18);
 }

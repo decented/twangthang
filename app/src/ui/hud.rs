@@ -237,10 +237,10 @@ pub fn draw_mini_field(canvas: &mut Canvas, r: Rect, v: Option<&FieldView>, rost
         canvas.circle_add(map(pl.pos), 2.0, Rgba::hex(0x8b7bff).intensity(0.7 * dim));
     }
     let rock_start = canvas.len();
-    for ((b, &hp), &placement) in v.bumpers.iter().zip(&v.ghost_hp).zip(&v.ghost_placement) {
+    for (b, &hp) in v.bumpers.iter().zip(&v.ghost_hp) {
         let col = roster.rgba(b.by).intensity(dim);
         crate::game::rocks::draw_body(canvas, map(b.pos), (v.ghost_radius * k_px).max(2.5),
-            crate::game::rocks::ghost_look(placement), col, col, 0.0, 0.0, 1.0, hp);
+            crate::game::rocks::ghost_look(b.serial), col, col, 0.0, 0.0, 1.0, hp);
     }
     for b in &v.rocks {
         let col = b.tint().intensity(dim);

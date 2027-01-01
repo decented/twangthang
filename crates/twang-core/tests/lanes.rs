@@ -99,32 +99,32 @@ fn split_once(seed: u64, owner: Slot) -> (Vec2, Vec2) {
     (sim.ball(7).unwrap().vel, sim.ball(child).unwrap().vel)
 }
 
+/// The speed a ball falling at `fall` leaves the same band with when it only bounces.
+fn bounce_speed(fall: f32) -> f32 {
+    let t = Tunables { overcharge_time: 1.0e6, slack_width: 0.01, ..Default::default() };
+    let mut sim = FieldSim::new(layout_for(Mode::Duel, 0, &[1], 3), t, 0);
+    sim.set_touches(&pinch());
+    run_secs(&mut sim, 0.5);
+    sim.spawn_ball_at(7, Vec2::new(0.5, 0.5), Vec2::new(0.0, -fall), None);
+    let ev = run_secs(&mut sim, 0.3);
+    assert!(ev.iter().any(|e| matches!(e, FieldEvent::BandBounce { .. })), "{ev:?}");
+    sim.ball(7).unwrap().vel.length()
+}
+
 #[test]
-fn splits_leave_at_base_speed_with_a_spread_and_do_not_depend_on_the_hit() {
-    let t = Tunables::default();
-    let b = t.base_ball_speed;
-    let (mut fast_parent, mut fast_child) = (0, 0);
+fn both_halves_leave_at_the_speed_of_a_bounce_with_random_angles() {
+    let speed = bounce_speed(2.0);
+    assert!(speed > 2.0, "{speed}");
     let mut distinct = std::collections::BTreeSet::new();
     for seed in 0..200u64 {
         let (p, c) = split_once(seed, 0);
-        let (sp, sc) = (p.length(), c.length());
-        let (slow, fast) = if sp < sc { (sp, sc) } else { (sc, sp) };
-        // Slow half: base x [0.8, 0.95] after the 0.8 speed floor; fast: base x [1.05, 1.2].
-        assert!(slow >= b * 0.8 - 1e-4 && slow <= b * 0.95 + 1e-4, "slow {slow}");
-        assert!(fast >= b * 1.05 - 1e-4 && fast <= b * 1.2 + 1e-4, "fast {fast}");
-        assert!((sp - sc).abs() > 0.05 * b, "the halves differ: {sp} {sc}");
+        assert!((p.length() - speed).abs() < 1e-4 && (c.length() - speed).abs() < 1e-4, "{p} {c}, not {speed}");
         // Angles 10..=16 degrees either side of the (level) band normal.
         let (ap, ac) = (p.x.atan2(p.y).to_degrees(), c.x.atan2(c.y).to_degrees());
         assert!((-16.001..=-9.999).contains(&ap), "parent {ap}");
         assert!((9.999..=16.001).contains(&ac), "child {ac}");
-        if sp > sc {
-            fast_parent += 1;
-        } else {
-            fast_child += 1;
-        }
-        distinct.insert(((sp * 1000.0) as i32, (ap * 100.0) as i32));
+        distinct.insert(((ap * 100.0) as i32, (ac * 100.0) as i32));
     }
-    assert!(fast_parent > 40 && fast_child > 40, "either half can be the fast one: {fast_parent}/{fast_child}");
     assert!(distinct.len() > 150, "random: {} distinct", distinct.len());
     // The same seed and owner give the same split; a different owner another.
     assert_eq!(split_once(5, 0), split_once(5, 0));
@@ -132,18 +132,17 @@ fn splits_leave_at_base_speed_with_a_spread_and_do_not_depend_on_the_hit() {
 }
 
 #[test]
-fn a_split_ignores_the_ball_speed_and_the_band_width_and_swing() {
-    // A fast ball on a narrow band used to give a power-boosted split; now the same.
-    let t = Tunables::default();
-    for fall in [0.9f32, 2.0, 2.6] {
-        let mut sim = FieldSim::new(layout_for(Mode::Duel, 0, &[1], 3), t.clone(), 0);
+fn a_split_is_as_fast_as_the_bounce_it_replaces() {
+    for fall in [0.9f32, 2.0, 2.6, 4.8] {
+        let want = bounce_speed(fall);
+        let mut sim = FieldSim::new(layout_for(Mode::Duel, 0, &[1], 3), Tunables::default(), 0);
         sim.set_touches(&pinch());
         run_secs(&mut sim, 0.5);
         sim.spawn_ball_at(7, Vec2::new(0.5, 0.5), Vec2::new(0.0, -fall), None);
         run_secs(&mut sim, 0.3);
         for id in [7, split_id(0, 0)] {
             let s = sim.ball(id).unwrap().vel.length();
-            assert!(s <= t.base_ball_speed * 1.2 + 1e-3, "fall {fall}: half at {s}");
+            assert!((s - want).abs() < 1e-4, "fall {fall}: half at {s}, bounce {want}");
         }
     }
 }

@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn tight_roof_ricochet_only_pays_for_live_surfaces() {
-        for (y, speed, steps, expected) in [(1.86, 3.2, 6, 7), (1.86, 4.8, 6, 10), (1.872, 1.6, 3, 8)] {
+        for (y, speed, steps, expected) in [(1.86, 3.2, 6, 12), (1.86, 4.8, 6, 10), (1.872, 1.6, 5, 10)] {
             let mut g = PileUp::new(4);
             g.core.first_drop = 0.0;
             let pos = Vec2::new(0.25, y);
@@ -276,7 +276,7 @@ mod tests {
             // the roof, or goes on down through the rock with more to spare. The
             // slowest case reaches the roof and separates even though the
             // endpoint does not.
-            assert_eq!(g.score(), expected);
+            assert_eq!(g.score(), expected, "{y} {speed} {}", g.sim().rock_hp(0));
             if speed > 2.0 {
                 assert!(g.placed.is_empty());
             } else {
@@ -289,7 +289,7 @@ mod tests {
     fn ricochet_uses_arrival_speed_and_contacts_must_separate() {
         // Broken with a little to spare the ball comes back to the roof, with
         // more it goes on down.
-        for (speed, points, later) in [(3.2, 6, 7), (4.8, 10, 10)] {
+        for (speed, points, later) in [(3.2, 6, 12), (4.8, 10, 10)] {
             let mut g = PileUp::new(4);
             g.core.first_drop = 100.0;
             let p = Vec2::new(0.5, 1.6);

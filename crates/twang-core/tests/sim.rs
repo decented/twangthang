@@ -813,29 +813,41 @@ fn planets_bend_but_never_sink() {
 }
 
 #[test]
-fn bumper_hit_gain_and_expiry() {
-    let t = Tunables::default();
+fn a_placed_rock_sends_a_ball_back_at_its_own_speed_and_stays() {
     let mut sim = duel_plain();
     assert!(sim.place_bumper(5, Vec2::new(0.5, 1.0)));
-    assert!(!sim.place_bumper(5, Vec2::new(0.2, 1.0)), "one live bumper per ghost");
     assert!(sim.place_bumper(6, Vec2::new(0.1, 1.5)));
     sim.spawn_ball_at(1, Vec2::new(0.5, 1.3), Vec2::new(0.0, -0.9), None);
     let ev = run_secs(&mut sim, 0.5);
     assert!(first(&ev, |e| matches!(e, FieldEvent::BumperHit { id: 1, by: 5 })).is_some());
     let b = sim.ball(1).unwrap();
     assert!(b.vel.y > 0.0, "reflected");
-    assert!(close(b.vel.length(), 0.9 * t.bumper_gain, 1e-4), "{}", b.vel.length());
+    assert!(close(b.vel.length(), 0.9, 1e-4), "{}", b.vel.length());
     assert_eq!(b.last_hitter, Some(5), "the bumper's owner gets goal credit");
-    // Expiry after 6 s.
-    let mut sim = duel_plain();
-    sim.place_bumper(5, Vec2::new(0.5, 1.0));
-    let ev = run_secs(&mut sim, 5.9);
-    assert_eq!(sim.bumpers().len(), 1);
-    assert!(first(&ev, |e| matches!(e, FieldEvent::BumperExpired { .. })).is_none());
-    let ev = run_secs(&mut sim, 0.2);
-    assert!(first(&ev, |e| matches!(e, FieldEvent::BumperExpired { by: 5 })).is_some());
-    assert!(sim.bumpers().is_empty());
-    assert!(sim.place_bumper(5, Vec2::new(0.5, 1.0)));
+    run_secs(&mut sim, 30.0);
+    assert_eq!(sim.bumpers().len(), 2);
+}
+
+/// Moving the band back from a ball slows its return, and into it speeds it up: the band is
+/// the one thing that changes a ball's speed.
+#[test]
+fn a_band_moving_away_slows_the_return() {
+    let back = |speed: f32| {
+        let mut sim = duel_plain();
+        let at = |y: f32| [Vec2::new(0.1, y), Vec2::new(0.9, y)];
+        sim.set_touches(&at(0.4));
+        run_secs(&mut sim, 0.5);
+        sim.spawn_ball_at(1, Vec2::new(0.5, 0.75), Vec2::new(0.0, -2.0), None);
+        for i in 0..120 {
+            sim.set_touches(&at(0.4 + speed * i as f32 * DT));
+            if sim.step(DT).iter().any(|e| matches!(e, FieldEvent::BandBounce { .. })) {
+                return sim.ball(1).unwrap().vel.length();
+            }
+        }
+        panic!("no bounce at {speed}");
+    };
+    let (away, still, into) = (back(-0.5), back(0.0), back(0.5));
+    assert!(away < still - 0.15 && into > still + 0.15, "{away} {still} {into}");
 }
 
 #[test]
@@ -875,7 +887,7 @@ fn snapshot_serde_round_trip() {
     let snap = sim.snapshot();
     assert_eq!(snap.balls.len(), 2);
     assert!(snap.band.is_some());
-    assert_eq!(snap.bumpers.len(), 1);
+    assert_eq!(snap.rocks.rocks().count(), 1);
     assert!(snap.balls.iter().any(|b| b.held));
     let json = serde_json::to_string(&snap).unwrap();
     let back: FieldSnapshot = serde_json::from_str(&json).unwrap();

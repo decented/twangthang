@@ -39,9 +39,13 @@ const FAN: usize = 5;
 const MIN_SPEED: f32 = 0.3;
 /// How far a chunk may fly, in field units. Just over the diagonal of the field.
 const REACH: f32 = 2.5;
-/// The longest a chunk flies over the field that broke the rock, in seconds. A ghost
-/// waits 4 s after its rock expires before the next one, so every chunk that leaves the
-/// field does it while the host still holds the grant for its own rock.
+/// Most rocks one out player may have standing in a match.
+pub const MAX_PLACED_ROCKS: usize = 3;
+/// Most placed rocks on one field: seven players out, each with all theirs there.
+pub const MAX_FIELD_ROCKS: usize = 7 * MAX_PLACED_ROCKS;
+/// The longest a chunk flies over the field that broke the rock, in seconds. The host
+/// holds a broken rock's grant for longer than this, so every chunk that leaves the field
+/// finds it.
 pub const SHARD_MAX_FLIGHT: f32 = 3.5;
 
 /// The slowest and the fastest chunk thrown by something going at `s`, both below it. They
@@ -143,7 +147,8 @@ pub(crate) struct Asteroids {
     fixed: Vec<Target>,
     #[serde(deserialize_with = "bounded::<_, _, 1024>")]
     slots: Vec<usize>,
-    #[serde(deserialize_with = "bounded::<_, _, 7>")]
+    /// Placed rocks, in the order of the field's bumpers. A rock's `placement` names it.
+    #[serde(deserialize_with = "bounded::<_, _, MAX_FIELD_ROCKS>")]
     ghosts: Vec<(Slot, Target)>,
     #[serde(deserialize_with = "bounded::<_, _, 1024>")]
     roof: Vec<BallId>,
@@ -237,37 +242,75 @@ const CHIP_SPEED: f32 = 24.0;
 /// Headings a [`Chip`] tells apart. The value one past them marks a received chunk.
 const HEADINGS: u8 = 255;
 
-/// One self-contained v17 ghost view. Absence means gone, never a delta.
+// Nine bytes per placed rock, and five per break.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Placed {
+    serial: u32,
+    // Three bits each for slot and health.
+    key: u8,
+    x: i16,
+    y: i16,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Flash {
+    x: i16,
+    y: i16,
+    // Top bit: it threw out chunks. The rest is its age.
+    look: u8,
+}
+
+/// Age steps per second in a [`Flash`], which lasts 0.32 s.
+const FLASH_AGE: f32 = 390.0;
+
+/// Position steps per field unit in a [`RockFrame`].
+const PLACE: f32 = 4096.0;
+
+fn pack(p: Vec2) -> (i16, i16) {
+    ((p.x * PLACE).round() as i16, (p.y * PLACE).round() as i16)
+}
+
+/// One self-contained view of the placed rocks. Absence means gone, never a delta.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RockFrame {
     /// Match seed, unaffected by host clock rebasing.
     pub epoch: u64,
-    /// Placement serial and current HP, aligned with the snapshot bumpers.
-    #[serde(deserialize_with = "bounded::<_, _, 7>")]
-    pub live: Vec<(u32, u8)>,
+    #[serde(deserialize_with = "bounded::<_, _, MAX_FIELD_ROCKS>")]
+    placed: Vec<Placed>,
     #[serde(deserialize_with = "bounded::<_, _, 35>")]
     chips: Vec<Chip>,
     #[serde(deserialize_with = "bounded::<_, _, 7>")]
-    flashes: Vec<(Vec2, u8, u8)>,
+    flashes: Vec<Flash>,
 }
 
 impl RockFrame {
-    /// A field with no destruction effects yet.
-    pub fn new(epoch: u64, live: Vec<(u32, u8)>) -> Self {
-        Self { epoch, live, ..Self::default() }
+    /// A field with these rocks and their health, and no destruction effects yet.
+    pub fn new(epoch: u64, rocks: &[(crate::Bumper, u8)]) -> Self {
+        let placed = rocks.iter().map(|&(b, hp)| {
+            let (x, y) = pack(b.pos);
+            Placed { serial: b.serial, key: (b.by << 3) | (hp & 7), x, y }
+        }).collect();
+        Self { epoch, placed, ..Self::default() }
+    }
+
+    /// The placed rocks still standing, with their health.
+    pub fn rocks(&self) -> impl Iterator<Item = (crate::Bumper, u8)> + '_ {
+        self.placed.iter().map(|r| (crate::Bumper {
+            by: r.key >> 3, serial: r.serial, pos: Vec2::new(r.x as f32, r.y as f32) / PLACE,
+        }, r.key & 7))
     }
 
     pub(crate) fn capture(epoch: u64, state: Option<&Asteroids>) -> Self {
-        let mut out = Self { epoch, ..Self::default() };
-        let Some(a) = state else { return out };
-        out.live.extend(a.ghosts.iter().map(|(_, r)| (r.placement, r.hp)));
-        // A full party has seven placers. If delayed messages bunch, keep
-        // the newest effects within the packet budget, never trim physics.
+        let Some(a) = state else { return Self::new(epoch, &[]) };
+        let rocks: Vec<_> = a.ghosts.iter()
+            .map(|(by, r)| (crate::Bumper { by: *by, serial: r.placement, pos: r.at }, r.hp)).collect();
+        let mut out = Self::new(epoch, &rocks);
+        // Keep the newest effects within the packet budget, never trim physics.
         for f in a.pieces.iter().rev().filter(|f| matches!(f.source, RockSource::Ghost(_))).take(35) {
             let RockSource::Ghost(by) = f.source else { continue };
+            let (x, y) = pack(f.pos);
             out.chips.push(Chip {
-                placement: f.placement, key: (by << 3) | f.index,
-                x: (f.pos.x * 4096.0).round() as i16, y: (f.pos.y * 4096.0).round() as i16,
+                placement: f.placement, key: (by << 3) | f.index, x, y,
                 vx: (f.velocity.x * CHIP_SPEED).round() as i8, vy: (f.velocity.y * CHIP_SPEED).round() as i8,
                 age: (f.age * 60.0).round().min(255.0) as u8,
                 heading: f.heading.map_or(HEADINGS, |d| {
@@ -277,7 +320,8 @@ impl RockFrame {
             });
         }
         for &(p, count, age) in a.bursts.iter().rev().take(7) {
-            out.flashes.push((p, count, (age * 600.0).round() as u8));
+            let (x, y) = pack(p);
+            out.flashes.push(Flash { x, y, look: u8::from(count > 0) << 7 | (age * FLASH_AGE).round() as u8 });
         }
         out
     }
@@ -286,7 +330,7 @@ impl RockFrame {
     pub fn chips(&self) -> impl Iterator<Item = ChipView> + '_ {
         self.chips.iter().map(|c| ChipView {
             source: RockSource::Ghost(c.key >> 3),
-            pos: Vec2::new(c.x as f32, c.y as f32) / 4096.0,
+            pos: Vec2::new(c.x as f32, c.y as f32) / PLACE,
             velocity: Vec2::new(c.vx as f32, c.vy as f32) / CHIP_SPEED,
             age: c.age as f32 / 60.0,
             placement: c.placement,
@@ -298,28 +342,28 @@ impl RockFrame {
 
     /// Impact centre, visible chip count and elapsed time.
     pub fn bursts(&self) -> impl Iterator<Item = (Vec2, u8, f32)> + '_ {
-        self.flashes.iter().map(|&(p, n, age)| (p, n, age as f32 / 600.0))
+        self.flashes.iter().map(|f| (Vec2::new(f.x as f32, f.y as f32) / PLACE, if f.look & 128 == 0 { 0 } else { 5 }, (f.look & 127) as f32 / FLASH_AGE))
     }
 
-    /// Validate identities, lifetimes and coordinates before relay or display.
-    pub fn valid(&self, owner: Slot, bumpers: &[crate::Bumper], t: &crate::Tunables) -> bool {
-        let inside = |p: Vec2| p.is_finite() && (0.0..=t.field_w).contains(&p.x)
-            && (0.0..=t.field_h).contains(&p.y);
-        self.live.len() == bumpers.len() && self.live.len() <= 7
-            && self.live.iter().enumerate().all(|(i, &(id, hp))| {
-                let b = bumpers[i];
-                id > 0 && (1..=HP).contains(&hp) && b.by < 8 && b.by != owner
-                    && !self.live[..i].iter().any(|r| r.0 == id)
-                    && !bumpers[..i].iter().any(|prev| prev.by == b.by)
-                    && inside(b.pos) && b.ttl > 0.0 && b.ttl <= t.bumper_lifetime
+    /// Validate identities, limits and coordinates before relay or display.
+    pub fn valid(&self, owner: Slot, t: &crate::Tunables) -> bool {
+        // Rounding may carry a position on the very edge half a step past it.
+        let inside = |p: Vec2| (0.0..=t.field_w + 1.0 / PLACE).contains(&p.x)
+            && (0.0..=t.field_h + 1.0 / PLACE).contains(&p.y);
+        let rocks: Vec<_> = self.rocks().collect();
+        rocks.len() <= MAX_FIELD_ROCKS
+            && rocks.iter().enumerate().all(|(i, &(b, hp))| {
+                b.serial > 0 && (1..=HP).contains(&hp) && b.by < 8 && b.by != owner && inside(b.pos)
+                    && !rocks[..i].iter().any(|r| r.0.serial == b.serial)
+                    && rocks[..i].iter().filter(|r| r.0.by == b.by).count() < MAX_PLACED_ROCKS
             })
             && self.chips.iter().enumerate().all(|(i, c)| {
                 c.placement > 0 && c.key < 64 && ((c.key & 7) as usize) < FAN && c.key >> 3 != owner
-                    && !self.live.iter().any(|r| r.0 == c.placement)
+                    && !rocks.iter().any(|r| r.0.serial == c.placement)
                     && !self.chips[..i].iter().any(|p| p.placement == c.placement && p.key == c.key)
             })
             && self.chips().all(|c| possible(c.velocity, t, 1.0 / CHIP_SPEED))
-            && self.flashes.iter().all(|&(p, n, age)| inside(p) && matches!(n, 0 | 5) && age <= 192)
+            && self.bursts().all(|(p, _, age)| inside(p) && age <= 0.322)
     }
 }
 
@@ -404,6 +448,7 @@ impl Asteroids {
     pub fn valid(&self, epoch: u64, owner: Slot, bumpers: &[crate::Bumper], t: &crate::Tunables) -> bool {
         let view = RockFrame::capture(0, Some(self));
         let mut ids = std::collections::BTreeSet::new();
+        let mut touching = std::collections::BTreeSet::new();
         self.routing && self.exits.is_empty() && self.fixture_serial == 0
             && self.warnings.iter().all(|w| {
                 let e = w.exit;
@@ -413,18 +458,19 @@ impl Asteroids {
                     && ids.insert((e.placement, e.index))
             })
             && self.fixed.is_empty() && self.slots.is_empty() && self.ghosts.len() == bumpers.len()
-            && view.valid(owner, bumpers, t)
+            && view.valid(owner, t)
             && self.ghosts.iter().zip(bumpers).all(|(&(by, ref rock), b)| {
-                by == b.by && rock.source == RockSource::Ghost(by) && rock.placement <= self.last
+                by == b.by && rock.placement == b.serial && rock.source == RockSource::Ghost(by) && rock.placement <= self.last
                     && rock.from == b.pos && rock.at == b.pos && rock.radius == t.bumper_radius
-                    && rock.touching.len() <= 1024
+                    // A ball is in contact with one rock at most.
+                    && rock.touching.len() <= 1024 && rock.touching.iter().all(|id| touching.insert(*id))
             })
             && self.pieces.iter().all(|f| {
                 matches!(f.source, RockSource::Ghost(by) if by < 8 && by != owner)
                     && f.placement > 0 && (f.heading.is_none() || f.placement <= self.last)
                     && (f.index as usize) < FAN && f.heading.is_none_or(|d| d.is_normalized())
                     && ids.insert((f.placement, f.index))
-                    && !view.live.iter().any(|r| r.0 == f.placement)
+                    && !bumpers.iter().any(|b| b.serial == f.placement)
                     && f.pos.is_finite() && f.velocity.is_finite()
                     // A chunk is spent at the first edge it reaches.
                     && f.pos.x >= -0.05 && f.pos.x <= t.field_w + 0.05
@@ -474,24 +520,24 @@ impl Asteroids {
         }
     }
 
+    /// Put up the rock the host numbered `serial`. Returns false for one seen before, even
+    /// if it has gone since, and for a player who has all theirs here already.
     pub fn place_ordered(&mut self, serial: u32, by: Slot, pos: Vec2, radius: f32) -> bool {
         if serial <= self.last { return false; }
-        self.last = serial - 1;
-        self.place(by, pos, radius);
+        self.last = serial;
+        if self.ghosts.iter().filter(|(b, _)| *b == by).count() >= MAX_PLACED_ROCKS { return false; }
+        let mut rock = Target::new(pos, radius, RockSource::Ghost(by));
+        rock.placement = serial;
+        self.ghosts.push((by, rock));
         true
     }
 
-    pub fn place(&mut self, by: Slot, pos: Vec2, radius: f32) {
-        self.expire(by);
-        self.last = self.last.saturating_add(1);
-        let mut rock = Target::new(pos, radius, RockSource::Ghost(by));
-        rock.placement = self.last;
-        self.ghosts.push((by, rock));
-    }
-
-    pub fn expire(&mut self, by: Slot) { self.ghosts.retain(|(id, _)| *id != by); }
-    pub fn ghost(&self, by: Slot) -> Option<usize> {
-        self.ghosts.iter().position(|(id, _)| *id == by).map(|i| i + self.fixed.len())
+    /// The next number for a rock placed without a host.
+    pub fn next_serial(&self) -> u32 { self.last.saturating_add(1) }
+    pub fn clear(&mut self, serial: u32) { self.ghosts.retain(|(_, r)| r.placement != serial); }
+    /// Where the placed rock `serial` is among all targets.
+    pub fn placed(&self, serial: u32) -> Option<usize> {
+        self.ghosts.iter().position(|(_, r)| r.placement == serial).map(|i| i + self.fixed.len())
     }
     fn targets(&self) -> impl Iterator<Item = &Target> {
         self.fixed.iter().chain(self.ghosts.iter().map(|(_, rock)| rock))
@@ -499,7 +545,6 @@ impl Asteroids {
     fn targets_mut(&mut self) -> impl Iterator<Item = &mut Target> {
         self.fixed.iter_mut().chain(self.ghosts.iter_mut().map(|(_, rock)| rock))
     }
-    pub fn placement(&self, index: usize) -> u32 { self.targets().nth(index).map_or(0, |r| r.placement) }
     pub fn hp(&self, index: usize) -> u8 { self.targets().nth(index).map_or(0, |r| r.hp) }
     #[cfg(test)]
     pub fn inject(&mut self, pos: Vec2, velocity: Vec2, secondary: bool) {
@@ -646,7 +691,15 @@ impl Asteroids {
         let rock = self.targets_mut().nth(i).unwrap();
         if rock.hp == 0 || rock.touching.contains(&ball.id) { return Knock::Nothing; }
         rock.touching.push(ball.id);
-        self.damage(i, crate::arcade::wall_points(incoming.length()) as u8, None, breaker, 1.0).map_or(Knock::Held, Knock::Broke)
+        let knock = self.damage(i, crate::arcade::wall_points(incoming.length()) as u8, None, breaker, 1.0).map_or(Knock::Held, Knock::Broke);
+        // Coming off this rock ends the ball's contact with any other, however close they
+        // stand, so one shut in between rocks wears them down.
+        if !matches!(knock, Knock::Broke(spare) if spare >= crate::sim::GOES_THROUGH) {
+            for (k, rock) in self.targets_mut().enumerate() {
+                if k != i { rock.touching.retain(|id| *id != ball.id); }
+            }
+        }
+        knock
     }
 
     /// The next number in 0..1 from the asteroids' own seed.
@@ -773,14 +826,12 @@ mod tests {
                     sim.enable_local_asteroids(seed);
                     let at = Vec2::new(0.5, 1.25);
                     assert!(sim.place_bumper(3, at));
-                    let serial = sim.ghost_placement(3);
+                    let serial = sim.bumpers()[0].serial;
                     assert_eq!(serial, 1);
                     // Leave one hit point, so even the slowest ball here breaks it.
                     sim.asteroids_mut().weaken(0);
                     sim.spawn_ball_at(7, at + contact - v * (pace / 120.0), v, None);
                     sim.step(1.0 / 120.0);
-                    // Whatever becomes of the ball, the chips go by how it came.
-                    assert!(sim.ball(7).unwrap().vel.distance(v) > 0.05);
                     let chips: Vec<_> = sim.chip_views().collect();
                     let seen = v * pace.min(1.0);
                     let speeds = check_fan(&chips, seen);
@@ -905,10 +956,8 @@ mod tests {
     }
 
     #[test]
-    fn a_flight_ends_within_its_reach_and_before_the_ghosts_next_rock() {
+    fn a_flight_ends_within_its_reach() {
         let t = Tunables::default();
-        // Any ghost's next rock comes at least this long after the last one expired.
-        assert!(SHARD_MAX_FLIGHT + t.sim_step < t.bumper_cooldown);
         for (speed, want) in [(0.315, 3.5), (0.7, 3.5), (0.8, 3.125), (2.0, 1.25), (2.4, 1.0417)] {
             assert!((flight(speed) - want).abs() < 1e-3);
             // With nothing in the way, count the steps it is really seen for.
@@ -993,7 +1042,7 @@ mod tests {
                     a.pieces.push(Fragment { heading: None, age: 0.0, placement: 1, index: 4, pos: Vec2::new(0.5, t.field_h),
                         source: exit.source, velocity, ttl: t.field_h / -velocity.y + t.sim_step, power: 1, secondary: true });
                     assert!(a.valid(0, 1, &[], &t), "{speed} at {degrees}");
-                    assert!(RockFrame::capture(0, Some(&a)).valid(1, &[], &t), "{speed} at {degrees}");
+                    assert!(RockFrame::capture(0, Some(&a)).valid(1, &t), "{speed} at {degrees}");
                 }
             }
         }
@@ -1148,11 +1197,11 @@ mod tests {
             sim.spawn_ball_at(7, at - Vec2::Y * 0.09, Vec2::Y * speed, None);
             sim.step(1.0 / 120.0);
             if hp > 0 {
-                assert_eq!(sim.ghost_hp(3), hp);
+                assert_eq!(sim.placed_hp(sim.bumpers()[0].serial), hp);
             } else {
                 assert!(sim.bumpers().is_empty());
                 assert!(sim.place_bumper(3, at));
-                assert_eq!(sim.ghost_hp(3), 5);
+                assert_eq!(sim.placed_hp(sim.bumpers()[0].serial), 5);
             }
         }
     }

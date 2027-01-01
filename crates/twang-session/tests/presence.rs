@@ -1430,12 +1430,12 @@ fn a_v3_peer_gets_the_version_reject_and_a_v3_host_is_refused() {
 }
 
 #[test]
-fn asteroid_v15_and_v16_peers_are_refused_both_ways_before_countdown() {
-    for version in [15, 16] { mixed_protocol_refusal(version); }
+fn asteroid_v15_to_v17_peers_are_refused_both_ways_before_countdown() {
+    for version in 15..18 { mixed_protocol_refusal(version); }
 }
 
 fn mixed_protocol_refusal(version: u8) {
-    assert_eq!(proto::PROTO_VERSION, 17);
+    assert_eq!(proto::PROTO_VERSION, 18);
     // v3 client -> v4 host: the old Hello (no nonce), version byte 3.
     let mut l = Lobby::new(true);
     let mut old = l.hub.connect(LoopbackConfig::PERFECT);

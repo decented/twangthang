@@ -223,6 +223,15 @@ impl SnapshotPair {
     }
 }
 
+/// Why an out player can't place a rock now ([`ClientSession::rock_hold`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RockHold {
+    /// All the rocks one player may have are standing. One has to break first.
+    AllStanding,
+    /// This many milliseconds since the last one are left to wait.
+    Wait(u64),
+}
+
 /// 32 fresh bytes from the OS RNG; `None` if it fails (nothing is then proven).
 fn fresh_nonce() -> Option<[u8; 32]> {
     let mut n = [0u8; 32];
@@ -1791,16 +1800,32 @@ impl ClientSession {
         (now.x(info.tunables.field_w), Some(now))
     }
 
-    /// Ghost: milliseconds until another bumper may be dropped.
+    /// Out: how many of my rocks are still standing, as the host last said.
+    pub fn rocks_standing(&self) -> usize {
+        self.state.as_ref().and_then(|s| s.players.iter().find(|p| Some(p.slot) == self.slot)).map_or(0, |p| p.rocks.into())
+    }
+
+    /// Out: why another rock can't be placed yet, or `None` if it can.
+    pub fn rock_hold(&self, local_now: u64) -> Option<RockHold> {
+        if self.rocks_standing() >= twang_core::MAX_PLACED_ROCKS {
+            return Some(RockHold::AllStanding);
+        }
+        match self.bumper_cooldown_ms(local_now) {
+            0 => None,
+            ms => Some(RockHold::Wait(ms)),
+        }
+    }
+
+    /// Out: milliseconds of the wait after my last rock that are left.
     pub fn bumper_cooldown_ms(&self, local_now: u64) -> u64 {
         let Some(t) = self.start.as_ref().map(|s| &s.tunables) else { return 0 };
-        let cd = ((t.bumper_lifetime + t.bumper_cooldown) * 1000.0) as u64;
+        let cd = (t.bumper_cooldown * 1000.0) as u64;
         self.last_bumper.map(|at| (at + cd).saturating_sub(self.clock.host_now(local_now))).unwrap_or(0)
     }
 
-    /// Ghost: drop a bumper on the watched field. False if not allowed now.
+    /// Out: place a rock on the watched field. False if not allowed now (see [`Self::rock_hold`]).
     pub fn place_bumper(&mut self, pos: Vec2, local_now: u64) -> bool {
-        if !self.ghost || self.phase != ClientPhase::Playing || self.bumper_cooldown_ms(local_now) > 0 {
+        if !self.ghost || self.phase != ClientPhase::Playing || self.rock_hold(local_now).is_some() {
             return false;
         }
         let Some(target) = self.ghost_target else { return false };
@@ -1878,6 +1903,14 @@ impl ClientSession {
             if let Some(sim) = self.sim.as_mut() {
                 let evs = sim.step(dt);
                 let mut exits = sim.take_shard_exits(false);
+                // The host hears that a rock broke before it is sent any of its chunks.
+                if let (false, Some(epoch)) = (self.ghost, self.start.as_ref().map(|s| s.seed)) {
+                    for ev in &evs {
+                        if let FieldEvent::BumperBroken { serial, .. } = *ev {
+                            self.send(&ToHost::RockBroken { epoch, serial });
+                        }
+                    }
+                }
                 if !self.ghost && self.phase == ClientPhase::Playing {
                     exits.sort_by_key(|e| (e.to, e.placement, e.index));
                     for fan in exits.chunk_by(|a,b| a.to == b.to && a.placement == b.placement) {
@@ -2152,6 +2185,9 @@ impl ClientSession {
                 if let (Some(sim), true) = (self.sim.as_mut(), fits) {
                     if sim.place_ordered(epoch, serial, by, pos) {
                         self.events.push(SessionEvent::BumperPlaced { by });
+                    } else if !self.ghost && !sim.bumpers().iter().any(|b| b.serial == serial) {
+                        // It is not standing here, so the host must not count it.
+                        self.send(&ToHost::RockBroken { epoch, serial });
                     }
                 }
             }
@@ -2507,7 +2543,8 @@ impl ClientSession {
                     self.stats_dirty = true;
                 }
             }
-            FieldEvent::Snapped { .. } => {
+            // One snap, however many balls it let go.
+            FieldEvent::BandSnapped { ball: Some(_), .. } => {
                 self.stats.snaps += 1;
                 self.stats_dirty = true;
             }
@@ -2651,6 +2688,22 @@ mod tests {
             .iter()
             .filter(|b| matches!(proto::decode::<ToHost>(b), Ok(ToHost::Hello { .. })))
             .count()
+    }
+
+    #[test]
+    fn a_snap_that_lets_three_balls_go_is_one_snap_and_each_catch_is_a_return() {
+        use twang_core::SnapReason;
+        let (mut s, ..) = scripted(None);
+        for id in 1..=3 {
+            s.on_field_event(&FieldEvent::Caught { id, sag: 0.1, pos: Vec2::ZERO, speed_in: 1.0 }, 0);
+        }
+        for id in 1..=3 {
+            s.on_field_event(&FieldEvent::Snapped { id }, 0);
+        }
+        s.on_field_event(&FieldEvent::BandSnapped { reason: SnapReason::Held, ball: Some(1) }, 0);
+        // A full stretch with nothing held is not counted, as before.
+        s.on_field_event(&FieldEvent::BandSnapped { reason: SnapReason::Stretched, ball: None }, 0);
+        assert_eq!((s.stats.snaps, s.stats.catches, s.rally), (1, 3, 3));
     }
 
     #[test]
@@ -2932,6 +2985,38 @@ mod migration_transaction_tests {
     }
     fn ball_enter(id: BallId, arrive_at: u64) -> ToClient {
         ToClient::BallEnter { entry: twang_core::BallEntry::drop_in(id, 0.5, 0.0, 1.0), from: Some(1), arrive_at, lane: None }
+    }
+    /// A rock the host counts but this field won't put up is reported back, so it stops counting.
+    #[test]
+    fn a_rock_this_field_cannot_take_is_reported_as_not_standing() {
+        let (mut client, capture) = seated();
+        client.on_start(StartInfo {
+            seed: 42,
+            mode: twang_core::Mode::Party,
+            slots: vec![0, 1, 2],
+            start_at: 0,
+            tunables: Tunables::default(),
+            handicaps: vec![10; 3],
+        });
+        client.phase = ClientPhase::Playing;
+        let place = |client: &mut ClientSession, epoch: u64, serial: u32, by: Slot| {
+            capture.lock().unwrap().reliable.clear();
+            client.on_msg_at(ToClient::BumperPlaced { epoch, serial, by, pos: Vec2::new(0.1 * serial as f32, 1.2) }, 0, None);
+            let sent: Vec<ToHost> = capture.lock().unwrap().reliable.iter().map(|b| proto::decode(b).unwrap()).collect();
+            (client.sim.as_ref().unwrap().bumpers().len(), sent)
+        };
+        for serial in 1..=3 {
+            assert_eq!(place(&mut client, 42, serial, 2), (serial as usize, vec![]));
+        }
+        let broken = |serial| vec![ToHost::RockBroken { epoch: 42, serial }];
+        assert_eq!(place(&mut client, 42, 4, 2), (3, broken(4)), "a fourth of one player's");
+        assert_eq!(place(&mut client, 42, 2, 2), (3, vec![]), "a repeat of one that stands");
+        assert_eq!(place(&mut client, 42, 4, 2), (3, broken(4)), "a repeat of one that doesn't");
+        assert_eq!(place(&mut client, 41, 5, 1), (3, vec![]), "another match's");
+        assert_eq!(place(&mut client, 42, 5, 7), (3, vec![]), "nobody's");
+        assert_eq!(place(&mut client, 42, 5, 1), (4, vec![]), "another player's first");
+        client.ghost = true;
+        assert_eq!(place(&mut client, 42, 4, 2), (4, vec![]), "a player who is out has no field to report");
     }
     /// The balls a host can make this client hold (waiting and on the
     /// field) are bounded; an honest stream below the bound is untouched.

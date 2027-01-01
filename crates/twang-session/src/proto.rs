@@ -45,7 +45,11 @@ use twang_core::{BallEntry, BallId, Exit, FieldSnapshot, Mode, Slot, Tunables, V
 /// v17: asteroid chunks fly on from whatever broke the rock, each at its own slower speed
 /// (at most half that of the fastest shot), and a rock frame gives each one's breaker
 /// heading. No v16 fallback.
-pub const PROTO_VERSION: u8 = 17;
+/// v18: a placed rock stands until it is broken. Its field tells the host when that happens
+/// (`ToHost::RockBroken`), `PlayerState::rocks` counts a player's, and a rock frame carries
+/// up to three from each. Rocks and splits keep a ball's speed, so `Tunables` loses
+/// `bumper_gain`, `bumper_lifetime` and the `split_speed_jitter_*` pair.
+pub const PROTO_VERSION: u8 = 18;
 /// Largest encoded message, version byte included.
 pub const MAX_MSG: usize = 1024;
 /// Longest player name (characters).
@@ -180,6 +184,9 @@ pub enum ToHost {
     Migration(MigrationPart),
     /// Ordered top-edge crossings, at most one fan per message.
     Shards(#[serde(deserialize_with = "fray_session::checkpoint::bounded_vec::<_,_,5>")] Vec<twang_core::ShardExit>),
+    /// The placed rock `serial` on my field has been broken. Reliable, and sent before any
+    /// chunk of it crosses. Appended last (v18).
+    RockBroken { epoch: u64, serial: u32 },
 }
 
 /// Where a ball comes in on the receiver's top edge: the sender's lane there
@@ -517,6 +524,8 @@ pub struct PlayerState {
     pub score: u32,
     pub alive: bool,
     pub connected: bool,
+    /// Rocks this player has placed that are still standing, on any field.
+    pub rocks: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -613,7 +622,7 @@ pub fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, WireError
 
 /// Drop balls from `snap` until it encodes (as a [`ToHost::Snapshot`], which is
 /// the same size relayed as a [`ToClient::Snapshot`]) within [`MAX_MSG`]: keep
-/// the lowest ids, always keep the band and bumpers. The one place that
+/// the lowest ids, always keep the band and rocks. The one place that
 /// enforces the snapshot cap; call it before sending.
 pub fn fit_snapshot(snap: &mut FieldSnapshot) {
     snap.balls.sort_by_key(|b| b.id);
@@ -791,10 +800,10 @@ mod tests {
     #[test]
     fn an_older_protocol_version_is_refused_at_the_version_byte() {
         // `LinkKind::Bluetooth` and split/fuse travel on the wire: old peers must be told "update", not misparse.
-        assert_eq!(PROTO_VERSION, 17);
+        assert_eq!(PROTO_VERSION, 18);
         let b = encode(&ToHost::Ready(true)).unwrap();
-        assert_eq!(b[0], 17);
-        for old in [4u8, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
+        assert_eq!(b[0], 18);
+        for old in [4u8, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17] {
             let mut v = b.clone();
             v[0] = old;
             assert_eq!(decode::<ToHost>(&v), Err(WireError::Version(old)));
@@ -965,6 +974,13 @@ mod tests {
         assert_eq!(decode::<ToHost>(&v5), Err(WireError::Version(5)));
     }
 
+    /// Every player but the field's own out, each with all the rocks allowed.
+    fn full_of_rocks() -> twang_core::RockFrame {
+        let rocks: Vec<_> = (1..=twang_core::MAX_FIELD_ROCKS as u32)
+            .map(|serial| (Bumper { by: (serial % 7) as u8, serial, pos: Vec2::ONE }, 5)).collect();
+        twang_core::RockFrame::new(7, &rocks)
+    }
+
     fn many_balls(n: u32) -> FieldSnapshot {
         FieldSnapshot {
             owner: 7,
@@ -972,8 +988,7 @@ mod tests {
             // Deliberately unsorted.
             balls: (0..n).rev().map(|i| BallSnap { id: i, pos: Vec2::ONE, vel: Vec2::ONE, power: true, held: true }).collect(),
             band: Some(BandSnap { a: Vec2::ONE, b: Vec2::ONE, state: BandState::Overcharged, sag: 0.3 }),
-            rocks: twang_core::RockFrame::new(7, (1..=7).map(|n| (n, 5)).collect()),
-            bumpers: (0..7).map(|by| Bumper { by, pos: Vec2::ONE, ttl: 6.0 }).collect(),
+            rocks: full_of_rocks(),
         }
     }
 
@@ -989,13 +1004,13 @@ mod tests {
             field.spawn_ball_at(1 + u32::from(by), at - Vec2::Y * 0.09, Vec2::Y * 4.8, None);
         }
         field.step(t.sim_step);
-        for by in 0..7u8 {
-            assert!(field.place_ordered(23, 8 + u32::from(by), by, Vec2::new(0.5, 0.9)));
+        for n in 0..21u32 {
+            assert!(field.place_ordered(23, 8 + n, (n % 7) as u8, Vec2::new(0.5, 0.9)));
         }
         let mut snap = field.snapshot();
         assert_eq!(snap.rocks.chips().count(), 35);
         assert_eq!(snap.rocks.bursts().count(), 7);
-        assert_eq!(snap.bumpers.len(), 7);
+        assert_eq!(snap.rocks.rocks().count(), 21);
         let crowded = many_balls(60);
         snap.band = crowded.band;
         snap.balls = crowded.balls;
@@ -1017,7 +1032,7 @@ mod tests {
         assert!((12..60).contains(&n), "{n} balls kept");
         assert!(s.balls.iter().enumerate().all(|(i, b)| b.id == i as u32), "lowest ids, ascending");
         assert!(s.band.is_some());
-        assert_eq!(s.bumpers.len(), 7);
+        assert_eq!(s.rocks.rocks().count(), 21);
         assert!(encode(&ToHost::Snapshot(s.clone())).unwrap().len() <= MAX_MSG);
         assert!(encode(&ToClient::Snapshot(s.clone())).unwrap().len() <= MAX_MSG);
         // One more ball would not have fit.
@@ -1143,7 +1158,7 @@ mod tests {
         assert!(n <= MAX_MSG, "a full ToHost::Migration part is {n} bytes");
 
         // Sudden death in an 8-player match can add a ball every 30 s; a field
-        // realistically holds far fewer, but 12 balls + 7 bumpers must fit.
+        // realistically holds far fewer, but 12 balls + 21 rocks must fit.
         let snap = ToHost::Snapshot(FieldSnapshot {
             owner: 7,
             time_ms: u32::MAX,
@@ -1151,8 +1166,7 @@ mod tests {
                 .map(|i| BallSnap { id: i, pos: Vec2::ONE, vel: Vec2::ONE, power: true, held: true })
                 .collect(),
             band: Some(BandSnap { a: Vec2::ONE, b: Vec2::ONE, state: BandState::Holding, sag: 0.3 }),
-            rocks: twang_core::RockFrame::new(7, (1..=7).map(|n| (n, 5)).collect()),
-            bumpers: (0..7).map(|by| Bumper { by, pos: Vec2::ONE, ttl: 6.0 }).collect(),
+            rocks: full_of_rocks(),
         });
         let n = encode(&snap).unwrap().len();
         assert!(n <= MAX_MSG, "Snapshot is {n} bytes");
@@ -1180,7 +1194,7 @@ mod tests {
             start_at: u64::MAX,
             elapsed_ms: u64::MAX,
             players: (0..8)
-                .map(|s| PlayerState { slot: s, lives: 3, score: u32::MAX, alive: true, connected: true })
+                .map(|s| PlayerState { slot: s, lives: 3, score: u32::MAX, alive: true, connected: true, rocks: 3 })
                 .collect(),
             balls_in_play: 20,
         });
@@ -1216,7 +1230,7 @@ mod tests {
         assert_eq!(variant_index(&pass), 19);
         assert_eq!(variant_index(&removed), 20);
         // (v14 and v15 later bumped the version for `ToClient::HostKey` and `LinkKind::Relayed`; these two kept their indices.)
-        assert_eq!(PROTO_VERSION, 17);
+        assert_eq!(PROTO_VERSION, 18);
         // Both fit, with the name-length reason at its cap.
         assert!(encode(&pass).unwrap().len() < MAX_MSG);
         let long = ToClient::Removed { reason: "\u{1F600}".repeat(MAX_REMOVED_REASON_CHARS) };

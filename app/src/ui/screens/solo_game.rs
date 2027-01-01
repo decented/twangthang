@@ -212,7 +212,7 @@ impl SoloGameScreen {
             Some(sp) => {
                 let (skill, speed) = sp.at_slips(0);
                 let t = climb_tunables(&tunables, sp.lives as u32, speed);
-                // Bosses (Party) keep the host's ceil(alive / 2): one ball for four bots drags.
+                // A level that names no count keeps the host's ceil(alive / 2).
                 (sp.bots as usize, skill, (sp.balls > 0).then_some(sp.balls), t)
             }
             None => (bots, skill, balls, tunables.clone()),
@@ -1059,7 +1059,7 @@ mod tests {
     #[test]
     fn climb_serves_the_levels_ball_count_and_endless_leaves_it_to_the_host() {
         let h = harness("balls", 3, true);
-        for (lvl, want) in [(1usize, Some(1u8)), (14, Some(1)), (29, Some(1)), (31, Some(2)), (39, Some(3)), (55, Some(3)), (10, None), (40, None), (60, None)] {
+        for (lvl, want) in [(1usize, Some(1u8)), (14, Some(1)), (29, Some(1)), (31, Some(2)), (39, Some(3)), (55, Some(3)), (10, Some(1)), (20, None), (40, None), (60, None)] {
             let s = SoloGameScreen::climb(lvl, "Me", 0, 10, Tunables::default(), &h.opts);
             assert_eq!(s.practice().host().config().initial_balls, want, "level {lvl}");
         }

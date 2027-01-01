@@ -926,6 +926,96 @@ mod migration_tests {
         assert!(seen && !replay.bots[0].session.sim().unwrap().shards_live());
     }
 
+    /// Land balls 1 to 3 of one family on a narrow band and let them settle.
+    fn hold_three(sim: &mut twang_core::FieldSim, x: f32) {
+        use twang_core::Vec2;
+        let half = Vec2::X * 0.08;
+        let at = Vec2::new(x, 0.5);
+        let h = sim.tunables().sim_step;
+        let hands = twang_core::touches_for_ends(at - half, at + half, sim.tunables());
+        for id in 1..=3 {
+            sim.spawn_ball_at_family(id, 1, at + Vec2::Y * 0.05, -Vec2::Y, false, None);
+            for _ in 0..15 {
+                sim.set_touches(&hands);
+                sim.step(h);
+            }
+        }
+        assert_eq!(held(sim), 3);
+    }
+    fn held(sim: &twang_core::FieldSim) -> usize {
+        sim.balls().iter().filter(|b| b.is_held()).count()
+    }
+
+    /// Each armed step copies the field through its image, and a takeover starts from one: the
+    /// held balls, their shared charge and the release beside a wall all come through exactly.
+    #[test]
+    fn three_held_balls_and_their_release_survive_an_image_every_step() {
+        use twang_core::{FieldEvent, Vec2};
+        let layout = twang_core::layout_for(twang_core::Mode::Party, 0, &[1, 2], 3);
+        let mut sim = twang_core::FieldSim::new(layout, twang_core::Tunables::default(), 0);
+        sim.enable_match_asteroids();
+        hold_three(&mut sim, 0.12);
+        let image = |s: &twang_core::FieldSim| crate::migration::encode_component(s).unwrap();
+        let mut copy: twang_core::FieldSim = crate::migration::decode_component(&image(&sim)).unwrap();
+        assert_eq!((held(&copy), copy.band_view()), (3, sim.band_view()));
+        let (h, mut w, mut fired, mut after) = (sim.tunables().sim_step, 0.16f32, 0, 0);
+        while after < 60 {
+            if sim.band_view().hold_charge > 0.5 || w > 0.16 {
+                w = (w + 1.2 * h).min(0.4);
+            }
+            let hands = twang_core::touches_for_ends(Vec2::new(0.04, 0.5), Vec2::new(0.04 + w, 0.5), sim.tunables());
+            sim.set_touches(&hands);
+            copy.set_touches(&hands);
+            let events = sim.step(h);
+            assert_eq!(events, copy.step(h));
+            assert!(!events.iter().any(|e| matches!(e, FieldEvent::Fused { .. } | FieldEvent::BandSnapped { .. })));
+            assert_eq!(sim.validate_checkpoint(), Ok(()));
+            assert_eq!(image(&sim), image(&copy));
+            copy = crate::migration::decode_component(&image(&copy)).unwrap();
+            fired += events.iter().filter(|e| matches!(e, FieldEvent::Fired { .. })).count();
+            after += usize::from(fired > 0);
+        }
+        assert_eq!(fired, 3);
+    }
+
+    /// A bot holding three balls when the host changes: the phone that takes over carries on with
+    /// all three and the same charge, and fires them together.
+    #[test]
+    fn a_bot_holding_three_balls_carries_on_after_a_host_change() {
+        use twang_core::FieldEvent;
+        let (mut crew, context, player, _) = certified_shard();
+        {
+            let bot = &mut crew.bots[0];
+            let field = bot.session.asteroid_test_field();
+            hold_three(field, 0.5);
+            bot.player.take_up_band(field);
+        }
+        let restore = |c: &BotCrew| {
+            BotCrew::migration_restore(&c.migration_checkpoint().unwrap(), LoopClock::manual().0).unwrap().0
+        };
+        let mut next = restore(&crew);
+        let (was, now) = (crew.bots[0].session.sim().unwrap(), next.bots[0].session.sim().unwrap());
+        assert_eq!((held(now), now.band_view()), (3, was.band_view()));
+        assert!(now.band_view().hold_charge > 0.0);
+        let mut volleys = vec![];
+        for tick in 1..=90u64 {
+            let t = tick * 1000 / 60;
+            let batches = [&mut crew, &mut next].map(|c| c.migration_step(&context, player, t, t, &[], false).unwrap());
+            assert_eq!(batches[0].events, batches[1].events);
+            let fired = batches[1].events.iter()
+                .filter(|e| matches!(e, crate::SessionEvent::Field(FieldEvent::Fired { .. }))).count();
+            if fired > 0 {
+                volleys.push(fired);
+            }
+            assert_eq!(crate::migration::encode_component(crew.bots[0].session.sim().unwrap()).unwrap(),
+                crate::migration::encode_component(next.bots[0].session.sim().unwrap()).unwrap());
+            if tick % 7 == 0 {
+                next = restore(&next);
+            }
+        }
+        assert_eq!(volleys.first(), Some(&3), "all three in one release");
+    }
+
     #[test]
     fn certified_bot_arrival_and_original_followup_survive_checkpoint_and_lost_ack() {
         let (original, context, key, player) = armed_bot();
@@ -999,7 +1089,7 @@ mod migration_tests {
         // Stage a real break between deliveries, then replay the certified
         // placement after restoring. The spent ghost must not come back.
         let sim = staged.bots[0].session.asteroid_test_field();
-        assert_eq!(sim.snapshot().rocks.live, vec![(1, 5)]);
+        assert_eq!((sim.bumpers().len(), sim.placed_hp(1)), (1, 5));
         sim.spawn_ball_at(123, at - twang_core::Vec2::Y * 0.09, twang_core::Vec2::Y * 4.8, None);
         sim.step(tunables.sim_step);
         assert_eq!(sim.chip_views().count(), 5);

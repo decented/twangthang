@@ -52,8 +52,15 @@ pub const PORTAL_DELAY: f32 = 2.0;
 pub const ZONE_TOP: f32 = 0.56;
 /// Ceiling for rising speed floors. Stronger shots retain their power.
 pub const SAFE_MAX_SPEED: f32 = 2.6;
-/// Seconds without band contact after which a ball is replaced.
+/// Seconds without band contact after which a ball with no clear way down is turned
+/// towards the band.
 pub const STALL_SECS: f32 = 10.0;
+/// How fast that turn starts, in radians a second.
+const STEER_RATE: f32 = 1.5;
+/// How much faster it gets with each further second, so that nothing holds a ball for ever.
+const STEER_GROWTH: f32 = 0.5;
+/// The fastest it gets.
+const STEER_MAX: f32 = 12.0;
 /// Delay before the first ball.
 const FIRST_DROP: f32 = 0.8;
 /// Spread of the first drop around the centre.
@@ -187,7 +194,7 @@ pub enum Fixture {
 pub enum ArcadeEvent {
     /// A raw event from the underlying [`FieldSim`].
     Field(FieldEvent),
-    /// A ball dropped in (the first one, a Juggler ball or a redrop).
+    /// A ball dropped in.
     Spawned {
         /// Ball id.
         id: BallId,
@@ -241,11 +248,6 @@ pub enum ArcadeEvent {
     },
     /// Every peg is gone and a new board is up.
     BoardCleared,
-    /// A stalled ball was replaced by a fresh drop.
-    Redropped {
-        /// The new ball.
-        id: BallId,
-    },
     /// The mode has reached its loss condition.
     Over,
 }
@@ -346,8 +348,8 @@ struct Pending {
     vel: Vec2,
 }
 
-/// The machinery every game shares: the field, the score, ball feeding, the anti-stall
-/// timer and portal re-emission.
+/// The machinery every game shares: the field, the score, ball feeding, the turn back to
+/// the band of a ball that has been away too long, and portal re-emission.
 pub(crate) struct Core {
     pub sim: FieldSim,
     /// The fixtures the game wants on the field; push them to the sim with [`Core::apply`].
@@ -664,7 +666,53 @@ impl Core {
         self.events.push(ArcadeEvent::Over);
     }
 
-    /// End of a step: redrop stalled balls, run the portal timers.
+    /// Whether a ball at `from` going along `dir` gets below every rock and well.
+    fn falls_clear(&self, from: Vec2, dir: Vec2) -> bool {
+        let t = self.sim.tunables();
+        let r = t.ball_radius;
+        let pull = self.extras.influence(t);
+        let below = self.extras.bumpers.iter().map(|b| (b.pos, b.radius + r))
+            .chain(self.extras.wells.iter().map(|w| (w.pos, pull)))
+            .filter(|(p, reach)| p.y - reach < from.y);
+        if dir.y >= 0.0 {
+            return false;
+        }
+        let mut lowest = from.y;
+        for (p, reach) in below {
+            let along = (p - from).dot(dir).max(0.0);
+            if p.distance(from + dir * along) < reach {
+                return false;
+            }
+            lowest = lowest.min(p.y - reach);
+        }
+        // A side wall on the way would turn it into something not looked at here.
+        let x = from.x + dir.x * ((lowest - from.y) / dir.y);
+        lowest == from.y || (r..=t.field_w - r).contains(&x)
+    }
+
+    /// Turn `id`, `over` seconds past the limit, a little towards the band: along the clear
+    /// line nearest to the band, or straight at it where there is none. Nothing to do for a
+    /// ball already on its way down. Returns whether it turned.
+    fn steer(&mut self, id: BallId, over: f32, dt: f32) -> bool {
+        let Some((pos, vel)) = self.sim.ball(id).map(|b| (b.pos, b.vel)) else { return false };
+        let steep = -vel.y >= self.sim.tunables().min_vertical_frac * vel.length();
+        if steep && self.falls_clear(pos, vel.normalize_or_zero()) {
+            return false;
+        }
+        let view = self.sim.band_view();
+        let band = if view.points.is_empty() { Vec2::new(0.5 * self.sim.tunables().field_w, 0.3) } else { 0.5 * (view.a + view.b) };
+        let down = |off: f32| Vec2::from_angle(-std::f32::consts::FRAC_PI_2 + off);
+        let want = (band - pos).normalize_or(-Vec2::Y);
+        let heading = (-12..=12).map(|i| down(i as f32 * 0.08))
+            .filter(|d| self.falls_clear(pos, *d))
+            .max_by(|a, b| a.dot(want).total_cmp(&b.dot(want)))
+            .unwrap_or(want);
+        let rate = (STEER_RATE + STEER_GROWTH * over).min(STEER_MAX);
+        self.sim.turn_ball(id, heading, rate * dt);
+        true
+    }
+
+    /// End of a step: turn back balls that have been away too long, run the portal timers.
     fn after(&mut self, dt: f32) {
         let held: Vec<BallId> = self
             .sim
@@ -686,20 +734,12 @@ impl Core {
             } else {
                 *age += dt;
                 if *age >= STALL_SECS {
-                    stalled.push(*id);
+                    stalled.push((*id, *age - STALL_SECS));
                 }
             }
         }
-        for id in stalled {
-            self.ages.retain(|(b, _)| *b != id);
-            self.disarm(id);
-            self.sim.remove_ball(id);
-            let x = self.rng.gen_range(0.2..=0.8);
-            let angle = self.drop_angle();
-            let new = self.drop_at(x, angle);
-            // `drop_at` pushed Spawned; a redrop is announced as its own event too.
-            self.events.push(ArcadeEvent::Redropped { id: new });
-        }
+        stalled.retain(|&(id, over)| self.steer(id, over, dt));
+        self.sim.arcade.as_mut().unwrap().steered = stalled.into_iter().map(|(id, _)| id).collect();
         // Keep later placements clear until the ball has flown out of its reservation.
         let sim = &self.sim;
         self.launches.retain(|(id, f)| sim.ball(*id).is_some_and(|b| b.pos.distance(f.start) < EXIT_RUN));
@@ -842,6 +882,10 @@ fn advance<G: Rules>(g: &mut G, dt: f32, first: bool, fraction: f32) {
     let Some(fe) = g.core().begin(dt, first, fraction) else {
         return;
     };
+    let shot: Vec<BallId> = fe.iter().filter_map(|e| match e {
+        FieldEvent::Fired { id, .. } => Some(*id),
+        _ => None,
+    }).collect();
     for ev in fe {
         if let FieldEvent::WallBounce { id, .. }
         | FieldEvent::BandBounce { id, .. }
@@ -902,6 +946,15 @@ fn advance<G: Rules>(g: &mut G, dt: f32, first: bool, fraction: f32) {
                 g.core().disarm(id);
             }
             _ => g.on_field(&ev),
+        }
+    }
+    // Each return may have raised the speed a little more: balls fired together stay level.
+    if shot.len() > 1 {
+        let top = shot.iter().map(|id| g.core().speed_of(*id)).fold(0.0, f32::max);
+        for id in shot {
+            if g.core().speed_of(id) + 1e-3 < top {
+                g.core().raise_speed(id, top);
+            }
         }
     }
     collapsed.sort_unstable();
@@ -1092,7 +1145,7 @@ mod tests {
     }
 
     #[test]
-    fn a_ball_coming_out_of_a_portal_or_a_redrop_is_not_armed() {
+    fn a_ball_coming_out_of_a_portal_is_not_armed() {
         let mut c = core();
         c.extras.portals.push(Portal::new(Vec2::new(0.3, 1.2)));
         c.apply();
@@ -1109,7 +1162,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stalled_ball_is_replaced_without_losing_points() {
+    fn a_ball_away_too_long_is_turned_towards_the_band_and_stays_the_same_ball() {
         let mut c = core();
         c.sim
             .spawn_ball_at(50, Vec2::new(0.5, 1.5), Vec2::new(0.0, -0.8), None);
@@ -1123,15 +1176,46 @@ mod tests {
             c.sim.ball(50).is_some(),
             "touching the band resets the clock"
         );
+        c.sim.remove_ball(50);
+        c.sim.spawn_ball_at(50, Vec2::new(0.5, 1.5), Vec2::new(0.8, 0.1), None);
         c.events.clear();
-        c.after(0.2);
-        assert!(c.sim.ball(50).is_none());
-        assert_eq!(c.sim.balls().len(), 1, "same number of balls in play");
-        assert_eq!(c.score, 7);
-        assert!(c
-            .events
-            .iter()
-            .any(|e| matches!(e, ArcadeEvent::Redropped { .. })));
+        for tick in 0..240 {
+            let before = c.sim.ball(50).unwrap().clone();
+            c.after(1.0 / 120.0);
+            let b = c.sim.ball(50).unwrap();
+            assert_eq!(b.pos, before.pos, "turned, never moved");
+            assert!((b.vel.length() - before.vel.length()).abs() < 1e-5);
+            assert!(b.vel.angle_to(before.vel).abs() < 0.05, "a little at a time: {tick}");
+        }
+        let b = c.sim.ball(50).unwrap();
+        assert!(-b.vel.y > 0.44 * b.vel.length(), "on its way down: {}", b.vel);
+        assert_eq!((c.sim.balls().len(), c.score), (1, 7));
+        assert!(c.events.is_empty());
+    }
+
+    /// Straight up and down between two rocks that don't break never ends by itself.
+    #[test]
+    fn an_endless_loop_ends_at_the_same_speed() {
+        let mut c = core();
+        c.first_drop = 1000.0;
+        c.extras.bumpers = [1.2, 1.7].map(|y| crate::statics::StaticBumper::still(Vec2::new(0.5, y), 0.05)).to_vec();
+        c.apply();
+        c.sim.spawn_ball_at(50, Vec2::new(0.5, 1.45), Vec2::new(0.0, 1.1), None);
+        c.ages.push((50, 0.0));
+        let mut last = c.sim.ball(50).unwrap().pos;
+        for tick in 0..120 * 25 {
+            c.sim.step(1.0 / 120.0);
+            let b = c.sim.ball(50).expect("the same ball");
+            assert!((b.vel.length() - 1.1).abs() < 1e-4, "{tick}: {}", b.vel.length());
+            assert!(b.pos.distance(last) < 0.02);
+            last = b.pos;
+            if last.y < 0.6 {
+                assert!(tick as f32 / 120.0 > STALL_SECS, "it was going round: {tick}");
+                return;
+            }
+            c.after(1.0 / 120.0);
+        }
+        panic!("still going round at {last}");
     }
 
     #[test]
@@ -1384,6 +1468,38 @@ mod tests {
         assert!(!g.core.finished);
         assert!(g.core.sim.ball(12).unwrap().is_held());
         assert!(g.core.sim.ball(13).is_none());
+    }
+
+    /// Three balls fired together are three returns, all counted at the one speed, even where each
+    /// return raises the pace.
+    #[test]
+    fn balls_fired_together_each_count_and_leave_level() {
+        for returns in [0, 30] {
+            let mut g = Fog::new(1);
+            g.core().first_drop = 0.0;
+            g.core().returns = returns;
+            let hands = |w: f32| {
+                let half = Vec2::new(w * 0.5, 0.0);
+                crate::touches_for_ends(Vec2::new(0.5, 0.5) - half, Vec2::new(0.5, 0.5) + half, &Tunables::default())
+            };
+            g.core().sim.set_touches(&hands(0.18));
+            drive(&mut g, 0.02);
+            for id in 21..=23 {
+                g.core().sim.spawn_ball_at(id, Vec2::new(0.5, 0.56), -Vec2::Y, None);
+                drive(&mut g, 0.1);
+            }
+            assert_eq!(g.core().sim.balls().iter().filter(|b| b.is_held()).count(), 3);
+            assert_eq!(g.core().returns, returns, "a catch is not a return yet");
+            let mut w = 0.18;
+            while g.core().returns == returns && w < 0.4 {
+                w += 0.01;
+                g.core().sim.set_touches(&hands(w));
+                drive(&mut g, 0.01);
+            }
+            assert_eq!(g.core().returns, returns + 3);
+            let v: Vec<f32> = (21..=23).map(|id| g.core().speed_of(id)).collect();
+            assert!(v.iter().all(|s| (s - v[0]).abs() < 2e-3), "{v:?}");
+        }
     }
 
     #[test]

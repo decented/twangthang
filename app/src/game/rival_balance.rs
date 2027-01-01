@@ -33,10 +33,28 @@ struct Sight {
     held: bool,
 }
 
+/// Which side of the rival a player sends the ball to.
+#[derive(Clone, Copy, PartialEq)]
+enum Aim {
+    /// Wherever a level band sends it.
+    Level,
+    /// The wider gap, when there is one.
+    Wider,
+    /// The far side of it, or either side when it stands in the middle.
+    Far,
+    /// One side to draw it over. Once it is seen to stand off to a side, the other.
+    Draw,
+    /// Left and right in turn, without looking.
+    Turns,
+}
+
+/// Off the middle by this much of the field's width, a rival stands to one side.
+const TO_ONE_SIDE: f32 = 0.1;
+
 // Same source, rotation and visible states as the opponent card, in whole
 // points. Nothing when the ball's glow hides an end. Two sides within 4 points
-// look alike: then the side in `alike`, if the card's words allow either.
-fn card_gap(m: &PracticeMatch, r: Rect, alike: Option<bool>) -> Option<Gap> {
+// look alike. `side` is the player's own pick for this ball (true for left).
+fn card_gap(m: &PracticeMatch, r: Rect, aim: Aim, side: bool) -> Option<Gap> {
     let v = m.field_view(1)?;
     let pixel = |p| (mini_map(r, p) - r.min).round();
     let b = v.band?;
@@ -49,38 +67,49 @@ fn card_gap(m: &PracticeMatch, r: Rect, alike: Option<bool>) -> Option<Gap> {
     }
     let w = r.width();
     let (l, right) = (ends[0].x.min(ends[1].x), ends[0].x.max(ends[1].x));
-    let wider = if (l + right - w).abs() >= 4.0 { Some(l > w - right) } else { alike };
-    let (from, to) = if wider? { (0.0, l) } else { (right, w) };
+    let lean = l + right - w;
+    let left = match aim {
+        Aim::Level => return None,
+        Aim::Wider if lean.abs() < 4.0 => return None,
+        Aim::Far if lean.abs() < 4.0 => side,
+        Aim::Draw if lean.abs() < 2.0 * TO_ONE_SIDE * w => side,
+        Aim::Turns => side,
+        _ => lean > 0.0,
+    };
+    // "One side" is that half of the field, wherever the rival stands.
+    let halves = matches!(aim, Aim::Draw | Aim::Turns);
+    let (from, to) = match (left, halves) {
+        (true, false) => (0.0, l),
+        (false, false) => (right, w),
+        (true, true) => (0.0, w * 0.5),
+        (false, true) => (w * 0.5, w),
+    };
     if to - from < 7.0 { return None; }
     Some(Gap { from: from / w, to: to / w, y: (ends[0].y + ends[1].y) * 0.5 / w })
 }
 
-/// What a player does: the bot's own numbers, and whether it aims at a gap.
+/// What a player does: the bot's own numbers, and where it aims.
 #[derive(Clone, Copy)]
 struct Plan {
     tuning: BotTuning,
-    aims: bool,
-    either_side: bool,
-    far: bool,
+    aim: Aim,
 }
 
 fn normal() -> Plan {
-    Plan { tuning: Difficulty::Normal.tuning(), aims: false, either_side: false, far: false }
+    Plan { tuning: Difficulty::Normal.tuning(), aim: Aim::Level }
 }
 
-/// The card's words, on top of the Normal bot's hands, eyes and aim. Rusher's player does one thing more.
+/// The card's words, on top of the Normal bot's hands, eyes and aim.
 fn counter(who: Rival) -> Plan {
-    let n = normal();
-    match who {
+    let aim = match who {
         // "Aim for the wider gap."
-        Rival::Wall => Plan { aims: true, ..n },
-        // "Aim far away from it." Either side will do when it stands in the middle.
-        Rival::Sniper => Plan { aims: true, either_side: true, far: true, ..n },
-        // "Slow the ball down with a wide band." It also never catches, which the card doesn't say and
-        // which gives most of the gain (about 28 points of 37, against 3 for the width alone), here and
-        // against Wall. So Rusher's R3 figure doesn't show that slow balls beat it.
-        Rival::Rusher => Plan { tuning: BotTuning { catch_chance: 0.0, taut_width: 0.55, ..n.tuning }, ..n },
-    }
+        Rival::Wall => Aim::Wider,
+        // "Aim far away from it."
+        Rival::Sniper => Aim::Far,
+        // "Draw it to one side, then shoot the other way."
+        Rival::Rusher => Aim::Draw,
+    };
+    Plan { aim, ..normal() }
 }
 
 /// The Normal bot, playing to a plan.
@@ -118,7 +147,7 @@ impl Player {
         let (gap, ball) = (s.gap?, s.ball?);
         // Half the gap to choose from, as the bot picks a spot in a lane: the middle
         // half, or the half by the side wall for "far away".
-        let spot = match self.plan.far {
+        let spot = match self.plan.aim == Aim::Far {
             false => self.spot,
             true if gap.from == 0.0 => self.spot - 0.25,
             true => self.spot + 0.25,
@@ -145,7 +174,7 @@ impl Player {
         self.last = Some(next);
         let t = s.tunables();
         let raw = self.bot.update(s, dt);
-        if !self.plan.aims { return Some(raw); }
+        if self.plan.aim == Aim::Level { return Some(raw); }
         let ball = match s.balls() {
             [b] => Some(vp.to_field(vp.to_screen(b.pos).round())),
             _ => None,
@@ -154,9 +183,9 @@ impl Player {
         // A new spot for each ball that comes into view.
         if ball.is_some() && self.sights.back().is_none_or(|s| s.ball.is_none()) {
             self.spot = self.rng.range(0.25, 0.75);
-            self.side = self.rng.next_u64() & 1 == 0;
+            self.side = if self.plan.aim == Aim::Turns { !self.side } else { self.rng.next_u64() & 1 == 0 };
         }
-        let gap = card_gap(m, card, self.plan.either_side.then_some(self.side));
+        let gap = card_gap(m, card, self.plan.aim, self.side);
         self.sights.push_back(Sight { at: now, gap, ball, held });
         while self.sights.len() > 2 && self.sights[1].at + SEE_MS + 2 * LOOK_MS < now { self.sights.pop_front(); }
 
@@ -190,11 +219,9 @@ struct Tally {
     reached: u32,
     returned: u32,
     speed: f64,
-    // Balls the player sent over, those of the kind the card asks for, and goals from each.
-    sent: u32,
-    asked: u32,
-    asked_goals: u32,
-    other_goals: u32,
+    // Balls the player sent over and goals from them, by kind: see [`kind_of`].
+    sent: [u32; 3],
+    goals: [u32; 3],
     serves: [u32; 2],
     serves_lost: [u32; 2],
     lost: u32,
@@ -207,10 +234,10 @@ impl Tally {
         self.reached += o.reached;
         self.returned += o.returned;
         self.speed += o.speed;
-        self.sent += o.sent;
-        self.asked += o.asked;
-        self.asked_goals += o.asked_goals;
-        self.other_goals += o.other_goals;
+        for i in 0..3 {
+            self.sent[i] += o.sent[i];
+            self.goals[i] += o.goals[i];
+        }
         for i in 0..2 {
             self.serves[i] += o.serves[i];
             self.serves_lost[i] += o.serves_lost[i];
@@ -219,22 +246,35 @@ impl Tally {
         self.seconds += o.seconds;
     }
 
-    fn share(&self) -> f64 { f64::from(self.asked) / f64::from(self.sent.max(1)) }
+    fn sent(&self) -> u32 { self.sent.iter().sum() }
+
+    fn share(&self) -> f64 { f64::from(self.sent[ASKED]) / f64::from(self.sent().max(1)) }
 }
 
-// Is this the ball the card asks for? Judged on the rival's own field as it
-// comes in, by the ball and band that are drawn there.
-fn as_asked(who: Rival, sim: &FieldSim, pos: Vec2, vel: Vec2) -> bool {
+const ASKED: usize = 0;
+const WIDER: usize = 1;
+const OTHER: usize = 2;
+
+// The ball the card asks for, another ball into the wider gap, or neither. Judged on
+// the rival's own field as the ball comes in, by the ball and band that are drawn there.
+fn kind_of(who: Rival, sim: &FieldSim, pos: Vec2, vel: Vec2) -> usize {
     let t = sim.tunables();
     let b = sim.band_view();
     let y = (b.a.y + b.b.y) * 0.5;
-    let x = pos.x + vel.x * (pos.y - y) / -vel.y;
-    let (left, right) = (b.a.x - t.ball_radius, b.b.x + t.ball_radius);
-    match who {
-        Rival::Wall => if b.a.x + b.b.x > t.field_w { x < left } else { x > right },
+    // Folded back at the sides, as it will be.
+    let r = t.ball_radius;
+    let span = t.field_w - 2.0 * r;
+    let m = (pos.x - r + vel.x * (pos.y - y) / -vel.y).rem_euclid(2.0 * span);
+    let x = r + m.min(2.0 * span - m);
+    let (left, right) = (b.a.x - r, b.b.x + r);
+    let lean = (b.a.x + b.b.x - t.field_w) * 0.5;
+    let wider = if lean > 0.0 { x < left } else { x > right };
+    let asked = match who {
+        Rival::Wall => wider,
         Rival::Sniper => !(left..=right).contains(&x),
-        Rival::Rusher => vel.length() < (t.min_ball_speed + t.base_ball_speed) * 0.5,
-    }
+        Rival::Rusher => wider && lean.abs() >= TO_ONE_SIDE,
+    };
+    if asked { ASKED } else if wider { WIDER } else { OTHER }
 }
 
 fn duel(who: Rival, seed: u64, hz: u64, plan: Plan) -> (bool, Tally) {
@@ -245,8 +285,8 @@ fn duel(who: Rival, seed: u64, hz: u64, plan: Plan) -> (bool, Tally) {
     let mut player = Player::new(plan, seed ^ 0xA070);
     m.start();
     let mut n = Tally::default();
-    // What each ball in play on the rival's field is: a serve, asked for or not.
-    let mut kinds: BTreeMap<BallId, Option<bool>> = BTreeMap::new();
+    // What each ball in play on the rival's field is: a serve, or a kind of shot.
+    let mut kinds: BTreeMap<BallId, Option<usize>> = BTreeMap::new();
     let mut served: [Vec<BallId>; 2] = Default::default();
     let begun = m.now();
     let mut frame = 0u64;
@@ -270,10 +310,9 @@ fn duel(who: Rival, seed: u64, hz: u64, plan: Plan) -> (bool, Tally) {
                             served[i].push(*ball);
                         }
                         if i == 1 {
-                            let asked = (b.last_hitter == Some(0)).then(|| as_asked(who, sim, b.pos, b.vel));
-                            n.sent += u32::from(asked.is_some());
-                            n.asked += u32::from(asked == Some(true));
-                            kinds.insert(*ball, asked);
+                            let kind = (b.last_hitter == Some(0)).then(|| kind_of(who, sim, b.pos, b.vel));
+                            if let Some(k) = kind { n.sent[k] += 1; }
+                            kinds.insert(*ball, kind);
                         }
                     }
                     SessionEvent::Field(FieldEvent::Caught { .. }) if i == 1 => {
@@ -294,12 +333,8 @@ fn duel(who: Rival, seed: u64, hz: u64, plan: Plan) -> (bool, Tally) {
                         n.serves_lost[i] += u32::from(served[i].contains(id));
                         if i == 0 {
                             n.lost += 1;
-                        } else {
-                            match kinds.remove(id) {
-                                Some(Some(true)) => n.asked_goals += 1,
-                                Some(Some(false)) => n.other_goals += 1,
-                                _ => {}
-                            }
+                        } else if let Some(Some(k)) = kinds.remove(id) {
+                            n.goals[k] += 1;
                         }
                     }
                     _ => {}
@@ -313,96 +348,120 @@ fn duel(who: Rival, seed: u64, hz: u64, plan: Plan) -> (bool, Tally) {
     (winner == m.my_slot(), n)
 }
 
-/// One rival at one frame rate: the Normal bot, then the card's advice, on the same seeds.
-#[derive(Default)]
-struct Pairs {
-    won: [u32; 2],
-    changed: u32,
-    first: Tally,
-    all: [Tally; 2],
+/// Duels in order of seed: whether the player won, and the counts.
+type Games = Vec<(bool, Tally)>;
+
+fn games(who: Rival, hz: u64, first: u64, count: u64, plan: Plan) -> Games {
+    const THREADS: u64 = 6;
+    let parts: Vec<Games> = std::thread::scope(|scope| {
+        let parts: Vec<_> = (0..THREADS).map(|k| scope.spawn(move || {
+            (first..first + count).skip(k as usize).step_by(THREADS as usize).map(|seed| duel(who, seed, hz, plan)).collect()
+        })).collect();
+        parts.into_iter().map(|p| p.join().expect("duel thread")).collect()
+    });
+    (0..count as usize).map(|i| parts[i % THREADS as usize][i / THREADS as usize]).collect()
 }
 
-fn pairs(who: Rival, hz: u64, first: u64, count: u64) -> Pairs {
-    const THREADS: u64 = 6;
-    let mut sum = Pairs::default();
-    std::thread::scope(|scope| {
-        let parts: Vec<_> = (0..THREADS).map(|k| scope.spawn(move || {
-            let mut p = Pairs::default();
-            for seed in (first..first + count).skip(k as usize).step_by(THREADS as usize) {
-                let (a, normal) = duel(who, seed, hz, normal());
-                let (b, told) = duel(who, seed, hz, counter(who));
-                p.won[0] += u32::from(a);
-                p.won[1] += u32::from(b);
-                p.changed += u32::from(a != b);
-                if seed < first + 200 { p.first.add(&normal); }
-                p.all[0].add(&normal);
-                p.all[1].add(&told);
-            }
-            p
-        })).collect();
-        for part in parts {
-            let p = part.join().expect("duel thread");
-            for i in 0..2 {
-                sum.won[i] += p.won[i];
-                sum.all[i].add(&p.all[i]);
-            }
-            sum.changed += p.changed;
-            sum.first.add(&p.first);
-        }
-    });
+fn total(g: &[(bool, Tally)]) -> Tally {
+    let mut sum = Tally::default();
+    for (_, t) in g { sum.add(t); }
     sum
 }
 
-/// R1 to R4 for all three rivals at both frame rates. The limits are fixed.
-fn measure(first: u64, count: u64) -> bool {
+fn wins(g: &Games) -> f64 { g.iter().filter(|g| g.0).count() as f64 / g.len() as f64 }
+
+/// What changed from one player to the other on each seed.
+fn gains(from: &Games, to: &Games) -> Vec<f64> {
+    from.iter().zip(to).map(|(a, b)| f64::from(u8::from(b.0)) - f64::from(u8::from(a.0))).collect()
+}
+
+/// A mean and half of its 95% range.
+fn mean(v: &[f64]) -> (f64, f64) {
+    let n = v.len() as f64;
+    let m = v.iter().sum::<f64>() / n;
+    let var = v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (n - 1.0);
+    (m, 1.96 * (var / n).sqrt())
+}
+
+fn per(a: u32, b: u32) -> f64 { f64::from(a) / f64::from(b.max(1)) }
+
+fn describe(name: &str, g: &Games) {
+    let t = total(g);
+    let kinds = ["as asked", "wider gap", "other"].into_iter().enumerate()
+        .map(|(i, k)| format!("{k} {} let in {:.3}", t.sent[i], per(t.goals[i], t.sent[i]))).collect::<Vec<_>>().join(", ");
+    eprintln!("    {name}: won {:.3}, catches {:.3} speed {:.3}, sent: {kinds}; serves lost rival {:.3} player {:.3}, returns let in {:.3} of {}, mean {:.0} s",
+        wins(g), per(t.caught, t.reached), t.speed / f64::from(t.returned),
+        per(t.serves_lost[1], t.serves[1]), per(t.serves_lost[0], t.serves[0]),
+        per(t.lost - t.serves_lost[0], t.reached), t.reached, t.seconds / g.len() as f64);
+}
+
+/// R1 to R4 for some rivals at both frame rates. The limits are fixed.
+fn measure(rivals: &[Rival], first: u64, count: u64) -> bool {
     let n = count as f64;
     let mut passed = true;
     for hz in [30, 60] {
-        let mut wall_speed = 0.0;
-        for who in Rival::ALL {
+        let wall = games(Rival::Wall, hz, first, count, normal());
+        // R2 takes the first 200 Duels against the Normal bot.
+        let pace_of = |g: &Games| { let t = total(&g[..g.len().min(200)]); (per(t.caught, t.reached), t.speed / f64::from(t.returned)) };
+        for &who in rivals {
             passed &= reactions(who, hz);
-            let p = pairs(who, hz, first, count);
-            // R2 takes the first 200 Duels against the Normal bot.
-            let catches = f64::from(p.first.caught) / f64::from(p.first.reached);
-            let speed = p.first.speed / f64::from(p.first.returned);
-            if who == Rival::Wall { wall_speed = speed; }
-            let pace = speed / wall_speed;
+            let plain = if who == Rival::Wall { wall.clone() } else { games(who, hz, first, count, normal()) };
+            let told = games(who, hz, first, count, counter(who));
+            let (catches, speed) = pace_of(&plain);
+            let pace = speed / pace_of(&wall).1;
             let r2 = if who == Rival::Sniper { catches >= 0.5 } else { catches <= 0.15 }
                 && (who != Rival::Rusher || pace >= 1.25);
-            // Paired differences are -1, 0 or 1. The sum of squares is the number of changed pairs.
-            let gain = (f64::from(p.won[1]) - f64::from(p.won[0])) / n;
-            let margin = 1.96 * ((f64::from(p.changed) - n * gain * gain) / (n * (n - 1.0))).sqrt();
+            let (gain, margin) = mean(&gains(&plain, &told));
             // The advice must also show in the balls it sends.
-            let followed = p.all[1].share() > p.all[0].share();
+            let followed = total(&told).share() > total(&plain).share();
             let r3 = gain >= 0.15 && gain - margin > 0.05 && followed;
-            let rate = 1.0 - f64::from(p.won[0]) / n;
+            let rate = 1.0 - wins(&plain);
             let spread = 1.96 * (rate * (1.0 - rate) / n).sqrt();
             let r4 = (0.45..=0.75).contains(&rate);
             eprintln!("{who:?} {hz} Hz seeds {first}..={} | R2 {r2} catches {catches:.3} speed {speed:.3} = {pace:.2} x Wall | R3 {r3} player {:.3} -> {:.3} gain {gain:+.3} [{:+.3}, {:+.3}] | R4 {r4} rival wins {rate:.3} [{:.3}, {:.3}]",
-                first + count - 1, f64::from(p.won[0]) / n, f64::from(p.won[1]) / n, gain - margin, gain + margin, rate - spread, rate + spread);
-            for (name, t) in ["Normal", "told"].into_iter().zip(&p.all) {
-                let per = |a: u32, b: u32| f64::from(a) / f64::from(b.max(1));
-                eprintln!("    {name}: catches {:.3} speed {:.3}, sent {} of which as asked {:.3}, goal rate asked {:.3} other {:.3}, serves lost rival {:.3} player {:.3}, returns let in {:.3} of {}, mean {:.0} s",
-                    per(t.caught, t.reached), t.speed / f64::from(t.returned), t.sent, t.share(), per(t.asked_goals, t.asked), per(t.other_goals, t.sent - t.asked),
-                    per(t.serves_lost[1], t.serves[1]), per(t.serves_lost[0], t.serves[0]),
-                    per(t.lost - t.serves_lost[0], t.reached), t.reached, t.seconds / n);
-            }
+                first + count - 1, wins(&plain), wins(&told), gain - margin, gain + margin, rate - spread, rate + spread);
+            describe("Normal", &plain);
+            describe("told", &told);
             passed &= r2 && r3 && r4;
+            if who != Rival::Rusher { continue; }
+
+            // The same play must gain clearly more here than against Wall: the 95%
+            // range of the difference, seed by seed, stays above nothing.
+            let on_wall = gains(&wall, &games(Rival::Wall, hz, first, count, counter(who)));
+            let more: Vec<f64> = gains(&plain, &told).iter().zip(&on_wall).map(|(r, w)| r - w).collect();
+            let ((w, wm), (d, dm)) = (mean(&on_wall), mean(&more));
+            passed &= d - dm > 0.0;
+            eprintln!("    same advice against Wall: gain {w:+.3} [{:+.3}, {:+.3}], so {d:+.3} [{:+.3}, {:+.3}] more against Rusher", w - wm, w + wm, d - dm, d + dm);
+            // A ball into the wider gap isn't enough until Rusher is drawn.
+            let t = total(&told);
+            passed &= per(t.goals[WIDER], t.sent[WIDER]) < 0.5 * per(t.goals[ASKED], t.sent[ASKED]);
+            let never = Plan { tuning: BotTuning { catch_chance: 0.0, ..normal().tuning }, ..normal() };
+            for (name, plan) in [("wider gap only", Plan { aim: Aim::Wider, ..normal() }), ("never catching", never), ("taking turns", Plan { aim: Aim::Turns, ..normal() })] {
+                let g = games(who, hz, first, count, plan);
+                let (gain, margin) = mean(&gains(&plain, &g));
+                describe(&format!("{name}, gain {gain:+.3} [{:+.3}, {:+.3}]", gain - margin, gain + margin), &g);
+            }
         }
     }
     passed
 }
 
 #[test]
-#[ignore = "development seeds only, 24,000 Duels"]
+#[ignore = "development seeds only"]
 fn rivals_development_limits() {
-    assert!(measure(10_001, 2_000), "one or more Rivals limits missed");
+    assert!(measure(&[Rival::Wall, Rival::Sniper], 40_001, 2_000), "one or more Rivals limits missed");
 }
 
 #[test]
-#[ignore = "the one confirmation, after freezing: seeds 401 to 800"]
+#[ignore = "development seeds only"]
+fn rivals_rusher_development_limits() {
+    assert!(measure(&[Rival::Rusher], 40_001, 2_000), "one or more Rivals limits missed");
+}
+
+#[test]
+#[ignore = "the one confirmation, after freezing: seeds 801 to 1,200"]
 fn rivals_frozen_confirmation() {
-    assert!(measure(401, 400), "one or more Rivals limits missed");
+    assert!(measure(&[Rival::Rusher], 801, 400), "one or more Rivals limits missed");
 }
 
 // Same host, transports, session order and physics as a playable Rival

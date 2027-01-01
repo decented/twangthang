@@ -88,11 +88,6 @@ pub struct Tunables {
     pub split_angle_deg: f32,
     /// Each split half leaves at `split_angle_deg` plus a random 0 to this many degrees.
     pub split_angle_jitter_deg: f32,
-    /// Smallest `j` of a split: one half leaves at `base_ball_speed * (1 + j)`, the
-    /// other at `base_ball_speed * (1 - j)`.
-    pub split_speed_jitter_min: f32,
-    /// Largest `j` of a split (see `split_speed_jitter_min`).
-    pub split_speed_jitter_max: f32,
     /// Fraction of `snap_rate` above which the near-snap warning starts (0.7).
     pub near_snap_frac: f32,
     /// Seconds the band is offline after a snap.
@@ -148,11 +143,8 @@ pub struct Tunables {
     pub planet_radius: f32,
     /// Bumper radius.
     pub bumper_radius: f32,
-    /// Speed multiplier a bumper applies.
-    pub bumper_gain: f32,
-    /// Seconds a bumper lives.
-    pub bumper_lifetime: f32,
-    /// Seconds a ghost must wait between bumpers (enforced by the session layer).
+    /// Seconds an out player waits after placing a rock before the next (enforced by
+    /// the session layer).
     pub bumper_cooldown: f32,
     /// Minimum transit time of a ball between fields, ms (session layer).
     pub transit_min_ms: u32,
@@ -251,8 +243,6 @@ impl Default for Tunables {
             overcharge_time: 0.4,
             split_angle_deg: 10.0,
             split_angle_jitter_deg: 6.0,
-            split_speed_jitter_min: 0.05,
-            split_speed_jitter_max: 0.20,
             near_snap_frac: 0.7,
             snap_cooldown: 1.0,
             lift_cooldown: 0.5,
@@ -276,9 +266,7 @@ impl Default for Tunables {
             well_influence_large: 0.20,
             planet_radius: 0.06,
             bumper_radius: 0.05,
-            bumper_gain: 1.10,
-            bumper_lifetime: 6.0,
-            bumper_cooldown: 4.0,
+            bumper_cooldown: 10.0,
             transit_min_ms: 350,
             in_transit_timeout: 3.0,
             lives: 3,
