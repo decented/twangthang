@@ -24,17 +24,17 @@ impl Rival {
 
     pub fn habit(self) -> &'static str {
         match self {
-            Self::Wall => "Wide band, soft returns",
-            Self::Sniper => "Charges and aims for gaps",
-            Self::Rusher => "High band, fast returns",
+            Self::Wall => "Wide and soft, slow to cross",
+            Self::Sniper => "Catches, then shoots hard",
+            Self::Rusher => "Fast, overruns slow balls",
         }
     }
 
     pub fn counter(self) -> &'static str {
         match self {
             Self::Wall => "Watch Wall. Aim for the wider gap.",
-            Self::Sniper => "Play fast. Pinch to split (advanced).",
-            Self::Rusher => "Slow it down or aim wide.",
+            Self::Sniper => "It barely moves. Aim far away from it.",
+            Self::Rusher => "Slow the ball down with a wide band.",
         }
     }
 
@@ -49,11 +49,13 @@ impl Rival {
             },
             Self::Sniper => BotTuning {
                 reaction_base: 0.20, reaction_per_speed: 0.10, aim_error_base: 0.03,
-                hand_speed: 2.6, catch_chance: 0.80, catch_max_speed: 1.8,
+                aim_error_per_speed: 0.08,
+                hand_speed: 2.6, catch_chance: 0.90, catch_max_speed: 1.6,
                 fire_delay: 0.9, fire_rate: 2.6, taut_width: 0.44, band_y: 0.48, ..hard
             },
             Self::Rusher => BotTuning {
-                reaction_base: 0.20, reaction_per_speed: 0.06, aim_error_base: 0.06,
+                reaction_base: 0.20, reaction_per_speed: 0.06, aim_error_base: 0.04,
+                aim_error_per_speed: 0.115,
                 hand_speed: 4.0, catch_chance: 0.10, catch_max_speed: 1.5,
                 fire_delay: 0.2, fire_rate: 2.4, taut_width: 0.34, band_y: 0.54, ..hard
             },
@@ -115,18 +117,18 @@ impl Records {
 // All distances use field units. These limits affect only the proposed
 // local thumb path. The normal reaction queue still delays the entire pose.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Movement {
-    Wall { slide: f32, recenter: f32, guard_lane: bool },
-    Sniper { slide: f32, follow_seconds: f32, ready: Option<f32> },
+enum Movement {
+    Wall { slide: f32, recenter: f32 },
+    Sniper { slide: f32, recenter: f32, follow_seconds: f32, ready: f32 },
     Rusher { stride: f32, lean_after: f32 },
 }
 
 impl Rival {
-    pub(super) fn movement(self) -> Movement {
+    fn movement(self) -> Movement {
         match self {
-            Self::Wall => Movement::Wall { slide: 0.40, recenter: 0.04, guard_lane: true },
-            Self::Sniper => Movement::Sniper { slide: 0.72, follow_seconds: 2.5, ready: Some(0.20) },
-            Self::Rusher => Movement::Rusher { stride: 0.15, lean_after: 0.55 },
+            Self::Wall => Movement::Wall { slide: 0.22, recenter: 0.04 },
+            Self::Sniper => Movement::Sniper { slide: 0.18, recenter: 0.08, follow_seconds: 3.0, ready: 0.40 },
+            Self::Rusher => Movement::Rusher { stride: 0.50, lean_after: 0.90 },
         }
     }
 }
@@ -144,8 +146,6 @@ struct Stance {
     // Offset of the centre of the band from the middle of the field.
     offset: f32,
     lateral_speed: f32,
-    #[cfg(test)]
-    instant: bool,
     follow: f32,
     chase: f32,
     direction: f32,
@@ -158,23 +158,23 @@ impl Stance {
         let (goal, rate) = match motion {
             // Stay planted after covering a lane. Moving a wide guard to
             // the opposite side takes time, especially after a quick return.
-            Movement::Wall { slide, recenter, guard_lane } => {
+            Movement::Wall { slide, recenter } => {
                 if holding { (self.offset, 0.0) }
                 else if approaching { (requested, slide) }
-                else if let Some(lane) = self.lane.filter(|_| guard_lane) { (lane, slide) }
+                else if let Some(lane) = self.lane { (lane, slide) }
                 else { (0.0, recenter) }
             }
-            // During follow-through keep the shooting stance. Sideways
-            // movement builds back up as the hands return to neutral.
-            Movement::Sniper { slide, follow_seconds, .. } => {
+            // Slow on its feet at any time, and slower still after a shot, which
+            // leaves it standing where it fired. A ball by the far side beats it.
+            Movement::Sniper { slide, recenter, follow_seconds, .. } => {
                 if holding {
                     self.follow = follow_seconds;
                     (self.offset, 0.0)
                 } else {
                     self.follow = (self.follow - dt).max(0.0);
                     let recovery = 1.0 - self.follow / follow_seconds;
-                    let rate = slide * (0.15 + 0.85 * recovery);
-                    if approaching { (requested, rate) } else { (0.0, rate * 0.08) }
+                    let ease = 0.15 + 0.85 * recovery;
+                    if approaching { (requested, slide * ease) } else { (0.0, recenter * ease) }
                 }
             }
             // Rusher presses high. A prolonged approach carries the first
@@ -194,11 +194,6 @@ impl Stance {
             }
         };
         if let Movement::Wall { slide, .. } = motion {
-            #[cfg(test)]
-            if self.instant {
-                self.offset += (goal - self.offset).clamp(-rate * dt, rate * dt);
-                return self.offset;
-            }
             // Both hands travel together. A quarter second to reach cruise
             // also means a quarter second to stop after a full-speed swing.
             // Ease into nearby targets to avoid hunting around a steady lane.
@@ -214,7 +209,7 @@ impl Stance {
 
     fn pose(&mut self, motion: Movement, dt: f32, hands: [Vec2; 2], t: &twang_core::Tunables, seen: Observation) -> [Vec2; 2] {
         let Observation { approaching, holding, outbound } = seen;
-        if let Movement::Wall { guard_lane: true, .. } = motion {
+        if let Movement::Wall { .. } = motion {
             if approaching {
                 self.lane = None;
             } else if outbound.is_some() {
@@ -230,7 +225,7 @@ impl Stance {
         let right = hands[1] + lift - axis * (t.field_w - hands[1].x).clamp(0.0, t.band_offset);
         let requested = (left.x + right.x - t.field_w) * 0.5;
         let offset = self.track(motion, dt, requested, approaching, holding);
-        if let Movement::Sniper { ready: Some(ready), .. } = motion {
+        if let Movement::Sniper { ready, .. } = motion {
             let spread = self.spread.get_or_insert(ready);
             // Start poised for a catch. Open for a bounce only after the
             // same queued reaction as lateral movement. Never limit a fire.
@@ -264,10 +259,8 @@ impl Stance {
 pub(super) struct RivalHands {
     rival: Rival,
     controller: BotController,
-    pub(super) movement: Movement,
+    movement: Movement,
     stance: Stance,
-    #[cfg(test)]
-    historical: bool,
     queue: VecDeque<(u64, [Vec2; 2], Observation)>,
     seen: Observation,
     last: Option<u64>,
@@ -283,38 +276,7 @@ impl RivalHands {
             reaction_base: 0.0, reaction_per_speed: 0.0, ..p
         }, seed);
         Self {
-            #[cfg(test)]
-            historical: false,
             rival, controller, movement: rival.movement(), stance: Stance::default(), queue: VecDeque::new(), seen: Observation::default(), last: None, target: [Vec2::ZERO; 2], applied: [Vec2::ZERO; 2], aim: None }
-    }
-
-    // Rebuild the original controller before its first observation. Keep
-    // the current delayed hands, stance and inertia for both arms.
-    #[cfg(test)]
-    pub(super) fn use_archived_wall_accuracy(&mut self, seed: u64) {
-        assert_eq!(self.rival, Rival::Wall);
-        assert!(self.last.is_none() && self.queue.is_empty() && !self.historical);
-        let hard = BotTuning::at_skill(1.0);
-        assert_eq!(hard.aim_error_per_speed, 0.155);
-        self.controller = BotController::with_tuning(BotTuning {
-            reaction_base: 0.0, reaction_per_speed: 0.0,
-            aim_error_per_speed: hard.aim_error_per_speed, ..self.rival.tuning()
-        }, seed);
-    }
-
-    // Reproduce the archived 313739b3 pipeline, including integration
-    // before the reaction queue. Never selected in an ordinary duel.
-    #[cfg(test)]
-    pub(super) fn use_historical_wall(&mut self) {
-        assert_eq!(self.rival, Rival::Wall);
-        assert!(self.last.is_none());
-        self.historical = true;
-        self.stance.instant = true;
-    }
-
-    #[cfg(test)]
-    pub(super) fn follow_remaining(&self) -> f32 {
-        self.stance.follow
     }
 
     fn delay_ms(&self, speed: f32) -> u64 {
@@ -350,10 +312,6 @@ impl RivalHands {
                 .filter(|b| !b.is_held() && b.vel.y > 0.0)
                 .max_by(|a, b| a.pos.y.total_cmp(&b.pos.y))
                 .map(|b| b.pos.x - t.field_w * 0.5);
-            #[cfg(test)]
-            if self.historical {
-                hands = self.stance.pose(self.movement, dt, hands, t, seen);
-            }
         } else {
             hands = self.stance.pose(self.movement, dt, hands, t, seen);
         }
@@ -380,11 +338,7 @@ impl RivalHands {
         }
         // Integrate Wall once per displayed frame from the last due sample.
         // Draining several observations cannot skip the braking phase.
-        #[cfg(test)]
-        let integrate = self.rival == Rival::Wall && !self.historical;
-        #[cfg(not(test))]
-        let integrate = self.rival == Rival::Wall;
-        let target = if integrate {
+        let target = if self.rival == Rival::Wall {
             self.stance.pose(self.movement, dt, self.target, t, self.seen)
         } else {
             self.target
@@ -404,72 +358,8 @@ mod tests {
     use super::*;
     use twang_core::{FieldLayout, Mode, Tunables};
 
-    // A moving start isolates acceleration from the change in queue order.
-    // Replay the same already-due thumb requests into a second physics
-    // field from the first incoming request. No second controller or draw.
-    #[test]
-    fn rivals_wall_moving_reversal_replay() {
-        use twang_core::FieldEvent;
-        fn middle(sim: &FieldSim) -> f32 {
-            let b = sim.band_view();
-            (b.a.x + b.b.x) * 0.5
-        }
-        fn step(sim: &mut FieldSim, touches: [Vec2; 2], dt: f32) -> Option<bool> {
-            sim.set_touches(&touches);
-            sim.step(dt).into_iter().find_map(|e| match e {
-                FieldEvent::BandBounce { .. } | FieldEvent::Caught { .. } => Some(true),
-                FieldEvent::GoalConceded { .. } => Some(false),
-                _ => None,
-            })
-        }
-        for hz in [30u64, 60] {
-            for side in [-1.0, 1.0] {
-                let t = Tunables::default();
-                let mut field = FieldSim::new(FieldLayout::new(Mode::Duel, vec![1]), t.clone(), 0);
-                let mut hands = RivalHands::new(Rival::Wall, 1001);
-                field.spawn_ball_at(1, Vec2::new(0.5 + side * 0.22, 1.75), Vec2::Y, Some(0));
-                let mut replay = None;
-                let (mut hit, mut instant_hit) = (None, None);
-                let (mut start, mut carry, mut peak_delta) = (0.0, 0.0f32, 0.0f32);
-                for frame in 1..=2 * hz {
-                    let now = frame * 1000 / hz;
-                    let prev = (frame - 1) * 1000 / hz;
-                    let dt = (now - prev) as f32 / 1000.0;
-                    let prior = hands.stance.clone();
-                    let touches = hands.update(&field, 0.5, prev, now);
-                    if hands.seen.approaching && replay.is_none() {
-                        assert!(prior.lateral_speed * side > 0.39);
-                        start = middle(&field);
-                        let mut instant = prior;
-                        instant.instant = true;
-                        replay = Some((field.clone(), instant));
-                    }
-                    if let Some((other, instant)) = &mut replay {
-                        if instant_hit.is_none() {
-                            let pose = instant.pose(hands.movement, dt, hands.target, &t, hands.seen);
-                            instant_hit = step(other, pose, dt);
-                        }
-                    }
-                    if hit.is_none() { hit = step(&mut field, touches, dt); }
-                    if let Some((other, _)) = &replay {
-                        if hit.is_none() && instant_hit.is_none() {
-                            carry = carry.max((middle(&field) - start) * side);
-                            peak_delta = peak_delta.max((middle(&field) - middle(other)) * side);
-                        }
-                    }
-                    if frame == hz / 5 {
-                        field.spawn_ball_at(2, Vec2::new(0.5 - side * 0.24, 1.97), -Vec2::Y * 2.0, Some(1));
-                    }
-                    if hit.is_some() && instant_hit.is_some() { break; }
-                }
-                eprintln!("Wall moving {hz}Hz side={side} start={start} carry={carry} peak_delta={peak_delta} brake_hit={hit:?} instantaneous_hit={instant_hit:?}");
-                assert!(hit.is_some() && instant_hit.is_some());
-                assert!(carry > 0.03 && peak_delta > carry);
-            }
-        }
-    }
-
-    // Two real Duel fields with a fixed transit delay. Branch only after
+    // Any shot at the open side beats a planted Wall, and a hard one down the
+    // middle doesn't. Two real Duel fields with a fixed transit delay. Branch only after
     // the catch, retaining the complete physics, reaction queue and RNG.
     #[test]
     fn rivals_wall_crosscourt_and_centre() {
@@ -564,7 +454,7 @@ mod tests {
                             let end = centre(&wall);
                             eprintln!("Wall {hz}Hz side={side} {label} speed={speed} charge={charge} flight_ms={flight} visible_ms={local} x={from}->{end} travel={travel} peak={peak_speed} hit={hit}");
                             flights.push((flight, speed, charge));
-                            if hit != (!hard || !gap) { failures.push((hz, side, label)); }
+                            if hit == gap { failures.push((hz, side, label)); }
                             break;
                         }
                     }
@@ -629,18 +519,19 @@ mod tests {
             for side in [-1.0, 1.0] {
                 let mut wall = Stance::default();
                 let guard = Rival::Wall.movement();
+                let Movement::Wall { slide, .. } = guard else { panic!() };
                 for _ in 0..hz / 3 { wall.track(guard, step, side * 0.24, true, false); }
                 let planted = wall.offset * side;
-                assert!((wall.lateral_speed * side - 0.40).abs() < 1e-5);
+                assert!((wall.lateral_speed * side - slide).abs() < 1e-5);
                 let mut peak = planted;
                 for _ in 0..hz {
                     let before = wall.lateral_speed;
                     let x = wall.track(guard, step, -side * 0.24, true, false);
                     peak = peak.max(x * side);
-                    assert!((wall.lateral_speed - before).abs() <= 1.6 * step + 1e-5);
-                    assert!(wall.lateral_speed.abs() <= 0.40001);
+                    assert!((wall.lateral_speed - before).abs() <= slide / 0.25 * step + 1e-5);
+                    assert!(wall.lateral_speed.abs() <= slide + 1e-5);
                 }
-                assert!(peak > planted + 0.03 && wall.offset * side < 0.0);
+                assert!(peak > planted + 0.02 && wall.offset * side < 0.0);
             }
         }
 
@@ -671,7 +562,7 @@ mod tests {
     #[test]
     fn rivals_neutral_pose_stays_fixed_at_both_frame_rates() {
         for hz in [30_u64, 60] {
-            for (who, width) in [(Rival::Wall, 0.48), (Rival::Sniper, 0.20), (Rival::Rusher, 0.34)] {
+            for (who, width) in [(Rival::Wall, 0.48), (Rival::Sniper, 0.40), (Rival::Rusher, 0.34)] {
                 let mut sim = FieldSim::new(FieldLayout::new(Mode::Duel, vec![1]), Tunables::default(), 0);
                 let mut hands = RivalHands::new(who, 13);
                 let initial = hands.update(&sim, 0.5, 0, 0);
@@ -698,7 +589,7 @@ mod tests {
             let stock = control.clone().update(&sim, 0.0);
             let neutral = if who == Rival::Sniper {
                 let center = Vec2::new(0.5, who.tuning().band_y);
-                twang_core::touches_for_ends(center - Vec2::X * 0.10, center + Vec2::X * 0.10, sim.tunables())
+                twang_core::touches_for_ends(center - Vec2::X * 0.20, center + Vec2::X * 0.20, sim.tunables())
             } else { stock };
             sim.spawn_ball_at(5, Vec2::new(0.85, 1.7), -Vec2::Y * 0.9, None);
             control.update(&sim, 0.0);
