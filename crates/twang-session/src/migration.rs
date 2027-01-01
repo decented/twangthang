@@ -3553,11 +3553,10 @@ mod publication_tests {
         let snapshot = |epoch: u64, time_ms: u32| {
             crate::proto::encode(&ToHost::Snapshot(twang_core::FieldSnapshot {
                 owner: 0,
-                rocks: twang_core::RockFrame::new(epoch, vec![]),
+                rocks: twang_core::RockFrame::new(epoch, &[]),
                 time_ms,
                 balls: vec![],
                 band: None,
-                bumpers: vec![],
             }))
             .unwrap()
         };
@@ -4681,35 +4680,32 @@ mod bot_runner_tests {
 }
 
 /// The migration checkpoint is read by phones on other builds, so its bytes
-/// must not change when `HostConfig` gains a host-side-only field. `GOLDEN` is
-/// the checkpoint the build before `auto_rematch` existed (before 0.8.18) wrote for
-/// the host below; the next field added to the serialized part of
-/// `HostConfig` or `HostAuthority` fails this test. If the layout must change,
-/// bump `SCHEMA` instead of editing the golden. The one byte after the schema
-/// is `PROTO_VERSION` (a checkpoint only restores on its own protocol): it
-/// moved from 13 to 14 with `ToClient::HostKey` and to 15 with
-/// `LinkKind::Relayed`, and nothing else did.
+/// must not change when `HostConfig` gains a host-side-only field. `GOLDEN` is the
+/// checkpoint of the host below at schema 4 and protocol 18; the next field added to the
+/// serialized part of `HostConfig` or `HostAuthority` fails this test. If the layout must
+/// change, bump `SCHEMA` along with the golden. The one byte after the schema is
+/// `PROTO_VERSION` (a checkpoint only restores on its own protocol).
 #[cfg(test)]
 mod checkpoint_layout_pin {
     use super::*;
     use crate::HostConfig;
 
     const GOLDEN: &str = concat!(
-        "7477616e672f617574686f726974792d636865636b706f696e742f763100000000010f993e090b891bc84954a9840692",
-        "5f61086ff4df4d3522788601bce722927874190000000000000000000350696e3f800000400000003c0888893e8f5c29",
+        "7477616e672f617574686f726974792d636865636b706f696e742f7631000000000412b877870ee4967548ec01579912",
+        "5887d928cd19980c90dd86442de58471cdfac60000000000000000000350696e3f800000400000003c0888893e8f5c29",
         "3d0f5c293e19999a3ca3d70a3f7ae1483ca3d70a3e0f5c293d4ccccd3f19999a3e99999a3f4ccccd3f851eb83e99999a",
         "3f4ccccd3f666666402666663df5c28f3e99999a3df5c28f3d75c28f3f8000003f4ccccd404ccccd3fe6666640800000",
-        "3ea8f5c33ecccccd4120000040c000003d4ccccd3e4ccccd3f3333333f8000003f0000003fc000003f00000040000000",
-        "3f0000003f59999a3f6666663dcccccd3ccccccd3f0000003ee666663f4ccccd3d4ccccd3d4ccccd3fcccccd3ecccccd",
-        "3c23d70a3e8f5c293e4ccccd3d75c28f3d4ccccd3f8ccccd40c00000408000000000015e404000000000000342340000",
-        "414000004100000040c000004140000000000001000000023f4000003eb333333e4ccccd3f4ccccd3f3333333fd9999a",
-        "4220000040c00000420c0000427000003f4000003f19999a3e4ccccd3f4ccccd3f9333333fe000003e4ccccd3f4ccccd",
-        "010000000000000007010909090909090909090909090909090909090909090909090909090909090909010201011e25",
-        "4ff26f3ba637096c20d03b400cc900000000000000000000000000000000000000000000000000000000000000000000",
+        "3ea8f5c33ecccccd4120000040c000003f3333333f8000003f0000003fc000003f000000400000003f0000003f59999a",
+        "3f6666663dcccccd3ccccccd3f0000003ee666663f4ccccd3d4ccccd3d4ccccd3fcccccd3ecccccd3c23d70a3e8f5c29",
+        "3e4ccccd3d75c28f3d4ccccd412000000000015e404000000000000342340000414000004100000040c0000041400000",
+        "00000001000000023f4000003eb333333e4ccccd3f4ccccd3f3333333fd9999a4220000040c00000420c000042700000",
+        "3f4000003f19999a3e4ccccd3f4ccccd3f9333333fe000003e4ccccd3f4ccccd01000000000000000701090909090909",
+        "0909090909090909090909090909090909090909090909090909010201011e254ff26f3ba637096c20d03b400cc90000",
         "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-        "000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000010100",
         "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-        "0000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000001000000000000000001010000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000",
     );
 
     fn pinned_host(auto_rematch: bool) -> HostAuthority {
@@ -4729,22 +4725,10 @@ mod checkpoint_layout_pin {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    // Preserve the old fixture. Without a live match the only changes
-    // allowed are the game schema and protocol headers.
-    fn current_hex(bytes: &[u8]) -> String {
-        let mut control = bytes.to_vec();
-        let at = MAGIC.len() + 4;
-        assert_eq!(&control[at-4..at], &3u32.to_be_bytes());
-        control[at-4..at].copy_from_slice(&1u32.to_be_bytes());
-        assert_eq!(control[at], 17);
-        control[at] = 15;
-        hex(&control)
-    }
-
     #[test]
     fn the_checkpoint_bytes_match_the_pinned_layout() {
         let (_, bytes) = checkpoint(&pinned_host(true)).unwrap();
-        assert_eq!(current_hex(&bytes), GOLDEN);
+        assert_eq!(hex(&bytes), GOLDEN);
     }
 
     #[test]
@@ -4752,7 +4736,7 @@ mod checkpoint_layout_pin {
         let off = pinned_host(false);
         let (binding, bytes) = checkpoint(&off).unwrap();
         assert_eq!(
-            current_hex(&bytes),
+            hex(&bytes),
             GOLDEN,
             "turning auto_rematch off must not change a byte"
         );
@@ -4761,11 +4745,13 @@ mod checkpoint_layout_pin {
             restored.cfg.auto_rematch,
             "not carried: a restored host reads the default (on)"
         );
-        // A v15 image must not silently restore without asteroid physics.
-        let old: Vec<u8> = (0..GOLDEN.len() / 2)
-            .map(|i| u8::from_str_radix(&GOLDEN[2 * i..2 * i + 2], 16).unwrap())
-            .collect();
-        assert!(restore(&old, &binding, null_host(), None, None).is_err());
+        // An image from an older app is refused, by its schema or by its protocol alone.
+        let at = MAGIC.len();
+        for (place, old) in [(at + 3, 3), (at + 4, 17)] {
+            let mut image = bytes.clone();
+            image[place] = old;
+            assert!(restore(&image, &binding, null_host(), None, None).is_err());
+        }
         assert_eq!(restored.cfg.room_name, "Pin");
         assert_eq!(restored.cfg.seed, Some(7));
         assert_eq!(restored.cfg.host_pubkey, Some([9; 32]));

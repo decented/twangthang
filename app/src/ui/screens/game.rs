@@ -17,7 +17,7 @@ use crate::ui::hud::{self, HudData, HudLayout, OppCard, HUD_H};
 use crate::ui::{theme, widgets};
 use egui::{Align2, Color32, Pos2};
 use twang_core::{BandState, Difficulty, FieldEvent, Slot, Tunables, Vec2};
-use twang_session::{ClientPhase, MatchStateView, SessionEvent, Style};
+use twang_session::{ClientPhase, MatchStateView, RockHold, SessionEvent, Style};
 
 /// Seconds the "match over" banner shows before results.
 const OVER_HOLD: f32 = 2.0;
@@ -615,7 +615,7 @@ impl Screen for GameScreen {
         self.go_flash = (self.go_flash - dt * 1.6).max(0.0);
         if self.pm().me().is_ghost() {
             self.ghost_for += dt;
-            if self.demo_bumper && self.ghost_for > 0.3 && self.pm().me().bumper_cooldown_ms(self.pm().now()) == 0 && self.view.as_ref().is_some_and(|v| v.bumpers.is_empty()) {
+            if self.demo_bumper && self.ghost_for > 0.3 && self.pm().me().rock_hold(self.pm().now()).is_none() && self.view.as_ref().is_some_and(|v| v.bumpers.is_empty()) {
                 let now = self.pm().now();
                 self.pm_mut().client_command_as(CommandKind::Tap(None), move |client| client.place_bumper(Vec2::new(0.42, 1.25), now));
             }
@@ -701,8 +701,11 @@ impl Screen for GameScreen {
             let r = egui::Rect::from_center_size(Pos2::new(center.x, y), egui::vec2(vp.field.width() - 24.0, 40.0));
             p.rect(r, 20.0, theme::PANEL, egui::Stroke::new(1.0_f32, theme::PANEL_EDGE), egui::StrokeKind::Inside);
             p.text(Pos2::new(center.x, y - 6.0), Align2::CENTER_CENTER, "You're a ghost — tap to drop rocks", theme::ui_bold(14.0), theme::TEXT);
-            let cd = self.pm().me().bumper_cooldown_ms(now);
-            let sub = if cd > 0 { format!("Next rock in {:.1}s · tap the cards to switch", cd as f32 / 1000.0) } else { "Rock ready · tap the cards to switch".into() };
+            let sub = match self.pm().me().rock_hold(now) {
+                Some(RockHold::AllStanding) => format!("{} rocks standing · wait for one to break", twang_core::MAX_PLACED_ROCKS),
+                Some(RockHold::Wait(ms)) => format!("Next rock in {:.1}s · tap the cards to switch", ms as f32 / 1000.0),
+                None => "Rock ready · tap the cards to switch".into(),
+            };
             p.text(Pos2::new(center.x, y + 10.0), Align2::CENTER_CENTER, sub, theme::body(11.0), theme::TEXT_DIM);
         }
         // Developer: live tunables.

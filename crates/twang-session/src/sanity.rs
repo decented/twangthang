@@ -100,8 +100,6 @@ pub fn tunables_ok(t: &Tunables) -> Result<(), String> {
         (t.hole_gap_min <= t.hole_gap_max, "hole_gap_min > hole_gap_max"),
         (t.hole_life == 0.0 || 2.0 * t.hole_fade < t.hole_life, "hole fades longer than its life"),
         (t.hole_transit >= 0.0, "hole_transit must not be negative"),
-        (t.split_speed_jitter_min >= 0.0 && t.split_speed_jitter_min <= t.split_speed_jitter_max, "split_speed_jitter_min out of order"),
-        (t.split_speed_jitter_max < 1.0, "split_speed_jitter_max must be under 1"),
         (t.split_angle_jitter_deg >= 0.0, "split_angle_jitter_deg is negative"),
         (t.split_angle_deg + t.split_angle_jitter_deg < 45.0, "split angle and spread beyond 45 degrees"),
         (t.slack_width < t.max_width, "slack_width >= max_width"),
@@ -171,7 +169,7 @@ pub fn snapshot_ok(s: &FieldSnapshot, t: &Tunables, elapsed_ms: u64) -> bool {
         && s.band.as_ref().is_none_or(|b| {
             in_field(b.a, t, POS_MARGIN) && in_field(b.b, t, POS_MARGIN) && b.sag.is_finite() && b.sag.abs() <= t.field_h
         })
-        && s.rocks.valid(s.owner, &s.bumpers, t)
+        && s.rocks.valid(s.owner, t)
 }
 
 #[cfg(test)]
@@ -200,7 +198,6 @@ mod tests {
             Tunables { split_angle_deg: -1.0, ..Tunables::default() },
             Tunables { split_angle_deg: f32::NAN, ..Tunables::default() },
             // Lanes, wells, the hole and the split spread (protocol v8, v11).
-            Tunables { split_speed_jitter_min: 0.3, split_speed_jitter_max: 0.2, ..Tunables::default() },
             Tunables { split_angle_jitter_deg: 40.0, ..Tunables::default() },
             Tunables { well_gap_min: 12.0, well_gap_max: 8.0, ..Tunables::default() },
             Tunables { well_fade: 3.0, well_life: 6.0, ..Tunables::default() },
@@ -224,7 +221,7 @@ mod tests {
     fn a_snapshot_cannot_claim_a_time_far_beyond_the_match_clock() {
         use twang_core::FieldSnapshot;
         let t = Tunables::default();
-        let snap = |time_ms: u32| FieldSnapshot { owner: 1, time_ms, balls: vec![], band: None, bumpers: vec![], rocks: Default::default() };
+        let snap = |time_ms: u32| FieldSnapshot { owner: 1, time_ms, balls: vec![], band: None, rocks: Default::default() };
         assert!(snapshot_ok(&snap(0), &t, 0));
         assert!(snapshot_ok(&snap(30_000), &t, 30_000));
         assert!(snapshot_ok(&snap(34_900), &t, 30_000), "a little ahead is fine");

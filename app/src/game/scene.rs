@@ -532,7 +532,7 @@ impl GameScene {
                     self.particles.burst(b.pos, &Burst { count: 6, speed: (0.05, 0.3), color: c.whiten(0.3).intensity(1.8), streak: 0.0, ..Burst::default() });
                 }
             }
-            FieldEvent::BumperExpired { .. } => {}
+            FieldEvent::BumperBroken { .. } => {}
             FieldEvent::StaticBumperHit { id, bumper } => {
                 audio.play(Sfx::Bumper);
                 self.rock_hits.retain(|h| h.0 != *bumper);
@@ -784,12 +784,11 @@ impl GameScene {
         }
         self.draw_fixtures(canvas, &fp, v);
         let start = canvas.len();
-        for ((bm, &hp), &placement) in v.bumpers.iter().zip(&v.ghost_hp).zip(&v.ghost_placement) {
+        for (bm, &hp) in v.bumpers.iter().zip(&v.ghost_hp) {
             let c = fp.p(bm.pos);
             let look = roster.style(bm.by);
-            let life = (bm.ttl / 1.0).clamp(0.0, 1.0);
             // A two-colour player's rock runs A on the left to B on the right, like their band.
-            rocks::draw_body(canvas, c, fp.s(v.ghost_radius), rocks::ghost_look(placement), look.a_rgba(), look.b_rgba(), self.time, 0.0, life, hp);
+            rocks::draw_body(canvas, c, fp.s(v.ghost_radius), rocks::ghost_look(bm.serial), look.a_rgba(), look.b_rgba(), self.time, 0.0, 1.0, hp);
         }
         rocks::draw_effects(canvas, v, |p| fp.p(p), fp.s(1.0), 1.0);
         rocks::draw_pieces(canvas, v, &mut self.breaks, self.time, |p| fp.p(p), fp.s(1.0), roster);

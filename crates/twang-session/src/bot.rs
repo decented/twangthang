@@ -94,7 +94,7 @@ impl BotPlayer {
             if session.ghost_target().is_none() {
                 session.cycle_ghost_target();
             }
-            if now >= self.next_bumper_try && session.bumper_cooldown_ms(now) == 0 {
+            if now >= self.next_bumper_try && session.rock_hold(now).is_none() {
                 self.next_bumper_try = now + 500;
                 // Watch somebody random, drop it in the upper field.
                 for _ in 0..self.rng.gen_range(0..3) {

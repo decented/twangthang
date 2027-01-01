@@ -23,15 +23,10 @@ fn is_off(e: &FieldEvent) -> bool {
 }
 
 /// The two halves of a split off a level band whose normal is `normal_deg` off
-/// vertical: one `1 + j` and the other `1 - j` times the base speed (j in 0.05..=0.20,
-/// then the speed floor), one 10..=16 degrees either side of the normal.
+/// vertical: the same speed, one 10..=16 degrees either side of the normal.
 fn assert_split_pair(p: &Ball, c: &Ball, normal_deg: f32) {
-    let t = Tunables::default();
     let (sp, sc) = (p.vel.length(), c.vel.length());
-    let (slow, fast) = if sp < sc { (sp, sc) } else { (sc, sp) };
-    let b = t.base_ball_speed;
-    assert!(slow >= (b * 0.8).max(t.min_ball_speed) - 1e-3 && slow <= b * 0.95 + 1e-3, "slow half {slow}");
-    assert!(fast >= b * 1.05 - 1e-3 && fast <= b * 1.2 + 1e-3, "fast half {fast}");
+    assert!((sp - sc).abs() < 1e-3, "{sp} and {sc}");
     let (ap, ac) = (angle_off_vertical_deg(p.vel) - normal_deg, angle_off_vertical_deg(c.vel) - normal_deg);
     assert!((-16.001..=-9.999).contains(&ap), "parent angle {ap}");
     assert!((9.999..=16.001).contains(&ac), "child angle {ac}");
@@ -172,7 +167,6 @@ fn ball_hitting_an_overcharged_band_splits_in_two() {
     let (p, c) = (sim.ball(7).unwrap(), sim.ball(child).expect("child present"));
     assert_eq!((p.family, c.family), (7, 7));
     assert_eq!((p.last_hitter, c.last_hitter), (Some(0), Some(0)));
-    // Normal ball speed with a spread: no power factor, no swing.
     assert_split_pair(p, c, 0.0);
     assert_eq!(sim.splits_minted(), 1);
 }

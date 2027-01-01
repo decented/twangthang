@@ -999,7 +999,7 @@ mod migration_tests {
         // Stage a real break between deliveries, then replay the certified
         // placement after restoring. The spent ghost must not come back.
         let sim = staged.bots[0].session.asteroid_test_field();
-        assert_eq!(sim.snapshot().rocks.live, vec![(1, 5)]);
+        assert_eq!((sim.bumpers().len(), sim.placed_hp(1)), (1, 5));
         sim.spawn_ball_at(123, at - twang_core::Vec2::Y * 0.09, twang_core::Vec2::Y * 4.8, None);
         sim.step(tunables.sim_step);
         assert_eq!(sim.chip_views().count(), 5);

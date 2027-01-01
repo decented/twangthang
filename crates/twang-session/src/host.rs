@@ -403,19 +403,31 @@ impl HostPresence {
     #[serde(with = "checkpoint::signature_map")]sigs: BTreeMap<Slot, [u8; 64]>,
 }
 
-/// At most five unique ordinals can cross from a placed ghost. Like ball
+/// Most placed rocks the host remembers for one player: those standing, and those broken
+/// so lately that a chunk may still cross.
+const ROCKS_KEPT: usize = 2 * twang_core::MAX_PLACED_ROCKS;
+/// How long after it broke a rock's chunks may still cross: the longest flight, and the
+/// two seconds of sender skew a ball exit is allowed.
+const CHUNKS_CROSS_MS: u64 = (twang_core::SHARD_MAX_FLIGHT * 1000.0) as u64 + 2000;
+
+/// A placed rock. At most five unique ordinals can cross from it once it breaks. Like ball
 /// exits, contact and heading belong to the field, admission to the host.
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct FanGrant {
     serial: u32,
+    by: Slot,
+    /// The field it is on.
     owner: Slot,
+    /// When that field said it broke. `None` while it stands.
+    broken: Option<u64>,
     used: u8,
     /// Power and generation, which the whole fan shares. Speeds differ.
     impact: Option<(u8, bool)>,
 }
 
 #[derive(Serialize, Deserialize)]struct Match {
-    grants: [Option<FanGrant>; MAX_PLAYERS],
+    #[serde(deserialize_with = "fray_session::checkpoint::bounded_vec::<_,_,{ MAX_PLAYERS * ROCKS_KEPT }>")]
+    grants: Vec<FanGrant>,
     delivery: u64,
     mode: Mode,
     /// The match seed (the well and hole schedules come from it).
@@ -487,10 +499,30 @@ struct SplitBucket {
 }
 
 impl Match {
+    /// Rocks `by` has standing, on any field.
+    fn standing(&self, by: Slot) -> usize {
+        self.grants.iter().filter(|g| g.by == by && g.broken.is_none()).count()
+    }
+
+    fn kept(&self, by: Slot) -> usize {
+        self.grants.iter().filter(|g| g.by == by).count()
+    }
+
+    /// `owner` says its rock `serial` has broken. Returns whether that is news.
+    fn rock_broken(&mut self, owner: Slot, serial: u32, now: u64) -> bool {
+        let rock = self.grants.iter_mut().find(|g| g.serial == serial && g.owner == owner && g.broken.is_none());
+        rock.map(|g| g.broken = Some(now)).is_some()
+    }
+
+    fn forget_old_rocks(&mut self, now: u64) {
+        self.grants.retain(|g| g.broken.is_none_or(|at| now.saturating_sub(at) <= CHUNKS_CROSS_MS));
+    }
+
     fn authorize_shards(&mut self, sender: Slot, chips: &[twang_core::ShardExit], t: &Tunables) -> Option<(Slot,u64)> {
         let first = chips.first()?;
         let twang_core::RockSource::Ghost(by) = first.source else { return None };
-        let mut grant = self.grants.get(by as usize).copied().flatten()?;
+        let at = self.grants.iter().position(|g| g.serial == first.placement && g.by == by)?;
+        let mut grant = self.grants[at];
         if chips.len() > 5 || sender != grant.owner || !self.alive.contains(&sender)
             || !self.alive.contains(&first.to) || self.alive.contains(&by) { return None; }
         let alive = self.alive_vec();
@@ -509,7 +541,7 @@ impl Match {
         }
         let delivery = self.delivery.checked_add(1)?;
         self.delivery = self.delivery.checked_add(chips.len() as u64)?;
-        self.grants[by as usize] = Some(grant);
+        self.grants[at] = grant;
         Some((first.to, delivery))
     }
 
@@ -1149,7 +1181,7 @@ impl HostAuthority {
             pending_respawns: Vec::new(),
             stats: BTreeMap::new(),
             last_bumper: HashMap::new(),
-            grants: [None; MAX_PLAYERS],
+            grants: Vec::new(),
             delivery: 0,
             winner: None,
             ended_at: None,
@@ -2697,40 +2729,42 @@ impl HostAuthority {
             }
             ToHost::Shards(chips) => {
                 if self.phase != HostPhase::Playing { return; }
-                // A chip can leave only so long after its rock breaks.
-                // Allow the same two seconds of sender skew as a ball exit.
-                let t = &self.cfg.tunables;
-                let limit = ((t.bumper_lifetime + twang_core::SHARD_MAX_FLIGHT) * 1000.0) as u64 + 2000;
-                let fresh = chips.first().is_some_and(|e| match e.source {
-                    twang_core::RockSource::Ghost(by) => m.last_bumper.get(&by).is_some_and(|placed|
-                        self.now.saturating_sub(*placed) <= limit),
-                    _ => false,
-                });
-                if !fresh { self.counters.bad_input += 1; return; }
-                if let Some((target, delivery)) = m.authorize_shards(slot, &chips, t) {
+                m.forget_old_rocks(self.now);
+                if let Some((target, delivery)) = m.authorize_shards(slot, &chips, &self.cfg.tunables) {
+                    // Chunks are proof enough that their rock has gone.
+                    if m.rock_broken(slot, chips[0].placement, self.now) { m.state_dirty = true; }
                     self.send_slot(target, &ToClient::Shards { delivery, chips });
                 } else {
                     self.counters.bad_input += 1;
                 }
             }
+            ToHost::RockBroken { epoch, serial } => {
+                // Late news of a rock on a field that has ended is nobody's fault.
+                if epoch == m.seed && self.phase == HostPhase::Playing && m.rock_broken(slot, serial, self.now) {
+                    m.state_dirty = true;
+                }
+            }
             ToHost::PlaceBumper { epoch, target, pos } => {
+                m.forget_old_rocks(self.now);
                 let t = &self.cfg.tunables;
-                let cooldown = ((t.bumper_lifetime + t.bumper_cooldown) * 1000.0) as u64;
+                let cooldown = (t.bumper_cooldown * 1000.0) as u64;
                 let ok = epoch == m.seed && m.slots.contains(&slot)
                     && !m.alive.contains(&slot)
                     && m.alive.contains(&target)
                     && target != slot
                     && self.phase == HostPhase::Playing
                     && m.last_bumper.get(&slot).is_none_or(|&at| self.now >= at + cooldown)
+                    && m.standing(slot) < twang_core::MAX_PLACED_ROCKS && m.kept(slot) < ROCKS_KEPT
                     && (0.0..=t.field_w).contains(&pos.x)
                     && (0.0..=t.field_h).contains(&pos.y);
                 if ok {
                     m.last_bumper.insert(slot, self.now);
                     let Some(serial) = self.counters.bumpers.checked_add(1) else { return };
                     self.counters.bumpers = serial;
-                    m.grants[slot as usize] = Some(FanGrant {
-                        serial, owner: target, used: 0, impact: None,
+                    m.grants.push(FanGrant {
+                        serial, by: slot, owner: target, broken: None, used: 0, impact: None,
                     });
+                    m.state_dirty = true;
                     self.send_slot(target, &ToClient::BumperPlaced { epoch, serial, by: slot, pos });
                 } else {
                     log::debug!("[host] bumper from {slot} on {target} refused");
@@ -2911,6 +2945,8 @@ impl HostAuthority {
             return;
         }
         m.eliminated.push(slot);
+        // Its field has ended, and the rocks on it with it.
+        m.grants.retain(|g| g.owner != slot);
         if disconnected {
             m.lives.insert(slot, 0);
             // Remember it left, as opposed to being outplayed: the results say so (a
@@ -3044,6 +3080,7 @@ impl HostAuthority {
                     score: m.score.get(&s).copied().unwrap_or(0),
                     alive: m.alive.contains(&s),
                     connected: m.connected.contains(&s),
+                    rocks: m.standing(s) as u8,
                 })
                 .collect(),
             balls_in_play: m.live().min(255) as u8,
@@ -3998,7 +4035,7 @@ mod tests {
             pending_respawns: Vec::new(),
             stats: BTreeMap::new(),
             last_bumper: HashMap::new(),
-            grants: [None; MAX_PLAYERS],
+            grants: Vec::new(),
             delivery: 0,
             winner: None,
             ended_at: None,
@@ -4021,7 +4058,7 @@ mod tests {
         let t = host.cfg.tunables.clone();
         let pos = Vec2::new(0.5, t.field_h-0.05);
         host.on_play_msg(&mut m, 2, ToHost::PlaceBumper { epoch:0, target:0, pos });
-        let serial = m.grants[2].unwrap().serial;
+        let serial = m.grants[0].serial;
         let mut sender = twang_core::FieldSim::new(twang_core::FieldLayout::new(Mode::Party,vec![1]),t.clone(),0);
         sender.enable_match_asteroids();
         assert!(sender.place_ordered(0,serial,2,pos));
@@ -4057,7 +4094,7 @@ mod tests {
     fn shard_host_grant_is_atomic_bounded_and_spent_across_checkpoint() {
         let mut m = empty_match();
         m.slots.push(2);
-        m.grants[2] = Some(FanGrant { serial: 6, owner: 0, used: 0, impact: None });
+        m.grants.push(FanGrant { serial: 6, by: 2, owner: 0, broken: None, used: 0, impact: None });
         let fan: Vec<_> = (0..5).map(|index| twang_core::ShardExit {
             epoch: 0, from: 0, to: 1, source: twang_core::RockSource::Ghost(2),
             placement: 6, index, x: 0.4, lane: (0,1), power: 3, secondary: true,
@@ -4103,10 +4140,8 @@ mod tests {
         assert!(m.authorize_shards(0,&fan[2..],&t).is_none());
     }
 
-    /// The latest a chunk can leave: its rock breaks as it expires and the chunk flies its
-    /// longest. The ghost's next rock must still be to come, or it would take the grant.
-    #[test]
-    fn a_rocks_last_chunk_crosses_before_its_ghost_can_place_another() {
+    /// Three players with seat 2 out, and the messages sent so far.
+    fn with_one_out() -> (HostAuthority, Match, Calls) {
         let calls = Calls::default();
         let mut host = HostAuthority::new(Box::new(calls.clone()), HostConfig::default());
         for p in 1..=3 {
@@ -4116,60 +4151,167 @@ mod tests {
         host.phase = HostPhase::Playing;
         let mut m = empty_match();
         m.slots.push(2);
+        (host, m, calls)
+    }
+
+    fn placed(calls: &Calls) -> Vec<u32> {
+        calls.0.lock().unwrap().2.iter().filter_map(|(_, b)| match proto::decode::<ToClient>(b) {
+            Ok(ToClient::BumperPlaced { serial, .. }) => Some(serial),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn a_player_out_has_three_rocks_standing_at_most_and_a_broken_one_frees_a_place() {
+        let (mut host, mut m, calls) = with_one_out();
+        let place = |host: &mut HostAuthority, m: &mut Match, at: u64, target: u8| {
+            host.now = at;
+            host.on_play_msg(m, 2, ToHost::PlaceBumper { epoch: 0, target, pos: Vec2::new(0.5, 1.2) });
+        };
+        place(&mut host, &mut m, 0, 0);
+        place(&mut host, &mut m, 9_999, 0);
+        assert_eq!(placed(&calls), [1], "the wait");
+        place(&mut host, &mut m, 10_000, 1);
+        place(&mut host, &mut m, 20_000, 0);
+        // The three count wherever they are, for as long as they stand.
+        place(&mut host, &mut m, 500_000, 1);
+        assert_eq!((placed(&calls), m.standing(2)), (vec![1, 2, 3], 3));
+        assert_eq!(host.state_view(&m).players.iter().find(|p| p.slot == 2).unwrap().rocks, 3);
+        let bytes = checkpoint::encode_component(&m).unwrap();
+        m = checkpoint::decode_component(&bytes).unwrap();
+        // Only the field it is on can say one broke, in this match, and only once.
+        for (slot, epoch, serial) in [(1, 0, 1), (0, 7, 1), (0, 0, 2), (0, 0, 9), (2, 0, 1)] {
+            host.on_play_msg(&mut m, slot, ToHost::RockBroken { epoch, serial });
+            assert_eq!(m.standing(2), 3, "{slot} {epoch} {serial}");
+        }
+        host.on_play_msg(&mut m, 0, ToHost::RockBroken { epoch: 0, serial: 1 });
+        assert_eq!(m.standing(2), 2);
+        place(&mut host, &mut m, 500_001, 0);
+        assert_eq!((placed(&calls).len(), m.standing(2)), (4, 3));
+        // Chunks that cross say as much as the report does.
+        let chip = twang_core::ShardExit { epoch: 0, from: 1, to: 0, source: twang_core::RockSource::Ghost(2),
+            placement: 2, index: 0, x: 0.4, lane: (0, 1), power: 1, secondary: false, velocity: Vec2::Y };
+        host.on_play_msg(&mut m, 1, ToHost::Shards(vec![chip]));
+        assert_eq!((m.standing(2), host.counters.bad_input), (2, 0));
+        // A field that ends takes its rocks with it.
+        host.eliminate(&mut m, 0, false);
+        assert!(!m.grants.is_empty() || m.standing(2) == 0);
+        assert!(m.grants.iter().all(|g| g.owner != 0));
+    }
+
+    /// The phone that takes over from a lost host counts the rocks standing as it did.
+    #[test]
+    fn placed_rocks_and_their_limit_survive_a_change_of_host() {
+        let calls = Calls::default();
+        let mut host = HostAuthority::new(Box::new(calls.clone()), HostConfig::default());
+        for p in 1..=3 {
+            host.on_net(joined(p, LinkPath::Lan));
+            host.on_net(guest_hello(p));
+        }
+        host.start(0).unwrap();
+        while host.phase() != HostPhase::Playing { host.update(host.now + 16); }
+        let mut m = host.m.take().unwrap();
+        host.eliminate(&mut m, 2, false);
+        let place = ToHost::PlaceBumper { epoch: m.seed, target: 0, pos: Vec2::new(0.5, 1.2) };
+        for _ in 0..3 {
+            host.on_play_msg(&mut m, 2, place.clone());
+            host.now += 10_000;
+        }
+        assert_eq!(m.standing(2), 3);
+        let seed = m.seed;
+        host.m = Some(m);
+        let (binding, bytes) = migration::checkpoint(&host).unwrap();
+        let mut next = migration::restore(&bytes, &binding, checkpoint::null_host(), None, None).unwrap();
+        let mut m = next.m.take().unwrap();
+        assert_eq!(m.grants, host.m.as_ref().unwrap().grants);
+        next.on_play_msg(&mut m, 2, place.clone());
+        assert_eq!(next.counters.bumpers, 3, "a fourth is refused here too");
+        next.on_play_msg(&mut m, 0, ToHost::RockBroken { epoch: seed, serial: 2 });
+        next.on_play_msg(&mut m, 2, place);
+        assert_eq!((next.counters.bumpers, m.standing(2)), (4, 3));
+
+        // A ledger that says otherwise is not taken on.
+        let good = host.m.as_ref().unwrap().grants[0];
+        let refused = |host: &mut HostAuthority, g: FanGrant| {
+            host.m.as_mut().unwrap().grants.push(g);
+            let bad = checkpoint::validate(host).is_err();
+            host.m.as_mut().unwrap().grants.pop();
+            bad
+        };
+        host.counters.bumpers = 9;
+        assert!(checkpoint::validate(&host).is_ok());
+        assert!(refused(&mut host, FanGrant { serial: 9, ..good }), "four standing");
+        let broken = Some(host.now);
+        assert!(!refused(&mut host, FanGrant { serial: 9, broken, ..good }));
+        assert!(refused(&mut host, FanGrant { serial: 3, broken, ..good }), "the same rock twice");
+        assert!(refused(&mut host, FanGrant { serial: 9, broken: broken.map(|at| at + 1), ..good }));
+        assert!(refused(&mut host, FanGrant { serial: 9, broken, owner: 2, ..good }), "on a field that has ended");
+        assert!(refused(&mut host, FanGrant { serial: 9, broken, by: 1, ..good }), "by a player still in");
+    }
+
+    /// A chunk flies for at most `SHARD_MAX_FLIGHT` after its rock breaks, however long the
+    /// rock stood and whatever its player has placed since.
+    #[test]
+    fn a_rocks_last_chunk_crosses_after_it_stood_for_minutes() {
+        let (mut host, mut m, calls) = with_one_out();
         let t = host.cfg.tunables.clone();
         let sent = |calls: &Calls| calls.0.lock().unwrap().2.iter()
             .filter(|(_,b)| matches!(proto::decode::<ToClient>(b), Ok(ToClient::Shards { .. }))).count();
-        // Each rock waits for its last step, then a slow ball breaks it. Play both
-        // clocks from the placement, for every pace a chunk of that break can have.
         let (mut latest, mut crossed) = (0, 0);
         for round in 0..12u64 {
-            let placed = 20_000 * round;
-            host.now = placed;
+            let start = 400_000 * round;
+            host.now = start;
             // High enough for a chunk on its longest flight to just reach the edge.
             let pos = Vec2::new(0.5, t.field_h - 1.5);
             host.on_play_msg(&mut m, 2, ToHost::PlaceBumper { epoch:0, target:0, pos });
-            let serial = m.grants[2].unwrap().serial;
-            assert_eq!(serial as u64, round + 1);
+            let serial = m.grants.last().unwrap().serial;
             let mut sender = twang_core::FieldSim::new(twang_core::FieldLayout::new(Mode::Party,vec![1]),t.clone(),0);
             sender.enable_match_asteroids();
             assert!(sender.place_ordered(0,serial,2,pos));
             sender.set_handicap(5);
-            let life = (t.bumper_lifetime / t.sim_step) as u32;
-            for tick in 1..1300u32 {
+            let broke = 300_000;
+            for tick in 1..700u64 {
                 // Two balls: four points, then the rest with some to spare.
-                if tick == life - 9 || tick == life - 4 {
-                    sender.spawn_ball_at(tick,pos-Vec2::Y*0.0849,Vec2::Y*if tick == life - 9 { 2.4 } else { 1.25 + 0.05*round as f32 },None);
+                if tick == 5 || tick == 10 {
+                    sender.spawn_ball_at(tick as u32,pos-Vec2::Y*0.0849,Vec2::Y*if tick == 5 { 2.4 } else { 1.25 + 0.05*round as f32 },None);
                 }
-                sender.step(t.sim_step);
-                if tick == life - 8 || tick == life - 3 { sender.remove_ball(tick-1); }
+                host.now = start + broke + tick * 1000 / 120;
+                for ev in sender.step(t.sim_step) {
+                    if let twang_core::FieldEvent::BumperBroken { serial, .. } = ev {
+                        host.on_play_msg(&mut m, 0, ToHost::RockBroken { epoch: 0, serial });
+                        assert_eq!(m.standing(2), 0);
+                        host.on_play_msg(&mut m, 2, ToHost::PlaceBumper { epoch:0, target:0, pos });
+                        assert_eq!(m.standing(2), 1);
+                    }
+                }
+                if tick == 6 || tick == 11 { sender.remove_ball(tick as u32-1); }
                 let fan = sender.take_shard_exits(false);
                 if fan.is_empty() { continue; }
-                host.now = placed + u64::from(tick) * 1000 / 120;
                 let before = (sent(&calls), host.counters.bad_input);
-                assert!(host.now < placed + ((t.bumper_lifetime + t.bumper_cooldown) * 1000.0) as u64);
-                host.on_play_msg(&mut m, 2, ToHost::PlaceBumper { epoch:0, target:0, pos });
-                assert_eq!(m.grants[2].unwrap().serial, serial, "no new rock yet");
                 host.on_play_msg(&mut m, 0, ToHost::Shards(fan.clone()));
                 assert_eq!((sent(&calls), host.counters.bad_input), (before.0 + 1, before.1));
-                latest = latest.max(host.now - placed);
+                latest = latest.max(host.now - start - broke);
                 crossed += fan.len();
             }
             assert!(!sender.shards_live());
+            let last = m.grants.last().unwrap().serial;
+            host.on_play_msg(&mut m, 0, ToHost::RockBroken { epoch: 0, serial: last });
         }
-        assert!(crossed >= 10 && latest > 8_500, "{crossed} {latest}");
+        assert!(crossed >= 10 && latest > 2_500, "{crossed} {latest}");
 
         // Past the longest flight and the allowed skew nothing is fresh any more.
-        let stale = vec![twang_core::ShardExit { epoch: 0, from: 0, to: 1, source: twang_core::RockSource::Ghost(2),
-            placement: m.grants[2].unwrap().serial, index: 0, x: 0.4, lane: (0,1), power: 1, secondary: false, velocity: Vec2::Y }];
-        m.grants[2].as_mut().unwrap().used = 0;
-        m.grants[2].as_mut().unwrap().impact = None;
-        let (placed, count) = (m.last_bumper[&2], sent(&calls));
-        host.now = placed + 11_501;
-        host.on_play_msg(&mut m, 0, ToHost::Shards(stale.clone()));
-        assert_eq!((sent(&calls), host.counters.bad_input), (count, 1));
-        host.now = placed + 11_500;
+        let at = m.grants.last().unwrap().broken.unwrap();
+        let chip = |index| vec![twang_core::ShardExit { epoch: 0, from: 0, to: 1, source: twang_core::RockSource::Ghost(2),
+            placement: m.grants.last().unwrap().serial, index, x: 0.4, lane: (0,1), power: 1, secondary: false, velocity: Vec2::Y }];
+        let (ours, stale) = (chip(0), chip(1));
+        let count = sent(&calls);
+        host.now = at + CHUNKS_CROSS_MS;
+        host.on_play_msg(&mut m, 0, ToHost::Shards(ours));
+        assert_eq!((sent(&calls), host.counters.bad_input), (count + 1, 0));
+        host.now += 1;
         host.on_play_msg(&mut m, 0, ToHost::Shards(stale));
         assert_eq!((sent(&calls), host.counters.bad_input), (count + 1, 1));
+        assert!(m.grants.is_empty());
     }
 
     #[test]
@@ -4344,8 +4486,8 @@ mod natural_party {
                 let wire = std::mem::take(&mut *tap.lock().unwrap());
                 for (serial,by) in wire.placements {
                     assert!(c.eligible && by==2 && i<2);
-                    let grant = m.grants[2].unwrap();
-                    assert_eq!((grant.serial,grant.owner,grant.used),(serial,slot,0));
+                    let grant = m.grants.iter().find(|g| g.serial == serial).unwrap();
+                    assert_eq!((grant.by,grant.owner,grant.used),(2,slot,0));
                     assert!(serial > serials[i]);
                     serials[i] = serial;
                     c.grants += 1;
@@ -4371,8 +4513,7 @@ mod natural_party {
                     assert_eq!(e.to,slot);
                     assert_eq!(exits.get(&(e.placement,e.index)),Some(&e));
                     assert!(deliveries.insert(delivery) && received.insert((e.placement,e.index)));
-                    let grant = m.grants[2].unwrap();
-                    assert_eq!(grant.serial,e.placement);
+                    let grant = m.grants.iter().find(|g| g.serial == e.placement).unwrap();
                     assert_ne!(grant.used & (1 << e.index),0);
                     assert_eq!(grant.impact,Some((e.power,e.secondary)));
                     c.receipts += 1;

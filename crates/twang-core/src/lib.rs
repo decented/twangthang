@@ -30,7 +30,7 @@ mod sim;
 mod statics;
 mod tunables;
 
-pub use asteroids::{ChipView, RockFrame, RockSource, ShardExit, SHARD_MAX_FLIGHT};
+pub use asteroids::{ChipView, RockFrame, RockSource, ShardExit, MAX_FIELD_ROCKS, MAX_PLACED_ROCKS, SHARD_MAX_FLIGHT};
 pub use arcade::{
     Arcade, ArcadeEvent, ArcadeKind, Bullseye, Fixture, Fog, Juggler, Orbit, Pegs, PileUp,
     Speedball, Squeeze, MAX_BALLS, PORTAL_DELAY, SAFE_MAX_SPEED, ZONE_TOP,

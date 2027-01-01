@@ -1205,7 +1205,7 @@ impl LessonRun {
         match self.lesson.kind {
             Kind::AfterSnap => false, // served by the snap
             Kind::LanesChange => self.judge.armed_lanes,
-            Kind::GhostBumper => self.sim.bumpers().iter().any(|b| b.ttl > 3.4),
+            Kind::GhostBumper => self.bumper_live(),
             Kind::Hole => self.sim.hole().is_some(),
             _ if matches!(self.lesson.feed, Feed::Rain { .. }) => false,
             _ => !matches!(self.lesson.feed, Feed::None),
@@ -2043,7 +2043,7 @@ mod judge_tests {
         let mut run = LessonRun::new(*lesson(8).unwrap(), 0);
         let at = BUMPERS_L27[0];
         for id in 60..63 {
-            assert_eq!(run.sim.ghost_hp(2), 5);
+            assert_eq!(run.sim.placed_hp(run.sim.bumpers()[0].serial), 5);
             run.sim.spawn_ball_at(id, at - Vec2::Y * 0.04, Vec2::Y * 2.6, None);
             run.sim.step(1.0 / 120.0);
             run.clear_balls();

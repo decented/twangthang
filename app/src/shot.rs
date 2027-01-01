@@ -1091,7 +1091,7 @@ mod shard_receipt {
             link.push(ToClient::State(MatchStateView {
                 phase: MatchPhase::Playing, start_at: 0, elapsed_ms: 1000, balls_in_play: 0,
                 players: (0..3).map(|slot| PlayerState {
-                    slot, lives: if slot == 2 { 0 } else { 3 }, score: 0, alive: slot != 2, connected: true,
+                    slot, lives: if slot == 2 { 0 } else { 3 }, score: 0, alive: slot != 2, connected: true, rocks: 0,
                 }).collect(),
             }));
             s.update(1000);

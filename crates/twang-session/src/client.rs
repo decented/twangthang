@@ -223,6 +223,15 @@ impl SnapshotPair {
     }
 }
 
+/// Why an out player can't place a rock now ([`ClientSession::rock_hold`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RockHold {
+    /// All the rocks one player may have are standing. One has to break first.
+    AllStanding,
+    /// This many milliseconds since the last one are left to wait.
+    Wait(u64),
+}
+
 /// 32 fresh bytes from the OS RNG; `None` if it fails (nothing is then proven).
 fn fresh_nonce() -> Option<[u8; 32]> {
     let mut n = [0u8; 32];
@@ -1791,16 +1800,32 @@ impl ClientSession {
         (now.x(info.tunables.field_w), Some(now))
     }
 
-    /// Ghost: milliseconds until another bumper may be dropped.
+    /// Out: how many of my rocks are still standing, as the host last said.
+    pub fn rocks_standing(&self) -> usize {
+        self.state.as_ref().and_then(|s| s.players.iter().find(|p| Some(p.slot) == self.slot)).map_or(0, |p| p.rocks.into())
+    }
+
+    /// Out: why another rock can't be placed yet, or `None` if it can.
+    pub fn rock_hold(&self, local_now: u64) -> Option<RockHold> {
+        if self.rocks_standing() >= twang_core::MAX_PLACED_ROCKS {
+            return Some(RockHold::AllStanding);
+        }
+        match self.bumper_cooldown_ms(local_now) {
+            0 => None,
+            ms => Some(RockHold::Wait(ms)),
+        }
+    }
+
+    /// Out: milliseconds of the wait after my last rock that are left.
     pub fn bumper_cooldown_ms(&self, local_now: u64) -> u64 {
         let Some(t) = self.start.as_ref().map(|s| &s.tunables) else { return 0 };
-        let cd = ((t.bumper_lifetime + t.bumper_cooldown) * 1000.0) as u64;
+        let cd = (t.bumper_cooldown * 1000.0) as u64;
         self.last_bumper.map(|at| (at + cd).saturating_sub(self.clock.host_now(local_now))).unwrap_or(0)
     }
 
-    /// Ghost: drop a bumper on the watched field. False if not allowed now.
+    /// Out: place a rock on the watched field. False if not allowed now (see [`Self::rock_hold`]).
     pub fn place_bumper(&mut self, pos: Vec2, local_now: u64) -> bool {
-        if !self.ghost || self.phase != ClientPhase::Playing || self.bumper_cooldown_ms(local_now) > 0 {
+        if !self.ghost || self.phase != ClientPhase::Playing || self.rock_hold(local_now).is_some() {
             return false;
         }
         let Some(target) = self.ghost_target else { return false };
@@ -1878,6 +1903,14 @@ impl ClientSession {
             if let Some(sim) = self.sim.as_mut() {
                 let evs = sim.step(dt);
                 let mut exits = sim.take_shard_exits(false);
+                // The host hears that a rock broke before it is sent any of its chunks.
+                if let (false, Some(epoch)) = (self.ghost, self.start.as_ref().map(|s| s.seed)) {
+                    for ev in &evs {
+                        if let FieldEvent::BumperBroken { serial, .. } = *ev {
+                            self.send(&ToHost::RockBroken { epoch, serial });
+                        }
+                    }
+                }
                 if !self.ghost && self.phase == ClientPhase::Playing {
                     exits.sort_by_key(|e| (e.to, e.placement, e.index));
                     for fan in exits.chunk_by(|a,b| a.to == b.to && a.placement == b.placement) {
@@ -2152,6 +2185,9 @@ impl ClientSession {
                 if let (Some(sim), true) = (self.sim.as_mut(), fits) {
                     if sim.place_ordered(epoch, serial, by, pos) {
                         self.events.push(SessionEvent::BumperPlaced { by });
+                    } else if !self.ghost && !sim.bumpers().iter().any(|b| b.serial == serial) {
+                        // It is not standing here, so the host must not count it.
+                        self.send(&ToHost::RockBroken { epoch, serial });
                     }
                 }
             }

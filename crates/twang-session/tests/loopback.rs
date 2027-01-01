@@ -352,7 +352,7 @@ fn an_elimination_in_flight_still_spawns_the_ball_in_the_senders_lane() {
             elapsed_ms: 1_000,
             players: slots
                 .iter()
-                .map(|&slot| PlayerState { slot, lives: if Some(slot) == dead { 0 } else { 3 }, score: 0, alive: Some(slot) != dead, connected: true })
+                .map(|&slot| PlayerState { slot, lives: if Some(slot) == dead { 0 } else { 3 }, score: 0, alive: Some(slot) != dead, connected: true, rocks: 0 })
                 .collect(),
             balls_in_play: 1,
         };

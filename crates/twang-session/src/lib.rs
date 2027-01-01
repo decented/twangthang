@@ -44,8 +44,8 @@ pub use bot::BotPlayer;
 pub use bots::BotCrew;
 #[cfg(feature = "native")]
 pub use client::{
-    ClientPhase, ClientSession, IncomingWarning, MigrationClientBatch, SeatPersona, SessionEvent,
-    SnapshotPair,
+    ClientPhase, ClientSession, IncomingWarning, MigrationClientBatch, RockHold, SeatPersona,
+    SessionEvent, SnapshotPair,
 };
 pub use host::{
     BallState, HostAuthority, HostConfig, HostPhase, JoinRequest, MatchSummary, PersonaCheck,

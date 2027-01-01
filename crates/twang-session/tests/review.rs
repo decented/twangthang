@@ -139,11 +139,10 @@ fn h2_a_huge_hand_off_speed_is_capped_and_positions_clamped() {
 fn snapshot(epoch: u64, owner: u8, pos: Vec2, time_ms: u32) -> Vec<u8> {
     proto::encode(&ToHost::Snapshot(FieldSnapshot {
         owner,
-        rocks: twang_core::RockFrame::new(epoch, vec![]),
+        rocks: twang_core::RockFrame::new(epoch, &[]),
         time_ms,
         balls: vec![BallSnap { id: 1, pos, vel: Vec2::new(0.0, 1.0), power: false, held: false }],
         band: None,
-        bumpers: vec![],
     }))
     .unwrap()
 }
@@ -283,12 +282,11 @@ fn asteroid_snapshots_recover_after_loss_and_ignore_old_matches_and_reordered_fr
     let at = Vec2::new(0.4, 1.0);
     let frame = |epoch, time_ms, serial, hp| {
         let mut snap = FieldSnapshot {
-            owner: 0, time_ms, balls: vec![], band: None, bumpers: vec![],
-            rocks: twang_core::RockFrame::new(epoch, vec![]),
+            owner: 0, time_ms, balls: vec![], band: None,
+            rocks: twang_core::RockFrame::new(epoch, &[]),
         };
         if hp != 0 {
-            snap.bumpers.push(twang_core::Bumper { by: 1, pos: at, ttl: 2.0 });
-            snap.rocks.live.push((serial, hp));
+            snap.rocks = twang_core::RockFrame::new(epoch, &[(twang_core::Bumper { by: 1, serial, pos: at }, hp)]);
         }
         ClientNetEvent::Lossy(proto::encode(&ToClient::Snapshot(snap)).unwrap())
     };
@@ -309,11 +307,13 @@ fn asteroid_snapshots_recover_after_loss_and_ignore_old_matches_and_reordered_fr
     let mut client = ClientSession::new(Box::new(Script(std::mem::take(&mut messages))), "Me", 1);
     client.update(100);
     let pair = &client.snapshots()[&0];
-    assert!(pair.prev.as_ref().unwrap().0.bumpers.is_empty());
-    assert_eq!(pair.interpolated(100).rocks.live, vec![(8, 5)]);
+    assert!(pair.prev.as_ref().unwrap().0.rocks.rocks().next().is_none());
+    let seen = |snap: &FieldSnapshot| snap.rocks.rocks().map(|(b, hp)| (b.serial, hp)).collect::<Vec<_>>();
+    assert_eq!(seen(&pair.interpolated(100)), [(8, 5)]);
     let own = client.sim().unwrap().snapshot();
-    assert_eq!(own.rocks.live, vec![(5, 5)]);
-    assert_eq!(own.bumpers[0].pos, at);
+    // Number 4 comes too late after 5, and number 6 is another match's.
+    assert_eq!(seen(&own), [(5, 5)]);
+    assert!(own.rocks.rocks().next().unwrap().0.pos.distance(at) < 0.001);
 }
 
 #[test]

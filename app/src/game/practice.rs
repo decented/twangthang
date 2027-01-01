@@ -72,6 +72,9 @@ impl CustomMatch {
     }
 }
 
+/// Seconds each of a custom match's random rocks is there.
+const RANDOM_ROCK_SECS: f64 = 6.0;
+
 #[derive(Clone, Copy)]
 struct RandomBumpers {
     seed: u64,
@@ -84,9 +87,9 @@ impl RandomBumpers {
         if time < gap {
             return Vec::new();
         }
-        let cycle = gap + t.bumper_lifetime as f64;
+        let cycle = gap + RANDOM_ROCK_SECS;
         let window = ((time - gap) / cycle).floor() as u64;
-        if (time - gap) % cycle >= t.bumper_lifetime as f64 {
+        if (time - gap) % cycle >= RANDOM_ROCK_SECS {
             return Vec::new();
         }
         let mut rng = Rng::new(self.seed ^ window.wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -170,7 +173,7 @@ impl SkillBot {
             if session.ghost_target().is_none() {
                 session.cycle_ghost_target();
             }
-            if now >= self.next_bumper_try && session.bumper_cooldown_ms(now) == 0 {
+            if now >= self.next_bumper_try && session.rock_hold(now).is_none() {
                 self.next_bumper_try = now + 500;
                 for _ in 0..(self.rng.next_u64() % 3) {
                     session.cycle_ghost_target();
@@ -739,24 +742,29 @@ mod tests {
     /// the way a match routes it: accepted by the host, a copy out of the hole to every
     /// other living player, and the host sees nothing out of order.
     #[test]
-    // Seed 1: a bot sinks a ball into the hole in this 120 s (band zones moved the fixed-seed trajectories; about a third of seeds sink one).
+    // About a third of seeds sink one in 120 s: play them in turn until one does.
     fn a_ball_sunk_in_the_dimension_hole_comes_out_for_the_other_players_in_practice() {
-        let mut m = PracticeMatch::new(PracticeKind::Party, Difficulty::Normal, "Me", 0, 1);
-        m.set_autopilot(true);
-        m.start();
-        let mut arrivals_from_hole = 0;
-        for _ in 0..(120 * 60) {
-            for ev in m.advance(1.0 / 60.0) {
-                if let SessionEvent::BallArrived { ball } = ev {
-                    arrivals_from_hole += twang_core::is_hole_id(ball) as u32;
+        for seed in 1..=20 {
+            let mut m = PracticeMatch::new(PracticeKind::Party, Difficulty::Normal, "Me", 0, seed);
+            m.set_autopilot(true);
+            m.start();
+            let mut arrivals_from_hole = 0;
+            for _ in 0..(120 * 60) {
+                for ev in m.advance(1.0 / 60.0) {
+                    if let SessionEvent::BallArrived { ball } = ev {
+                        arrivals_from_hole += twang_core::is_hole_id(ball) as u32;
+                    }
                 }
             }
+            let c = m.host().counters();
+            assert_eq!(m.host().violations().1, 0, "{:?}", m.host().violations().0);
+            assert!(c.dimension_copies >= c.dimension_sinks, "every sink sends copies: {c:?}");
+            if arrivals_from_hole >= 1 {
+                assert!(c.dimension_sinks >= 1, "{c:?}");
+                return;
+            }
         }
-        let c = m.host().counters();
-        assert!(c.dimension_sinks >= 1, "a bot sinks a ball into the first hole: {c:?}");
-        assert!(c.dimension_copies >= c.dimension_sinks, "every sink sends copies: {c:?}");
-        assert!(arrivals_from_hole >= 1, "a copy reached the local player");
-        assert_eq!(m.host().violations().1, 0, "{:?}", m.host().violations().0);
+        panic!("no copy reached the local player in any of them");
     }
 
     /// Solo practice (Climb, Endless, Quick match) keeps the canonical by-slot lanes, for the

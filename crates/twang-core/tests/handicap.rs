@@ -106,19 +106,6 @@ fn the_band_moves_in_real_time_so_widen_rate_and_snap_ignore_h() {
 }
 
 #[test]
-fn a_bumper_lives_bumper_lifetime_of_real_time_whatever_h() {
-    for tenths in [5u8, 10, 15] {
-        let mut s = hsim(tenths);
-        assert!(s.place_bumper(1, Vec2::new(0.5, 1.0)));
-        let ttl = Tunables::default().bumper_lifetime;
-        let ev = run_secs(&mut s, ttl - 0.1);
-        assert!(first(&ev, |e| matches!(e, FieldEvent::BumperExpired { .. })).is_none(), "h {tenths}");
-        let ev = run_secs(&mut s, 0.2);
-        assert!(first(&ev, |e| matches!(e, FieldEvent::BumperExpired { .. })).is_some(), "h {tenths}");
-    }
-}
-
-#[test]
 fn an_exiting_ball_carries_its_true_velocity() {
     for tenths in [5u8, 15] {
         let mut s = hsim(tenths);
