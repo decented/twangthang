@@ -4495,12 +4495,12 @@ mod natural_party {
                 }
                 if let Some(sim) = s.sim() {
                     c.pops += sim.shard_pops().iter().filter(|p| p.1 < 0.016).count();
-                    if sim.rock_bursts().iter().any(|b| b.1==5 && b.2 < 0.018) && bursts.insert(serials[i]) {
-                        c.excess_breaks += 1;
+                    for chip in sim.chip_views().filter(|f| f.age < 0.018 && f.heading.is_some()) {
+                        if bursts.insert(chip.placement) { c.excess_breaks += 1; }
                     }
                 }
                 for e in wire.exits {
-                    assert_eq!((e.from,e.source,e.placement),(slot,RockSource::Ghost(2),serials[i]));
+                    assert_eq!((e.from,e.source),(slot,RockSource::Ghost(2)));
                     assert_eq!(e.lane,(0,1));
                     assert!(bursts.contains(&e.placement));
                     assert_eq!(e.to,1-slot);
