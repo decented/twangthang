@@ -331,7 +331,7 @@ fn rock(s: vec2<f32>, b: vec2<f32>, params: vec4<f32>, left: vec3<f32>, right: v
     let crest = 0.34 * min(u, 1.0 - u);
     let branch = abs(u - 0.28 - 1.5 * x) * 0.26;
     let off = select(branch, abs(x - crest) * 0.8, sliver);
-    let reach = select(smoothstep(0.1 + 0.28 * pick, 0.04, x), 1.0, sliver) * smoothstep(0.5, 1.0, open);
+    let reach = select(1.0 - smoothstep(0.04, 0.1 + 0.28 * pick, x), 1.0, sliver) * smoothstep(0.5, 1.0, open);
 
     let fine = px * 0.9;
     let wide = max((0.028 + 0.095 * rough * rough) * open, 0.5 * px * open);
@@ -344,7 +344,7 @@ fn rock(s: vec2<f32>, b: vec2<f32>, params: vec4<f32>, left: vec3<f32>, right: v
     let ember = 0.15 + 1.35 * vnoise(q * 3.3 + vec2<f32>(seed + 97.0, 71.0));
     let fire = line(wall, wide * 0.5, fine) * ember;
     let core = line(wall, wide * 0.2, fine) * ember * ember;
-    let lip = max(-sun, 0.0) * smoothstep(wide + 0.07, wide, x) * open;
+    let lip = max(-sun, 0.0) * (1.0 - smoothstep(wide, wide + 0.07, x)) * open;
     let spill = exp(-x / 0.09) * open * 0.26 * power * ember;
     if (sliver && x < crest) {
         col = col * (1.0 - 0.3 * reach);
