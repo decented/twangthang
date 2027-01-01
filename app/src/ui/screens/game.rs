@@ -231,7 +231,8 @@ impl GameScreen {
     // Consume the challenge once, before exposing the banner or the pause menu.
     // A repeated MatchOver or the subsequent Results cannot write a second time.
     fn decide_rival(&mut self, ctx: &mut Ctx, winner: Option<Slot>) {
-        if let Some(challenge) = self.rival.take() {
+        // The challenge stays: the computer's label needs it until the screen closes.
+        if let Some(challenge) = self.rival.filter(|_| self.rival_result.is_none()) {
             let won = winner.map(|slot| slot == self.pm().my_slot());
             self.rival_result = Some(challenge.finish(ctx, won));
         }
@@ -842,6 +843,27 @@ mod roster_tests {
             }
             assert_eq!(game.roster.name(1), format!("Computer · {}", who.name()));
             assert!(game.pm().practice().is_some());
+        }
+    }
+
+    #[test]
+    fn rivals_keep_the_computer_label_after_the_match_is_decided() {
+        use crate::game::rivals::Rival;
+        use crate::ui::screens::{rivals::Challenge, test_support::{Harness, temp_dir}};
+        for who in Rival::ALL {
+            let mut h = Harness::new();
+            h.data_dir = temp_dir(&format!("rivals-label-{}", who.name()));
+            let mut m = PracticeMatch::rival(who, "Me", 2u8.into(), 17);
+            m.start();
+            let mut game = GameScreen::rival(m, Challenge::single(who), &h.opts);
+            let mut frames = 0;
+            for _ in 0..60 * 180 {
+                if !game.update(&mut h.ctx(1.0 / 60.0, 0.0)).is_none() { break; }
+                if game.over_for > 0.0 { frames += 1; }
+                assert_eq!(game.roster.name(1), format!("Computer · {}", who.name()), "{frames} frames after the end");
+            }
+            assert!(frames > 60 && game.m.is_none(), "{who:?} never reached its result");
+            let _ = std::fs::remove_dir_all(&h.data_dir);
         }
     }
 
