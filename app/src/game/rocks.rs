@@ -165,7 +165,7 @@ pub fn draw_tail(canvas: &mut Canvas, r: &Rock, map: impl Fn(Vec2) -> Vec2, scal
 }
 
 /// The cues and bursts of a full or a rotated miniature field, under its chunks.
-/// The caller clips this draw span to its viewport, including partial rings.
+/// The caller clips this draw span to its viewport, including partial bursts.
 pub(crate) fn draw_effects(canvas: &mut Canvas, v: &super::FieldView, map: impl Fn(Vec2) -> Vec2, scale: f32, dim: f32) {
     // Keep the landing point fixed. The stem always ends at the moving
     // arrowhead, aligned with the actual incoming velocity after rotation.
@@ -207,8 +207,17 @@ pub(crate) fn draw_effects(canvas: &mut Canvas, v: &super::FieldView, map: impl 
             canvas.glow(c, scale * 0.06, ember.intensity(0.96 * t * (1.0 - t)));
         }
         if count > 0 && age > 0.0 {
-            let radius = 0.04 + t * (0.12 + 0.035 * count as f32);
-            canvas.ring(c, scale * radius, (scale * 0.011).clamp(0.75, 1.8), ember.intensity(0.7 * (1.0 - t) * (1.0 - t) * (age / 0.04).min(1.0)), 1.0);
+            // Grit thrown off the broken faces: uneven, slowing and burning out. Scattered from
+            // the spot itself, so every phone sees the same and nothing is drawn from an RNG.
+            let out = 1.0 - (1.0 - t) * (1.0 - t);
+            let fade = (1.0 - t) * (1.0 - t) * (age / 0.03).min(1.0);
+            for k in 0..3 * count as u32 {
+                let wild = ((k as f32 * 12.9898 + pos.x * 78.233 + pos.y * 37.719).sin() * 43758.547).rem_euclid(1.0);
+                let dir = Vec2::from_angle(k as f32 * 2.4 + pos.x * 40.0 + wild);
+                let r = scale * (0.003 + 0.0035 * (1.0 - wild)) * (1.0 - 0.5 * t);
+                canvas.soft_circle(c + dir * scale * (0.025 + out * (0.03 + 0.12 * wild)), r.max(0.5), r.max(0.5),
+                    ember.intensity(1.1 * fade), 1.0);
+            }
         }
     }
 }
