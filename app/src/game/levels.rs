@@ -538,10 +538,13 @@ pub(crate) fn speed_base(n: usize) -> f32 {
 /// of three, boss 20. The first two-ball Party against three opponents
 /// needs a little more time to track both balls now that opponents keep
 /// their grip through a tier change. See [`WANT_OFFSET`] for how the
-/// extra time at level 20 affects the skill calculation.
+/// extra time at level 20 affects the skill calculation. At level 21 it is
+/// exchanged for a better bot: the first rock, which a hard shot goes
+/// through, left the level too easy for a weaker player beside that boss.
 fn new_element_relief(n: usize) -> f32 {
     match n {
         20 => 0.20,
+        21 => 0.05,
         47 => 0.08,
         _ => 0.0,
     }
@@ -661,9 +664,11 @@ fn match_cfg(sec: usize, pos: usize) -> (u8, u8, Wells, usize) {
             (if boss { 3 } else { 1 }, if boss { 0 } else { 1 }, w, 0)
         }
         2 => {
+            // One rock for a single match: the second is what keeps level 22 in line, where a
+            // better bot or a slightly faster ball hardly moves how often it is won cleanly.
             let b = match pos {
-                1..=3 => 1,
-                4..=7 => 2,
+                1 => 1,
+                2..=7 => 2,
                 _ => 3,
             };
             (
@@ -705,9 +710,9 @@ fn match_new(n: usize) -> &'static str {
         11 => "Gravity wells come and go. Ball paths bend near them.",
         17 => "A fixed well in a match: it stays where it is.",
         21 => {
-            "Space rocks: they bounce any ball. A ball only leaves your field once you have hit it."
+            "Space rocks: they bounce a ball, unless it is hard enough to blast through. A ball only leaves your field once you have hit it."
         }
-        24 => "A second rock.",
+        22 => "A second rock.",
         29 => "A third rock.",
         31 => "Two balls at once against a single bot, with a fixed well and a rock.",
         34 => "A rock on the move: it circles the well. Pick your moment.",
@@ -953,7 +958,9 @@ pub const PAR: [f32; 18] = [
 /// At level 20, moving speed relief from 0.15 to 0.20 removes 0.05 × 45 = 2.25 points.
 /// Lower the target by the same amount so the solver keeps the previous nominal bot skill.
 /// The ordering check in [`build`] can still raise the target.
-pub const WANT_OFFSET: [(usize, f32); 4] = [(7, 2.0), (12, -1.7), (20, -2.25), (57, 1.2)];
+/// At level 22 (+2.0) the bot gets better along with the second rock, which on its own made the
+/// level easier to finish for a weaker player while making it harder to win cleanly.
+pub const WANT_OFFSET: [(usize, f32); 5] = [(7, 2.0), (12, -1.7), (20, -2.25), (22, 2.0), (57, 1.2)];
 
 fn want_offset(n: usize) -> f32 {
     WANT_OFFSET

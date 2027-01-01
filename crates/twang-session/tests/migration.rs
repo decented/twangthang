@@ -6172,7 +6172,7 @@ fn armed_player_route_gates_refuse_only_their_route() {
 #[test]
 fn a_plain_quic_match_plays_and_an_older_client_is_refused() {
     use twang_session::proto::{self, RejectReason, ToClient, ToHost};
-    assert_eq!(proto::PROTO_VERSION, 16);
+    assert_eq!(proto::PROTO_VERSION, 17);
     let mut lobby = Lobby::new();
     let (addr, token) = {
         let n = lobby.network.0.lock().unwrap();

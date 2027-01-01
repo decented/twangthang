@@ -704,5 +704,5 @@ fn a_v7_peer_is_refused_at_the_version_byte() {
         .collect();
     assert!(got.contains(&ToClient::Reject { reason: RejectReason::Version }), "{got:?}");
     assert_eq!(host.player_count(), 0);
-    assert_eq!(proto::PROTO_VERSION, 16);
+    assert_eq!(proto::PROTO_VERSION, 17);
 }

@@ -410,7 +410,8 @@ struct FanGrant {
     serial: u32,
     owner: Slot,
     used: u8,
-    impact: Option<(u8, bool, u8)>,
+    /// Power and generation, which the whole fan shares. Speeds differ.
+    impact: Option<(u8, bool)>,
 }
 
 #[derive(Serialize, Deserialize)]struct Match {
@@ -486,7 +487,7 @@ struct SplitBucket {
 }
 
 impl Match {
-    fn authorize_shards(&mut self, sender: Slot, chips: &[twang_core::ShardExit], width: f32) -> Option<(Slot,u64)> {
+    fn authorize_shards(&mut self, sender: Slot, chips: &[twang_core::ShardExit], t: &Tunables) -> Option<(Slot,u64)> {
         let first = chips.first()?;
         let twang_core::RockSource::Ghost(by) = first.source else { return None };
         let mut grant = self.grants.get(by as usize).copied().flatten()?;
@@ -498,10 +499,10 @@ impl Match {
         for e in chips {
             let (i, n) = (e.lane.0 as usize, e.lane.1 as usize);
             if e.epoch != self.seed || e.from != sender || e.to != first.to || e.source != first.source
-                || e.placement != grant.serial || !e.valid(width) || n != canonical.len()
+                || e.placement != grant.serial || !e.valid(t) || n != canonical.len()
                 || (canonical.get(i) != Some(&e.to) && display.get(i) != Some(&e.to))
                 || grant.used & (1 << e.index) != 0 { return None; }
-            let impact = (e.power, e.secondary, ((e.velocity.length()-2.5)/0.7).round() as u8);
+            let impact = (e.power, e.secondary);
             if grant.impact.is_some_and(|old| old != impact) { return None; }
             grant.impact = Some(impact);
             grant.used |= 1 << e.index;
@@ -2696,15 +2697,17 @@ impl HostAuthority {
             }
             ToHost::Shards(chips) => {
                 if self.phase != HostPhase::Playing { return; }
-                // A chip can leave at most 340 ms after its rock breaks.
+                // A chip can leave only so long after its rock breaks.
                 // Allow the same two seconds of sender skew as a ball exit.
+                let t = &self.cfg.tunables;
+                let limit = ((t.bumper_lifetime + twang_core::SHARD_MAX_FLIGHT) * 1000.0) as u64 + 2000;
                 let fresh = chips.first().is_some_and(|e| match e.source {
                     twang_core::RockSource::Ghost(by) => m.last_bumper.get(&by).is_some_and(|placed|
-                        self.now.saturating_sub(*placed) <= (self.cfg.tunables.bumper_lifetime * 1000.0) as u64 + 2340),
+                        self.now.saturating_sub(*placed) <= limit),
                     _ => false,
                 });
                 if !fresh { self.counters.bad_input += 1; return; }
-                if let Some((target, delivery)) = m.authorize_shards(slot, &chips, self.cfg.tunables.field_w) {
+                if let Some((target, delivery)) = m.authorize_shards(slot, &chips, t) {
                     self.send_slot(target, &ToClient::Shards { delivery, chips });
                 } else {
                     self.counters.bad_input += 1;
@@ -4023,9 +4026,14 @@ mod tests {
         sender.enable_match_asteroids();
         assert!(sender.place_ordered(0,serial,2,pos));
         sender.spawn_ball_at(7,pos-Vec2::Y*0.09,Vec2::Y*4.8,None);
-        for _ in 0..8 { sender.step(t.sim_step); }
-        let fan = sender.take_shard_exits(false);
-        assert!(!fan.is_empty());
+        for _ in 0..30 { sender.step(t.sim_step); }
+        // Just under the edge the whole fan leaves, each chunk at its own speed.
+        let mut fan = sender.take_shard_exits(false);
+        fan.sort_by_key(|e| e.index);
+        assert_eq!(fan.len(),5);
+        for (i,e) in fan.iter().enumerate() {
+            assert!(fan[..i].iter().all(|f| (f.velocity.length()-e.velocity.length()).abs() > 0.001));
+        }
         let up = proto::encode(&ToHost::Shards(fan.clone())).unwrap();
         for _ in 0..2 {
             host.on_play_msg(&mut m,0,proto::decode::<ToHost>(&up).unwrap());
@@ -4053,34 +4061,115 @@ mod tests {
         let fan: Vec<_> = (0..5).map(|index| twang_core::ShardExit {
             epoch: 0, from: 0, to: 1, source: twang_core::RockSource::Ghost(2),
             placement: 6, index, x: 0.4, lane: (0,1), power: 3, secondary: true,
-            velocity: Vec2::Y * 4.6,
+            velocity: Vec2::Y * (0.5 + 0.4 * f32::from(index)),
         }).collect();
+        let t = Tunables::default();
         assert!(proto::encode(&ToHost::Shards(fan.clone())).unwrap().len() < proto::MAX_MSG);
         assert!(proto::encode(&ToClient::Shards { delivery: 1, chips: fan.clone() }).unwrap().len() < proto::MAX_MSG);
         {
             let mut wrong = fan[0];
             wrong.power = 5;
-            assert!(m.authorize_shards(0,&[fan[1],wrong],1.0).is_none());
+            assert!(m.authorize_shards(0,&[fan[1],wrong],&t).is_none());
             wrong = fan[0];
             wrong.placement -= 1;
-            assert!(m.authorize_shards(0,&[wrong],1.0).is_none());
+            assert!(m.authorize_shards(0,&[wrong],&t).is_none());
             wrong = fan[0];
             wrong.velocity.x = f32::NAN;
-            assert!(m.authorize_shards(0,&[wrong],1.0).is_none());
+            assert!(m.authorize_shards(0,&[wrong],&t).is_none());
+            for speed in [0.1, 2.5] {
+                wrong = fan[1];
+                wrong.velocity = Vec2::Y * speed;
+                assert!(m.authorize_shards(0,&[fan[0],wrong],&t).is_none());
+            }
+            wrong = fan[1];
+            wrong.power = 2;
+            assert!(m.authorize_shards(0,&[fan[0],wrong],&t).is_none());
+            wrong = fan[1];
+            wrong.secondary = false;
+            assert!(m.authorize_shards(0,&[fan[0],wrong],&t).is_none());
         }
         let oversized = proto::encode(&ToHost::Shards(vec![fan[0];6])).unwrap();
         assert!(proto::decode::<ToHost>(&oversized).is_err());
-        assert!(m.authorize_shards(1,&fan,1.0).is_none());
-        assert!(m.authorize_shards(0,&[fan[0];6],1.0).is_none());
-        assert_eq!(m.authorize_shards(0,&fan[..2],1.0),Some((1,1)));
+        assert!(m.authorize_shards(1,&fan,&t).is_none());
+        assert!(m.authorize_shards(0,&[fan[0];6],&t).is_none());
+        assert_eq!(m.authorize_shards(0,&fan[..2],&t),Some((1,1)));
         let bytes = checkpoint::encode_component(&m).unwrap();
         let mut restored: Match = checkpoint::decode_component(&bytes).unwrap();
-        assert!(restored.authorize_shards(0,&fan[..2],1.0).is_none());
-        assert_eq!(restored.authorize_shards(0,&fan[2..],1.0),Some((1,3)));
+        assert!(restored.authorize_shards(0,&fan[..2],&t).is_none());
+        assert_eq!(restored.authorize_shards(0,&fan[2..],&t),Some((1,3)));
         assert_eq!(restored.delivery,5);
         assert!(restored.balls.is_empty() && restored.score.is_empty());
         m.alive.remove(&1);
-        assert!(m.authorize_shards(0,&fan[2..],1.0).is_none());
+        assert!(m.authorize_shards(0,&fan[2..],&t).is_none());
+    }
+
+    /// The latest a chunk can leave: its rock breaks as it expires and the chunk flies its
+    /// longest. The ghost's next rock must still be to come, or it would take the grant.
+    #[test]
+    fn a_rocks_last_chunk_crosses_before_its_ghost_can_place_another() {
+        let calls = Calls::default();
+        let mut host = HostAuthority::new(Box::new(calls.clone()), HostConfig::default());
+        for p in 1..=3 {
+            host.on_net(joined(p, LinkPath::Lan));
+            host.on_net(guest_hello(p));
+        }
+        host.phase = HostPhase::Playing;
+        let mut m = empty_match();
+        m.slots.push(2);
+        let t = host.cfg.tunables.clone();
+        let sent = |calls: &Calls| calls.0.lock().unwrap().2.iter()
+            .filter(|(_,b)| matches!(proto::decode::<ToClient>(b), Ok(ToClient::Shards { .. }))).count();
+        // Each rock waits for its last step, then a slow ball breaks it. Play both
+        // clocks from the placement, for every pace a chunk of that break can have.
+        let (mut latest, mut crossed) = (0, 0);
+        for round in 0..12u64 {
+            let placed = 20_000 * round;
+            host.now = placed;
+            // High enough for a chunk on its longest flight to just reach the edge.
+            let pos = Vec2::new(0.5, t.field_h - 1.5);
+            host.on_play_msg(&mut m, 2, ToHost::PlaceBumper { epoch:0, target:0, pos });
+            let serial = m.grants[2].unwrap().serial;
+            assert_eq!(serial as u64, round + 1);
+            let mut sender = twang_core::FieldSim::new(twang_core::FieldLayout::new(Mode::Party,vec![1]),t.clone(),0);
+            sender.enable_match_asteroids();
+            assert!(sender.place_ordered(0,serial,2,pos));
+            sender.set_handicap(5);
+            let life = (t.bumper_lifetime / t.sim_step) as u32;
+            for tick in 1..1300u32 {
+                // Two balls: four points, then the rest with some to spare.
+                if tick == life - 9 || tick == life - 4 {
+                    sender.spawn_ball_at(tick,pos-Vec2::Y*0.0849,Vec2::Y*if tick == life - 9 { 2.4 } else { 1.25 + 0.05*round as f32 },None);
+                }
+                sender.step(t.sim_step);
+                if tick == life - 8 || tick == life - 3 { sender.remove_ball(tick-1); }
+                let fan = sender.take_shard_exits(false);
+                if fan.is_empty() { continue; }
+                host.now = placed + u64::from(tick) * 1000 / 120;
+                let before = (sent(&calls), host.counters.bad_input);
+                assert!(host.now < placed + ((t.bumper_lifetime + t.bumper_cooldown) * 1000.0) as u64);
+                host.on_play_msg(&mut m, 2, ToHost::PlaceBumper { epoch:0, target:0, pos });
+                assert_eq!(m.grants[2].unwrap().serial, serial, "no new rock yet");
+                host.on_play_msg(&mut m, 0, ToHost::Shards(fan.clone()));
+                assert_eq!((sent(&calls), host.counters.bad_input), (before.0 + 1, before.1));
+                latest = latest.max(host.now - placed);
+                crossed += fan.len();
+            }
+            assert!(!sender.shards_live());
+        }
+        assert!(crossed >= 10 && latest > 8_500, "{crossed} {latest}");
+
+        // Past the longest flight and the allowed skew nothing is fresh any more.
+        let stale = vec![twang_core::ShardExit { epoch: 0, from: 0, to: 1, source: twang_core::RockSource::Ghost(2),
+            placement: m.grants[2].unwrap().serial, index: 0, x: 0.4, lane: (0,1), power: 1, secondary: false, velocity: Vec2::Y }];
+        m.grants[2].as_mut().unwrap().used = 0;
+        m.grants[2].as_mut().unwrap().impact = None;
+        let (placed, count) = (m.last_bumper[&2], sent(&calls));
+        host.now = placed + 11_501;
+        host.on_play_msg(&mut m, 0, ToHost::Shards(stale.clone()));
+        assert_eq!((sent(&calls), host.counters.bad_input), (count, 1));
+        host.now = placed + 11_500;
+        host.on_play_msg(&mut m, 0, ToHost::Shards(stale));
+        assert_eq!((sent(&calls), host.counters.bad_input), (count + 1, 1));
     }
 
     #[test]
@@ -4130,7 +4219,7 @@ mod natural_party {
     use crate::{BotPlayer, ClientPhase, ClientSession, LoopClock, LoopbackConfig, LoopbackHub, SessionEvent};
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{atomic::Ordering, Arc, Mutex};
-    use twang_core::{BandState, Difficulty, FieldEvent, RockSource, ShardExit, SnapReason};
+    use twang_core::{BandState, Difficulty, FieldEvent, RockSource, ShardExit};
 
     #[derive(Default)]
     struct Traffic {
@@ -4180,9 +4269,7 @@ mod natural_party {
         departures: usize,
         receipts: usize,
         cues: usize,
-        opportunities: usize,
-        lifts: usize,
-        snaps: usize,
+        pops: usize,
         goals: u32,
         credits: u32,
     }
@@ -4223,7 +4310,6 @@ mod natural_party {
         let mut goals = BTreeSet::new();
         let mut expected = [0u32;3];
         let mut serials = [0u32;3];
-        let mut opportunities = BTreeSet::new();
         let mut latest = [0u32;3];
         let mut finished = false;
         for tick in 1..=180*60u64 {
@@ -4247,32 +4333,13 @@ mod natural_party {
 
             for (i,(s,bot,tap)) in seats.iter_mut().enumerate() {
                 let slot = i as u8;
-                let mut active = false;
-                if let Some(sim) = s.sim() {
-                    active = matches!(sim.band_state(),BandState::Taut | BandState::Slack);
-                    // Count at most one opportunity per received fan. This
-                    // geometric observation never feeds the controller.
-                    if active && latest[i] != 0 && !sim.balls().iter().any(|b| b.vel.y < 0.0) {
-                        let band = sim.band_view();
-                        for (p,d,progress) in sim.shard_warnings() {
-                            let x = p.x + d.x * (p.y-(band.a.y+band.b.y)*0.5) / -d.y;
-                            if (band.a.x..=band.b.x).contains(&x) && opportunities.insert(latest[i]) {
-                                c.opportunities += 1;
-                                eprintln!("seed={seed} t={now} slot={i} opportunity fan={} projected={x} progress={progress}",latest[i]);
-                            }
-                        }
-                    }
-                }
+                let active = s.sim().is_some_and(|f| matches!(f.band_state(),BandState::Taut | BandState::Slack));
                 // Seat 2 has no touches until its real elimination. Only
                 // that seat may play as ghost, using the normal random drop.
                 if (i < 2 && !s.is_ghost()) || (i == 2 && s.is_ghost() && c.eligible) {
                     bot.drive(s,now);
                 }
-                if i<2 && active && s.sim().is_some_and(|f| f.band_state()==BandState::Cooldown) {
-                    assert!(s.sim().unwrap().shard_warnings().next().is_some());
-                    c.lifts += 1;
-                    eprintln!("seed={seed} t={now} slot={i} lift fan={}",latest[i]);
-                }
+                assert!(i==2 || !active || s.sim().is_none_or(|f| f.band_state()!=BandState::Cooldown),"a bot never lifts");
                 let events = s.update(now);
                 let wire = std::mem::take(&mut *tap.lock().unwrap());
                 for (serial,by) in wire.placements {
@@ -4285,6 +4352,7 @@ mod natural_party {
                     eprintln!("seed={seed} t={now} grant={serial} by={by} field={i}");
                 }
                 if let Some(sim) = s.sim() {
+                    c.pops += sim.shard_pops().iter().filter(|p| p.1 < 0.016).count();
                     if sim.rock_bursts().iter().any(|b| b.1==5 && b.2 < 0.018) && bursts.insert(serials[i]) {
                         c.excess_breaks += 1;
                     }
@@ -4306,11 +4374,10 @@ mod natural_party {
                     let grant = m.grants[2].unwrap();
                     assert_eq!(grant.serial,e.placement);
                     assert_ne!(grant.used & (1 << e.index),0);
-                    let excess = ((e.velocity.length()-2.5)/0.7).round() as u8;
-                    assert_eq!(grant.impact,Some((e.power,e.secondary,excess)));
+                    assert_eq!(grant.impact,Some((e.power,e.secondary)));
                     c.receipts += 1;
                     latest[i] = e.placement;
-                    eprintln!("seed={seed} t={now} receipt={delivery} slot={i} excess={excess} index={}",e.index);
+                    eprintln!("seed={seed} t={now} receipt={delivery} slot={i} speed={} index={}",e.velocity.length(),e.index);
                 }
                 if arrivals > 0 {
                     let sim = s.sim().unwrap();
@@ -4330,13 +4397,8 @@ mod natural_party {
                             c.hits += 1;
                             let sim = s.sim().unwrap();
                             let burst = sim.rock_bursts().iter().find(|b| b.2 < 0.018);
-                            let speed = sim.chip_views().find(|f| f.age < 0.018).map(|f| f.velocity.length());
-                            let excess = speed.map(|v| ((v-2.5)/0.7).round() as u8);
-                            eprintln!("seed={seed} t={now} field={i} rock={} ball={id} burst={burst:?} excess={excess:?}",serials[i]);
-                        }
-                        SessionEvent::Field(FieldEvent::BandSnapped {reason:SnapReason::Fragment,..}) => {
-                            c.snaps += 1;
-                            eprintln!("seed={seed} t={now} field={i} fragment snap local_rock={} latest_received={}",serials[i],latest[i]);
+                            let speed = sim.chip_views().filter(|f| f.age < 0.018).map(|f| f.velocity.length()).reduce(f32::max);
+                            eprintln!("seed={seed} t={now} field={i} rock={} ball={id} burst={burst:?} fastest={speed:?}",serials[i]);
                         }
                         SessionEvent::Field(FieldEvent::GoalConceded { id,last_hitter }) => {
                             assert!(goals.insert(id),"duplicate goal report for {id}");
@@ -4369,14 +4431,11 @@ mod natural_party {
     fn connected_ghost_and_match_bots() {
         let mut eligible = 0;
         let mut exposed = 0;
-        let mut opportunity = 0;
         for seed in 6101..=6112 {
             let c = party(seed);
             eligible += usize::from(c.eligible);
             exposed += usize::from(c.cues>0);
-            opportunity += usize::from(c.opportunities>0);
         }
-        eprintln!("12 natural games eligible={eligible} exposed={exposed} zero_cues={} with_opportunity={opportunity}",12-exposed);
-        if opportunity==0 { eprintln!("natural free-band response unobserved"); }
+        eprintln!("12 natural games eligible={eligible} exposed={exposed} zero_cues={}",12-exposed);
     }
 }

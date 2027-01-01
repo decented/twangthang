@@ -217,7 +217,7 @@ impl Screen for ChallengeScreen {
             Some(p) => p.touches(self.run.run().sim(), self.run.aim_point(), dt),
             None => {
                 let _ = ctx.thumbs.take_taps();
-                ctx.thumbs.field_points(self.run.run().sim().shard_hazard()).into_iter().map(|p| vp.to_field(p)).collect()
+                ctx.thumbs.points().into_iter().map(|p| vp.to_field(p)).collect()
             }
         };
         self.thumbs_field.clone_from(&thumbs);

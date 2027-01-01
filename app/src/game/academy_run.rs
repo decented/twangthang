@@ -87,7 +87,6 @@ pub enum Hint {
     TooFast,
     LetGoSooner,
     NotSoWide,
-    Shard,
     PullHarder,
     WiderBand,
     SnapFirst,
@@ -125,7 +124,6 @@ impl Hint {
             Hint::HoldLonger => "Hold a little longer. Let it glow.".into(),
             Hint::TooFast => "Too fast! Ease off a little.".into(),
             Hint::LetGoSooner => "Let go sooner.".into(),
-            Hint::Shard => "Lift both thumbs or hold a pinch before the fragment hits.".into(),
             Hint::NotSoWide => "Not so wide.".into(),
             Hint::PullHarder => "Pull faster, but stop before the red sparks.".into(),
             Hint::WiderBand => "Wider! Stretch the band, but not all the way.".into(),
@@ -236,7 +234,6 @@ fn snap_hint(reason: SnapReason) -> Hint {
         SnapReason::Rate => Hint::TooFast,
         SnapReason::Held => Hint::LetGoSooner,
         SnapReason::Stretched => Hint::NotSoWide,
-        SnapReason::Fragment => Hint::Shard,
     }
 }
 
@@ -600,7 +597,7 @@ impl Judge {
                 }
             }
             (Kind::Curve, Seen::Ring { memo, vel, .. }) if memo.is_band_touch() => {
-                // A well must have turned the shot (a pass at a distance is not a curve); a bumper's bounce always did.
+                // A well must have turned the shot (a pass at a distance is not a curve); hitting a rock counts as it is, whether the ball came back off it or broke through.
                 let turned = memo.enter.map_or(0.0, |e| e.angle_to(*vel).abs().to_degrees());
                 return if memo.bumped || (memo.bent && turned >= CURVE_DEG) { self.counted() } else { Verdict::wrong(Hint::CurveIt) };
             }

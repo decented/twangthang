@@ -3,6 +3,7 @@
 //! no clocks; the only randomness is a small PRNG seeded from the match seed and
 //! the owner (split speeds and angles).
 
+use crate::asteroids::Knock;
 use crate::layout::{rng_from, split_id, BallEntry, BallId, FieldLayout, Slot, SPLIT_N_MAX};
 use crate::obstacles::{Hole, Well};
 use crate::statics::{FieldExtras, MAX_RINGS};
@@ -247,8 +248,6 @@ pub enum SnapReason {
     Held,
     /// The thumbs asked for `max_width` or more.
     Stretched,
-    /// A rock fragment struck an active band before it was split-ready.
-    Fragment,
 }
 
 /// State of the energy band.
@@ -757,6 +756,24 @@ fn bumper_reflect(ball: &mut Ball, centre: Vec2, radius: f32, drift: Vec2, t: &T
     true
 }
 
+/// How a ball that has just broken a rock goes on: `spare` is the points it had left over,
+/// `from` and `incoming` its position and velocity before [`bumper_reflect`] turned it. With
+/// little to spare it still comes back, with more it goes through on its own line, and the
+/// further from the turning point between the two, the more of its speed it keeps. It is
+/// never left slower than a fresh ball, nor made faster than it was.
+fn leave_broken_rock(ball: &mut Ball, from: Vec2, incoming: Vec2, spare: u8, t: &Tunables) {
+    let s = incoming.length();
+    let keep = ((spare as f32 - 2.0) / 5.0).clamp(-0.4, 0.9);
+    let speed = (keep.abs() * s).max(s.min(t.base_ball_speed));
+    if keep > 0.0 {
+        // The rock is gone, so nothing pushes the ball out of it.
+        ball.pos = from;
+        ball.vel = incoming;
+    }
+    ball.vel = ball.vel.normalize_or_zero() * speed;
+    ball.power &= speed >= t.power_threshold;
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ArcadePhysics {
     pub outbound: Vec<BallId>,
@@ -773,7 +790,7 @@ pub(crate) struct ArcadePhysics {
 pub struct FieldSim {
     #[serde(skip)]
     pub(crate) arcade: Option<ArcadePhysics>,
-    // v16 checkpoints retain contacts, spent slots, flights and the independent RNG.
+    // Checkpoints retain contacts, spent slots, flights and the independent RNG.
     asteroids: Option<crate::asteroids::Asteroids>,
     layout: FieldLayout,
     t: Tunables,
@@ -1050,9 +1067,9 @@ impl FieldSim {
         self.asteroids.as_mut().unwrap().routing = true;
     }
 
-    /// Whether a shard can currently threaten this field.
-    pub fn shard_hazard(&self) -> bool {
-        self.asteroids.as_ref().is_some_and(|a| a.hazard())
+    /// Whether a fragment is in flight on this field or on its way in.
+    pub fn shards_live(&self) -> bool {
+        self.asteroids.as_ref().is_some_and(|a| a.busy())
     }
 
     /// Remove outgoing crossings for exactly one transport.
@@ -1062,7 +1079,7 @@ impl FieldSim {
 
     /// Warn in the receiver's current coordinates. The announced x is then fixed.
     pub fn warn_shard(&mut self, e: crate::ShardExit, delivery: u64) -> bool {
-        if e.epoch != self.layout.seed || e.to != self.owner || !e.valid(self.t.field_w) { return false; }
+        if e.epoch != self.layout.seed || e.to != self.owner || !e.valid(&self.t) { return false; }
         let Some(i) = self.layout.lanes.iter().position(|s| *s == e.from) else { return false };
         let x = crate::mirrored_arrival_x(e.x, (e.lane.0 as usize, e.lane.1 as usize),
             (i,self.layout.lanes.len()), self.t.field_w);
@@ -1074,7 +1091,7 @@ impl FieldSim {
         self.asteroids.iter().flat_map(|a| a.warnings(&self.t))
     }
 
-    /// Local pinch intercepts with their ages in seconds.
+    /// Where fragments were spent on the band, with their ages in seconds.
     pub fn shard_pops(&self) -> &[(Vec2, f32)] {
         self.asteroids.as_ref().map_or(&[], |a| a.pops.as_slice())
     }
@@ -1102,6 +1119,15 @@ impl FieldSim {
     /// Remaining health for a player-placed rock.
     pub fn ghost_hp(&self, by: Slot) -> u8 {
         self.asteroids.as_ref().and_then(|a| a.ghost(by).map(|i| a.hp(i))).unwrap_or(5)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn asteroids_mut(&mut self) -> &mut crate::asteroids::Asteroids { self.asteroids.as_mut().unwrap() }
+
+    /// Placement serial of a player's live rock, 0 without one. The same number as in
+    /// [`RockFrame::live`](crate::RockFrame::live) and on the chunks it breaks into.
+    pub fn ghost_placement(&self, by: Slot) -> u32 {
+        self.asteroids.as_ref().and_then(|a| a.ghost(by).map(|i| a.placement(i))).unwrap_or(0)
     }
 
     /// Active asteroid fragments as field positions and velocities.
@@ -1581,22 +1607,18 @@ impl FieldSim {
     fn substep(&mut self, frac: f32, ev: &mut Vec<FieldEvent>) {
         let h = self.t.sim_step;
         self.time += h as f64;
-        let hazard = self.shard_hazard();
-        let old = if hazard { self.band_view().points } else { Vec::new() };
+        let shards = self.shards_live();
+        let old = if shards { self.band_view().points } else { Vec::new() };
         self.update_band(frac, h);
         self.update_stretch(ev);
         self.update_charge(h, ev);
         self.update_held(ev);
         self.update_bumpers(h, ev);
         let top = self.top();
-        let new = if hazard { self.band_view().points } else { Vec::new() };
-        let split_ready = self.split_ready();
+        let new = if shards { self.band_view().points } else { Vec::new() };
         if let Some(a) = &mut self.asteroids {
-            if a.advance(&self.extras.bumpers, self.time, &self.balls, self.t.ball_radius, top, h,
-                         &old, &new, split_ready, Some((&self.layout, self.owner, self.t.field_w))) {
-                self.end_charge(ev);
-                self.snap_band(SnapReason::Fragment, ev);
-            }
+            a.advance(&self.extras.bumpers, self.time, &self.balls, self.t.ball_radius, top, h,
+                      &old, &new, Some((&self.layout, self.owner, self.t.field_w)));
         }
         // Free balls run on handicap time (h x sim_step); the band and the held
         // balls above stay on real time.
@@ -1613,10 +1635,6 @@ impl FieldSim {
         }
         self.balls.append(&mut self.spawned);
         if self.arcade.is_none() { self.fuse_balls(ev); }
-    }
-
-    fn split_ready(&self) -> bool {
-        self.band.active && self.band.overcharged && self.held_index().is_none() && self.split_n < SPLIT_N_MAX
     }
 
     /// Reset the charge and, if the band was overcharged, say so.
@@ -2053,7 +2071,7 @@ impl FieldSim {
             // Past SPLIT_N_MAX splits the counter would wrap into ids already used
             // (the host refuses those): the field stops splitting and the ball
             // bounces as a taut band would (never a catch). Unreachable in play.
-            if self.split_ready() {
+            if overcharged && self.split_n < SPLIT_N_MAX {
                 // Overcharged band: split. The halves leave at about normal ball
                 // speed (no power factor, no swing): one `1 + j` times
                 // `base_ball_speed`, the other `1 - j` times it, and either side of the
@@ -2198,15 +2216,24 @@ impl FieldSim {
             }
         }
 
-        // Bumpers: a ghost's, then the level's static ones (same reflection).
+        // Bumpers: a ghost's, then the level's static ones (same reflection). A ball going
+        // through one it broke meets the next with the speed it has left.
         let roof_line = self.top() - r;
+        // What a rock feels: the ball as it crosses the field, on its handicap. Gravity can
+        // push one past the fastest shot, which no other field would accept a chunk of.
+        let pace = (self.handicap as f32 / 10.0).min(1.0);
+        let breaker = |v: Vec2| (v * pace).clamp_length_max(t.max_arrival_speed());
         for bp in &self.bumpers {
             if self.ghost_hp(bp.by) == 0 { continue; }
-            let incoming = ball.vel.length();
+            let (from, incoming) = (ball.pos, ball.vel);
             if bumper_reflect(ball, bp.pos, t.bumper_radius, Vec2::ZERO, &t) {
                 if let Some(a) = &mut self.asteroids {
                     if let Some(i) = a.ghost(bp.by) {
-                        if !a.hit(i, ball, incoming, roof_line) { continue; }
+                        match a.hit(i, ball, incoming, breaker(incoming), roof_line) {
+                            Knock::Nothing => continue,
+                            Knock::Held => {}
+                            Knock::Broke(spare) => leave_broken_rock(ball, from, incoming, spare, &t),
+                        }
                     }
                 }
                 ball.last_hitter = Some(bp.by);
@@ -2215,7 +2242,7 @@ impl FieldSim {
         }
         for (i, bp) in self.extras.bumpers.iter().enumerate() {
             if self.rock_hp(i) == 0 { continue; }
-            let incoming = ball.vel.length();
+            let (from, incoming) = (ball.pos, ball.vel);
             if bumper_reflect(
                 ball,
                 bp.pos_at(self.time),
@@ -2224,10 +2251,14 @@ impl FieldSim {
                 &t,
             ) {
                 if let Some(state) = &mut self.asteroids {
-                    if !state.hit(i, ball, incoming, roof_line) { continue; }
+                    match state.hit(i, ball, incoming, breaker(incoming), roof_line) {
+                        Knock::Nothing => continue,
+                        Knock::Held => {}
+                        Knock::Broke(spare) => leave_broken_rock(ball, from, incoming, spare, &t),
+                    }
                 }
                 if let Some(a) = &mut self.arcade {
-                    a.impacts.push((ball.id, i as u8, incoming));
+                    a.impacts.push((ball.id, i as u8, incoming.length()));
                 }
                 ev.push(FieldEvent::StaticBumperHit { id: ball.id, bumper: i.min(255) as u8 });
             }
@@ -2432,203 +2463,86 @@ mod tests {
         crate::ShardExit {
             epoch: 0, from: 1, to: 0, lane: (0,1), x,
             source: crate::RockSource::Ghost(2), placement: 1, index: 0,
-            velocity: Vec2::Y * speed, power: if speed > 4.0 { 5 } else { 1 }, secondary: false,
+            velocity: Vec2::Y * speed, power: if speed > 2.0 { 5 } else { 1 }, secondary: false,
         }
     }
 
+    /// The same controller in two fields, one with fragments coming down on its band.
     #[test]
-    fn shard_match_bot_cue_timing_and_rearm() {
+    fn a_bot_plays_the_same_whatever_fragments_fly_at_it() {
         use crate::{BotController, BotTuning};
         for hz in [30,60] {
             let dt = 1.0 / hz as f32;
             for skill in [0.0,0.25,0.5,0.75,1.0,1.25] {
-                let tuning = BotTuning::at_skill(skill);
-                let reaction = tuning.reaction_base + tuning.reaction_per_speed * 0.9;
-                for (speed,x,pair) in [(8.8,0.5,false),(3.2,0.5,false),(8.8,0.5,true),(8.8,0.05,false)] {
+                for (speed,x) in [(2.4,0.5),(0.8,0.5),(0.315,0.5),(0.315,0.05)] {
                     let mut s = FieldSim::new(FieldLayout::new(Mode::Party,vec![1]),Tunables::default(),0);
                     s.enable_match_asteroids();
-                    let mut bot = BotController::with_tuning(tuning,41);
-                    let mut old = bot.clone();
-                    let mut control = s.clone();
-                    for sim in [&mut s,&mut control] {
-                        assert!(sim.warn_shard(bot_arrow(speed,x),1));
-                        if pair {
-                            assert!(sim.warn_shard(crate::ShardExit { index: 1, ..bot_arrow(speed,x) },2));
+                    s.spawn_ball_at(5,Vec2::new(0.3,1.9),Vec2::new(0.2,-0.9),None);
+                    let mut calm = s.clone();
+                    let mut bot = BotController::with_tuning(BotTuning::at_skill(skill),41);
+                    let mut control = bot.clone();
+                    for _ in 0..hz {
+                        for (sim,bot) in [(&mut s,&mut bot),(&mut calm,&mut control)] {
+                            let hands = bot.update(sim,dt);
+                            sim.set_touches(&hands);
+                            sim.step(dt);
                         }
                     }
-                    let (mut lifts,mut snaps,mut old_snaps) = (0,0,0);
-                    let mut first = None;
-                    let mut rearmed = None;
-                    for tick in 0..3*hz {
-                        let hands = bot.match_touches(&s,dt);
-                        let before = old.update(&control,dt);
-                        if hands.is_none() {
-                            assert!(s.shard_warnings().next().is_some());
-                            assert!(matches!(s.band_state(),BandState::Slack | BandState::Taut));
-                            lifts += 1;
-                            first = Some(tick);
-                        }
-                        let hands = hands.as_ref().map_or(&[][..], |p| &p[..]);
-                        if lifts == 0 { assert_eq!(hands,&before[..]); }
-                        s.set_touches(hands);
-                        control.set_touches(&before);
-                        let count = |events: Vec<FieldEvent>| events.iter().filter(|e| matches!(e,
-                            FieldEvent::BandSnapped { reason: SnapReason::Fragment, .. })).count();
-                        snaps += count(s.step(dt));
-                        old_snaps += count(control.step(dt));
-                        if first.is_some() && rearmed.is_none() && matches!(s.band_state(),BandState::Slack | BandState::Taut) {
-                            rearmed = Some(tick+1);
-                        }
+                    // One from the other field, and one of a rock of its own close above the band.
+                    assert!(s.warn_shard(bot_arrow(speed,x),1));
+                    let v = s.band_view();
+                    s.asteroids_mut().inject((v.a+v.b)*0.5+Vec2::Y*0.1,-Vec2::Y*speed,false);
+                    let mut pops = 0;
+                    for _ in 0..8*hz {
+                        let hands = bot.update(&s,dt);
+                        assert_eq!(hands,control.update(&calm,dt),"{hz} {skill} {speed}");
+                        s.set_touches(&hands);
+                        calm.set_touches(&hands);
+                        assert_eq!(s.step(dt),calm.step(dt));
+                        assert_eq!(s.band_view(),calm.band_view());
+                        assert!(!matches!(s.band_state(),BandState::Cooldown | BandState::Snapped));
+                        pops += s.shard_pops().iter().filter(|p| p.1 < dt - 1e-4).count();
                     }
-                    let centre = x == 0.5;
-                    let dodge = centre && skill >= 0.5;
-                    assert_eq!(old_snaps,usize::from(centre));
-                    assert_eq!(lifts,usize::from(dodge));
-                    assert_eq!(snaps,usize::from(centre && (!dodge || speed < 4.0)));
-                    if let Some(i) = first {
-                        let since_visible = (i-1) as f32 * dt;
-                        assert!(since_visible >= reaction && since_visible < 0.66);
-                        let down = (rearmed.unwrap()-i) as f32 * dt;
-                        assert!(down >= 0.499 && down <= 0.501 + dt);
-                    }
-                    assert!(!s.shard_hazard());
-                    assert_eq!(serde_json::to_vec(&old).unwrap(),serde_json::to_vec(&bot).unwrap());
-                    eprintln!("scripted hz={hz} skill={skill} speed={speed} x={x} pair={pair} lift_frame={first:?} rearm={rearmed:?} snaps={old_snaps}->{snaps}");
+                    assert_eq!(serde_json::to_vec(&bot).unwrap(),serde_json::to_vec(&control).unwrap());
+                    assert!(!s.shards_live());
+                    assert!(pops >= 1 && pops <= 2,"{hz} {skill} {speed} {x}: {pops}");
                 }
             }
         }
     }
 
+    /// The band sweeps up into a fragment, or a fragment rises into a still band, or just
+    /// past the end of it: each meets it on the very tick their paths cross.
     #[test]
-    fn shard_match_bot_preserves_collection_and_blind_play() {
-        use crate::{BotController,Difficulty};
+    fn a_fragment_is_spent_on_the_tick_it_meets_a_moving_band() {
         for hz in [30,60] {
-            let dt = 1.0 / hz as f32;
-            for case in ["free","holding","pinch","blind","plain"] {
+            for (from,past,hit) in [(0.35,false,Some(6)),(0.5,false,Some(1)),(0.5,true,None)] {
                 let mut s = FieldSim::new(FieldLayout::new(Mode::Party,vec![1]),Tunables::default(),0);
                 s.enable_match_asteroids();
-                let mut old = BotController::new(Difficulty::Normal,88);
-                let gap = if matches!(case,"holding"|"pinch") { 0.1 } else { 0.3 };
-                s.set_touches(&[Vec2::new(0.5-gap,0.3),Vec2::new(0.5+gap,0.3)]);
-                if !matches!(case,"blind"|"plain") { assert!(s.warn_shard(bot_arrow(8.8,0.5),1)); }
-                for _ in 0..(hz*3/5) { s.step(dt); }
-                match case {
-                    "holding" => {
-                        let mid = s.band_view().points[BAND_SAMPLES/2];
-                        s.spawn_ball_at(5,mid,-Vec2::Y,None);
-                        s.balls[0].caught = Some(Caught { s: 0.5, ease_t: 1.0, held_time: 0.1, sag_target: 0.08 });
-                        assert_eq!(s.band_state(),BandState::Holding);
-                    }
-                    "pinch" => assert_eq!(s.band_state(),BandState::Overcharged),
-                    "blind" => chip(&mut s,3.2,false),
-                    _ => s.spawn_ball_at(5,Vec2::new(0.5,1.1),-Vec2::Y,None),
+                let hands = |y: f32| [Vec2::new(0.2,y-0.05),Vec2::new(0.8,y-0.05)];
+                s.set_touches(&hands(from));
+                for _ in 0..hz { s.step(1.0 / hz as f32); }
+                let v = s.band_view();
+                assert!((v.a.y-from).abs() < 1e-5);
+                // One thousandth beyond the .009 contact radius at the end of the band.
+                let start = if past { v.b + Vec2::X*0.010 } else { (v.a+v.b)*0.5 } - Vec2::Y*0.016;
+                s.asteroids_mut().inject(start,Vec2::Y*3.2,false);
+                s.set_touches(&hands(0.5));
+                let n = 120 / hz;
+                let (mut contact,mut gone) = (None,None);
+                for tick in 1..=60 {
+                    let k = (tick-1) % n + 1;
+                    let events = s.arcade_step(k==1,k as f32 / n as f32);
+                    assert!(events.is_empty(),"{events:?}");
+                    if contact.is_none() && !s.shard_pops().is_empty() { contact = Some(tick); }
+                    if gone.is_none() && !s.shards_live() { gone = Some(tick); }
                 }
-                if case == "blind" {
-                    // Preserve the manual handover exactly. The band moves
-                    // 0.35 -> 0.50 before this shard can catch it.
-                    blind_trace(s, old, hz, "moving", Some(6));
-                    continue;
-                }
-                let mut new = old.clone();
-                let before = old.update(&s,dt);
-                assert_eq!(new.match_touches(&s,dt),Some(before),"{case}");
-                assert_eq!(serde_json::to_vec(&old).unwrap(),serde_json::to_vec(&new).unwrap());
-                s.set_touches(&before);
-                let events = s.step(dt);
-                assert!(!events.iter().any(|e| matches!(e,FieldEvent::Dropped{..})));
+                assert_eq!(contact,hit,"{hz} {from} {past}");
+                // Past the band it flies on to the top edge.
+                assert_eq!(gone,Some(hit.unwrap_or(57)),"{hz} {from} {past}");
+                assert!(matches!(s.band_state(),BandState::Taut));
             }
         }
-    }
-
-    #[test]
-    fn shard_match_bot_stationary_blind_hit_and_tip_miss() {
-        use crate::{BotController,Difficulty};
-        for hz in [30,60] {
-            let mut s = FieldSim::new(FieldLayout::new(Mode::Party,vec![1]),Tunables::default(),0);
-            s.enable_match_asteroids();
-            let mut old = BotController::new(Difficulty::Normal,88);
-            let dt = 1.0 / hz as f32;
-            // Establish the actual neutral band before injecting either chip.
-            for _ in 0..(hz*3/5) {
-                let hands = old.update(&s,dt);
-                s.set_touches(&hands);
-                s.step(dt);
-            }
-            let mut miss = s.clone();
-            let tip = miss.band_view().b;
-            // One thousandth beyond the .009 contact radius. The fragment
-            // crosses the tip's height and stays live until its .34 s expiry.
-            miss.asteroids.as_mut().unwrap().inject(tip + Vec2::new(0.010,-0.016),Vec2::Y*3.2,false);
-            chip(&mut s,3.2,false);
-            blind_trace(s,old.clone(),hz,"stationary",Some(1));
-            blind_trace(miss,old,hz,"outside_tip",None);
-        }
-    }
-
-    fn blind_trace(mut s: FieldSim, mut old: crate::BotController, hz: i32, label: &str, hit: Option<i32>) {
-        let mut candidate = s.clone();
-        let mut new = old.clone();
-        let dt = 1.0 / hz as f32;
-        let n = 120 / hz;
-        let mut contacts = Vec::new();
-        let mut disappeared = None;
-        let initial = s.chip_views().next().unwrap().pos;
-        let initial_y = if label == "moving" { 0.35 } else { 0.50 };
-        assert!((initial.y - (initial_y-0.016)).abs() < 1e-5);
-        for frame in 0..(hz/2) {
-            let hands = old.update(&s,dt);
-            let pair = new.match_touches(&candidate,dt).expect("no warning, no dodge");
-            assert_eq!(hands,pair);
-            assert_eq!(serde_json::to_vec(&old).unwrap(),serde_json::to_vec(&new).unwrap());
-            s.set_touches(&hands);
-            candidate.set_touches(&pair);
-
-            // Replay each input frame on clones through the same substep
-            // path with its original interpolation fractions. Calling step(h)
-            // repeatedly instead would move the band fully on tick one.
-            let mut a = s.clone();
-            let mut b = candidate.clone();
-            let mut trace = Vec::new();
-            for k in 1..=n {
-                let tick = frame*n+k;
-                let fraction = k as f32 / n as f32;
-                let incoming = a.chip_views().next().map(|c| c.pos);
-                let events = a.arcade_step(k==1,fraction);
-                assert_eq!(events,b.arcade_step(k==1,fraction));
-                assert_eq!(a.snapshot(),b.snapshot());
-                assert_eq!(serde_json::to_vec(&a.rng).unwrap(),serde_json::to_vec(&b.rng).unwrap());
-                assert!(a.shard_warnings().next().is_none() && b.shard_warnings().next().is_none());
-                assert!(!matches!(a.band_state(),BandState::Cooldown));
-                assert!(a.shard_pops().is_empty() && b.shard_pops().is_empty());
-                let after = a.chip_views().next().map(|c| c.pos);
-                assert_eq!(after,b.chip_views().next().map(|c| c.pos));
-                if let Some(p) = incoming {
-                    let centre_y = (a.band.a.y + a.band.b.y)*0.5;
-                    let want = initial_y + (0.50-initial_y) * (tick.min(n) as f32/n as f32);
-                    assert!((centre_y - want).abs() < 1e-5);
-                    assert!((p.y - (initial.y + (tick-1) as f32*3.2/120.0)).abs() < 1e-5);
-                    eprintln!("blind {label} hz={hz} tick={tick} band_y={centre_y} before={p:?} after={after:?} events={events:?}");
-                    if after.is_none() { disappeared = Some(tick); }
-                }
-                for event in &events {
-                    if let FieldEvent::BandSnapped { reason, .. } = event {
-                        assert_eq!(*reason,SnapReason::Fragment);
-                        contacts.push(tick);
-                    }
-                }
-                trace.extend(events);
-            }
-            let actual = s.step(dt);
-            assert_eq!(actual,candidate.step(dt));
-            assert_eq!(actual,trace);
-            assert_eq!(s.snapshot(),a.snapshot());
-            assert_eq!(candidate.snapshot(),b.snapshot());
-            assert_eq!(s.snapshot(),candidate.snapshot());
-            assert!(!actual.iter().any(|e| matches!(e,FieldEvent::Dropped{..})));
-        }
-        assert_eq!(contacts,hit.into_iter().collect::<Vec<_>>());
-        assert_eq!(disappeared,Some(hit.unwrap_or(41)));
-        assert!(!s.shard_hazard() && !candidate.shard_hazard());
     }
 
     fn shard_field(steps: usize) -> FieldSim {
@@ -2652,13 +2566,13 @@ mod tests {
         for child in [false,true] {
             let mut sender = FieldSim::new(FieldLayout::new(Mode::Party,vec![2]),Tunables::default(),0);
             sender.enable_match_asteroids();
-            sender.asteroids.as_mut().unwrap().inject(Vec2::new(0.48,1.99),Vec2::Y*3.2,child);
+            sender.asteroids.as_mut().unwrap().inject(Vec2::new(0.48,1.99),Vec2::Y*2.2,child);
             sender.step(h);
             let exits = sender.take_shard_exits(false);
             assert_eq!(exits.len(),1);
             let e = exits[0];
             assert_eq!((e.from,e.to,e.secondary),(0,2,child));
-            assert!(!sender.shard_hazard());
+            assert!(!sender.shards_live());
             assert!(sender.take_shard_exits(false).is_empty());
             for pinch in [false,true] {
                 let mut s = FieldSim::new(FieldLayout::new(Mode::Party,vec![0]),Tunables::default(),2);
@@ -2669,7 +2583,6 @@ mod tests {
                 let (p,d,progress) = s.shard_warnings().next().unwrap();
                 assert!((p.x-0.52).abs() < 0.00001 && d.y < -0.99);
                 assert_eq!(progress,0.0);
-                let mut snaps = 0;
                 let mut popped = false;
                 let mut launched = false;
                 for tick in 0..180 {
@@ -2679,13 +2592,99 @@ mod tests {
                     if tick < 78 { assert_eq!(s.chip_views().count(),0); }
                     launched |= s.chip_views().next().is_some();
                     popped |= !s.shard_pops().is_empty();
-                    snaps += ev.iter().filter(|e| matches!(e,FieldEvent::BandSnapped { .. })).count();
+                    assert!(!ev.iter().any(|e| matches!(e,FieldEvent::BandSnapped { .. })));
                     assert!(s.take_shard_exits(false).is_empty());
                 }
-                assert!(launched && !s.shard_hazard());
-                assert_eq!((snaps,popped),if pinch {(0,true)} else {(1,false)});
+                assert!(launched && popped && !s.shards_live());
+                assert_eq!(s.band_state(),if pinch { BandState::Overcharged } else { BandState::Taut });
                 assert_eq!(s.splits_minted(),0);
             }
+        }
+    }
+
+    #[test]
+    fn a_slow_chunk_crosses_both_fields_or_burns_out_on_its_own() {
+        let h = 1.0/120.0;
+        let fields = || [0,2].map(|i| {
+            let mut s = FieldSim::new(FieldLayout::new(Mode::Party,vec![2-i]),Tunables::default(),i);
+            s.enable_match_asteroids();
+            s
+        });
+        // All the way up from just over the floor, in just under the longest flight.
+        let [mut sender, mut s] = fields();
+        sender.asteroids_mut().inject(Vec2::new(0.48,0.01),Vec2::Y*0.58,false);
+        let mut ticks = 0;
+        let e = loop {
+            sender.step(h);
+            ticks += 1;
+            if let Some(&e) = sender.take_shard_exits(false).first() { break e; }
+            sender.validate_checkpoint().unwrap();
+            assert!(sender.shards_live() && ticks < 420, "lost after {ticks}");
+        };
+        assert!((ticks as f32*h - 1.99/0.58).abs() < 0.02);
+        assert!(!sender.shards_live());
+        // It falls at its own pace, warned of in full, all the way to the floor.
+        assert!(s.warn_shard(e,1));
+        s.step(0.0);
+        let mut lowest = 2.0f32;
+        let mut ticks = 0;
+        while s.shards_live() {
+            s.step(h);
+            s.validate_checkpoint().unwrap();
+            ticks += 1;
+            assert!(ticks < 600);
+            if let Some(c) = s.chip_views().next() {
+                assert!((c.velocity + Vec2::Y*0.58).length() < 1e-5 && (c.pos.x-0.52).abs() < 1e-5);
+                assert_eq!((c.heading,c.placement,c.index),(None,e.placement,e.index));
+                lowest = lowest.min(c.pos.y);
+            }
+        }
+        assert!(lowest < 0.01);
+        assert!((ticks as f32*h - 0.65 - 2.0/0.58).abs() < 0.04, "{ticks}");
+        assert!(s.take_shard_exits(false).is_empty());
+
+        // Slower still, the same flight burns out short of the edge.
+        let [mut sender, _] = fields();
+        sender.asteroids_mut().inject(Vec2::new(0.48,0.01),Vec2::Y*0.5,false);
+        for _ in 0..421 { sender.step(h); }
+        assert!(!sender.shards_live() && sender.take_shard_exits(false).is_empty());
+    }
+
+    #[test]
+    fn a_field_full_of_real_chunks_restores_at_every_step() {
+        // The slowest break there is and the fastest, each chunk free to hit a second
+        // weakened rock, with one slow chunk slanting in from the other field.
+        for (tenths,speed) in [(5u8,1.25),(5,1.7),(10,4.8)] {
+            let mut broke = false;
+            for seed in 0..12 {
+                let mut s = FieldSim::new(FieldLayout { seed, ..FieldLayout::new(Mode::Party,vec![1]) },Tunables::default(),0);
+                s.enable_match_asteroids();
+                s.set_handicap(tenths);
+                let at = Vec2::new(0.5,0.8);
+                for (k,pos) in [at,at+Vec2::new(0.0,0.4),at+Vec2::new(-0.3,0.3),at+Vec2::new(0.3,0.3)].into_iter().enumerate() {
+                    assert!(s.place_ordered(seed,1+k as u32,2+k as u8,pos));
+                    s.asteroids_mut().weaken(k);
+                }
+                s.warn_shard(crate::ShardExit { epoch: seed, placement: 90, velocity: Vec2::new(1.0,1.0).normalize()*0.315,
+                    ..bot_arrow(1.0,0.5) },1);
+                s.spawn_ball_at(7,at-Vec2::Y*0.0845,Vec2::Y*speed,None);
+                let (mut received,mut oldest) = (false,0.0f32);
+                for tick in 0..1200 {
+                    s.step(1.0/120.0);
+                    if tick == 0 { s.remove_ball(7); assert_eq!(s.chip_views().count(),5); }
+                    s.take_shard_exits(false);
+                    assert_eq!(s.validate_checkpoint(),Ok(()),"seed {seed} tick {tick}");
+                    for c in s.chip_views() {
+                        broke |= c.placement != 1 && c.heading.is_some();
+                        received |= c.heading.is_none();
+                        if c.heading.is_some() { oldest = oldest.max(c.age); }
+                    }
+                }
+                assert!(received && !s.shards_live());
+                assert!(oldest < crate::SHARD_MAX_FLIGHT);
+            }
+            // A chunk of the gentlest break only has the power to finish a rock exactly.
+            assert_eq!(broke,speed > 1.25);
         }
     }
 
@@ -2696,11 +2695,11 @@ mod tests {
             let mut s = FieldSim::new(FieldLayout::new(Mode::Party,vec![2,3]),Tunables::default(),0);
             if routing { s.enable_match_asteroids(); } else { s.enable_local_asteroids(5); }
             let a = s.asteroids.as_mut().unwrap();
-            let velocity = Vec2::new(1.0,1.0).normalize()*3.2;
+            let velocity = Vec2::new(1.0,1.0).normalize()*2.2;
             a.inject(Vec2::new(0.49,1.997),velocity,false);
             a.inject(Vec2::new(0.999,1.99),velocity,true);
             s.step(h);
-            assert!(!s.shard_hazard());
+            assert!(!s.shards_live());
             let exits = s.take_shard_exits(false);
             if routing {
                 assert_eq!(exits.len(),1);
@@ -2727,7 +2726,7 @@ mod tests {
             s.remove_ball(7);
             assert_eq!(s.ghost_hp(3),1);
             let e = crate::ShardExit { epoch:0, from:0, to:1, source:crate::RockSource::Ghost(2),
-                lane:(0,1), x:0.5, velocity:Vec2::Y*4.6, power:3, secondary:terminal, placement:1, index:0 };
+                lane:(0,1), x:0.5, velocity:Vec2::Y*2.2, power:3, secondary:terminal, placement:1, index:0 };
             assert!(s.warn_shard(e,1));
             for _ in 0..120 {
                 let ev = s.step(1.0/120.0);
@@ -2739,71 +2738,268 @@ mod tests {
         }
     }
 
+    /// The band, the ball it holds and its charge, with fragments hitting it and without.
     #[test]
-    fn shard_charge_threshold_both_directions_and_generations() {
+    fn any_fragment_hitting_any_band_leaves_it_and_its_ball_and_charge_alone() {
         let h = 1.0/120.0;
-        for child in [true,false] {
-            for speed in [-8.8, -0.001, 0.001, 8.8] {
-                for ticks in [46,47,48] {
-                    let mut s = shard_field(ticks);
-                    chip(&mut s, speed, child);
-                    let events = s.step(h);
-                    assert!(!s.shard_hazard());
-                    assert_eq!(s.splits_minted(), 0);
-                    assert!(s.balls().is_empty());
-                    let snaps = events.iter().filter(|e| matches!(e, FieldEvent::BandSnapped { .. })).count();
-                    assert_eq!((snaps, s.shard_pops().len()), if ticks == 46 { (1,0) } else { (0,1) });
-                    for _ in 0..10 { assert!(!s.step(h).iter().any(|e| matches!(e, FieldEvent::BandSnapped { .. }))); }
+        for case in ["slack","taut","holding","pinched","charging","charged","full"] {
+            let half = match case { "slack" => 0.145, "taut" | "full" => 0.3, "holding" => 0.145, _ => 0.1 };
+            let steps = match case { "pinched" => 1, "charging" => 46, "charged" => 60, _ => 10 };
+            let mut base = FieldSim::new(FieldLayout::new(Mode::Duel, vec![1]), Tunables::default(), 0);
+            base.enable_local_asteroids(73);
+            base.set_touches(&[Vec2::new(0.5-half,0.25),Vec2::new(0.5+half,0.25)]);
+            for _ in 0..steps { base.step(h); }
+            if case == "holding" {
+                let mid = base.band_view().points[BAND_SAMPLES/2];
+                base.spawn_ball_at(5, mid, -Vec2::Y, None);
+                base.balls[0].caught = Some(Caught { s: 0.5, ease_t: 1.0, held_time: 0.1, sag_target: 0.08 });
+            }
+            assert_eq!(base.band_state(), match case {
+                "slack" | "pinched" | "charging" => BandState::Slack, "holding" => BandState::Holding,
+                "charged" => BandState::Overcharged, _ => BandState::Taut,
+            }, "{case}");
+            for speed in [-4.08, -0.315, 0.315, 4.08] {
+                // One fragment, three at once, and a shower that lasts.
+                for count in [1,3,20] {
+                    let mut s = base.clone();
+                    let mut control = base.clone();
+                    let mut pops = 0;
+                    for tick in 0..40 {
+                        for n in 0..3 {
+                            if 3*tick + n < count { chip(&mut s, speed, n == 1); }
+                        }
+                        assert_eq!(s.step(h), control.step(h), "{case} {speed} {count}");
+                        assert_eq!(s.band_view(), control.band_view(), "{case} {speed} {count}");
+                        assert_eq!(s.balls(), control.balls());
+                        pops += s.shard_pops().iter().filter(|p| p.1 == 0.0).count();
+                    }
+                    assert_eq!(pops, count, "{case} {speed}: each is spent, with its own puff");
+                    assert!(!s.shards_live());
+                    assert_eq!(s.snapshot(), control.snapshot());
+                    assert_eq!(s.rng.gen::<u64>(), control.rng.gen::<u64>());
                 }
             }
         }
     }
 
     #[test]
-    fn shard_pair_and_ball_preserve_normal_split_rng_and_charge() {
+    fn fragments_pass_where_a_lifted_or_broken_band_was() {
+        let h = 1.0/120.0;
+        for broken in [false,true] {
+            let mut s = shard_field(1);
+            if broken {
+                s.set_touches(&[Vec2::new(0.01,0.25),Vec2::new(0.99,0.25)]);
+                while s.band_state() != BandState::Snapped { s.step(h); }
+            } else {
+                s.set_touches(&[]);
+                s.step(h);
+                assert_eq!(s.band_state(), BandState::Cooldown);
+            }
+            let v = s.band_view();
+            s.asteroids_mut().inject((v.a+v.b)*0.5+Vec2::Y*0.05,-Vec2::Y*2.0,false);
+            for _ in 0..10 { s.step(h); }
+            let c = s.chip_views().next().unwrap();
+            assert!(c.pos.y < v.a.y - 0.05 && s.shard_pops().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_ball_splits_on_a_charged_band_as_fragments_hit_it() {
         let mut s = shard_field(60);
         let mid = s.band_view().points[BAND_SAMPLES/2];
         s.spawn_ball_at(12, mid + Vec2::Y * 0.039, -Vec2::Y, None);
         let mut control = s.clone();
-        chip(&mut s, 6.0, false);
-        chip(&mut s, -6.0, true);
+        chip(&mut s, 4.0, false);
+        chip(&mut s, -4.0, true);
         for field in [&mut s, &mut control] { field.step(1.0/120.0); }
         assert_eq!(s.shard_pops().len(), 2);
         assert_eq!(s.splits_minted(), 1);
         assert_eq!(s.snapshot(), control.snapshot());
         assert_eq!(s.rng.gen::<u64>(), control.rng.gen::<u64>());
         assert_eq!(s.band_state(), BandState::Overcharged);
-        s.set_touches(&[Vec2::new(0.2,0.25),Vec2::new(0.8,0.25)]);
-        chip(&mut s, 0.0, false);
-        chip(&mut s, 0.0, true);
-        let ev = s.step(1.0/120.0);
-        assert_eq!(ev.iter().filter(|e| matches!(e, FieldEvent::BandSnapped { .. })).count(), 1);
-        assert_eq!(s.chip_views().count(), 1);
+    }
+
+    /// One rock at (0.5, 1.2), a ghost's or a level's, with `hp` left.
+    fn one_rock(ghost: bool, hp: u8, radius: f32) -> FieldSim {
+        let mut s = FieldSim::new(FieldLayout::new(Mode::Duel, vec![1]), Tunables::default(), 0);
+        s.enable_local_asteroids(3);
+        let at = Vec2::new(0.5, 1.2);
+        if ghost {
+            assert!(s.place_bumper(2, at));
+        } else {
+            s.set_extras(FieldExtras { no_schedule: true, bumpers: vec![crate::StaticBumper::still(at, radius)], ..Default::default() });
+        }
+        for _ in hp..5 {
+            // One point each, and no ball left behind.
+            s.spawn_ball_at(90, at - Vec2::Y * (radius + 0.0349), Vec2::Y * 0.9, None);
+            s.step(1.0/120.0);
+            s.remove_ball(90);
+            s.step(1.0/120.0);
+        }
+        assert_eq!(if ghost { s.ghost_hp(2) } else { s.rock_hp(0) }, hp);
+        s
     }
 
     #[test]
-    fn shard_held_drop_and_lift_have_distinct_cooldowns() {
+    fn a_ball_rebounds_from_a_rock_it_only_just_breaks_and_goes_through_with_more() {
         let h = 1.0/120.0;
-        let mut s = shard_field(1);
-        let mid = s.band_view().points[BAND_SAMPLES/2];
-        s.spawn_ball_at(5, mid, -Vec2::Y, None);
-        s.balls[0].caught = Some(Caught { s: 0.5, ease_t: 1.0, held_time: 0.1, sag_target: 0.08 });
-        chip(&mut s, 0.0, true);
-        let mut lifted = s.clone();
-        lifted.set_touches(&[]);
-        lifted.step(h);
-        assert_eq!(lifted.band_state(), BandState::Cooldown);
-        assert!(lifted.shard_hazard());
-        lifted.set_touches(&[Vec2::new(0.3,0.25), Vec2::new(0.7,0.25)]);
-        let events = s.step(h);
-        assert!(events.iter().any(|e| matches!(e, FieldEvent::BandSnapped { reason: SnapReason::Fragment, ball: Some(5) })));
-        assert!(s.ball(5).is_some_and(|b| !b.is_held() && b.vel.y < 0.0));
-        assert!(!s.shard_hazard());
-        for _ in 0..62 { lifted.step(h); s.step(h); }
-        assert!(lifted.band.active);
-        assert_eq!(s.band_state(), BandState::Snapped);
-        for _ in 0..61 { s.step(h); }
-        assert!(s.band.active);
+        let at = Vec2::new(0.5, 1.2);
+        let mut seen = std::collections::BTreeSet::new();
+        for ghost in [false, true] {
+            for hp in 1..=5u8 {
+                for s in [0.8, 0.85, 1.0, 1.25, 1.3, 1.7, 2.2, 2.6, 3.0, 3.2, 3.6, 4.0, 4.4, 4.8, 6.0] {
+                    // Head on, and grazing it at up to about 70 degrees.
+                    for across in [0.0, 0.04, -0.06, 0.079] {
+                        for way in [Vec2::Y, Vec2::new(0.6, -0.8)] {
+                            let base = one_rock(ghost, hp, 0.05);
+                            let v = way * s;
+                            let from = at + Vec2::new(way.y, -way.x) * across - way * ((0.085f32.powi(2) - across * across).sqrt() - 0.001);
+                            let (mut sim, mut plain) = (base.clone(), base.clone());
+                            plain.asteroids = None;
+                            for f in [&mut sim, &mut plain] { f.spawn_ball_at(7, from - v * h, v, None); }
+                            let (events, as_ever) = (sim.step(h), plain.step(h));
+                            let (b, bounced) = (sim.ball(7).unwrap(), plain.ball(7).unwrap());
+                            let hits = |ev: &[FieldEvent]| ev.iter().filter(|e| matches!(e, FieldEvent::StaticBumperHit { id: 7, .. } | FieldEvent::BumperHit { id: 7, .. })).count();
+                            assert_eq!((hits(&events), hits(&as_ever)), (1, 1), "{hp} {s} {across}");
+                            let points = crate::arcade::wall_points(s) as u8;
+                            let left = if ghost { if sim.bumpers().is_empty() { 0 } else { sim.ghost_hp(2) } } else { sim.rock_hp(0) };
+                            assert_eq!(left, hp.saturating_sub(points));
+                            if left > 0 {
+                                assert_eq!((b.vel, b.pos), (bounced.vel, bounced.pos), "one that holds is as it always was");
+                                continue;
+                            }
+                            let spare = points - hp;
+                            let speed = b.vel.length();
+                            assert!(speed <= s + 1e-5 && speed >= s.min(0.9) - 1e-5, "never stopped, never sped up: {speed} from {s}");
+                            let share = [0.4, 0.2, 0.0, 0.2, 0.4, 0.6, 0.8, 0.9, 0.9, 0.9][spare as usize];
+                            assert!((speed - (share * s).max(s.min(0.9))).abs() < 1e-4, "{hp} {s}: {speed}");
+                            if spare <= 2 {
+                                assert!(b.vel.normalize().distance(bounced.vel.normalize()) < 1e-4);
+                                assert_eq!(b.pos, bounced.pos);
+                            } else {
+                                assert!(b.vel.normalize().distance(way) < 1e-4, "straight on");
+                                assert!(b.pos.distance(from) < 1e-5, "and not pushed aside");
+                                // Nothing is left in its way.
+                                for _ in 0..8 { assert!(hits(&sim.step(h)) == 0); }
+                                let b = sim.ball(7).unwrap();
+                                assert!(b.pos.distance(from + way * speed * 8.0 * h) < 1e-4);
+                            }
+                            seen.insert(spare);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), (0..=9).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_power_ball_that_loses_its_speed_to_a_rock_is_no_longer_one() {
+        for (s, hp, power) in [(4.8, 5, true), (3.2, 1, true), (3.2, 4, false), (2.2, 1, false)] {
+            let mut sim = one_rock(false, hp, 0.05);
+            sim.spawn_ball_at(7, Vec2::new(0.5, 1.2 - 0.084 - s / 120.0), Vec2::Y * s, None);
+            sim.balls[0].power = true;
+            sim.step(1.0/120.0);
+            assert_eq!((sim.rock_hp(0), sim.ball(7).unwrap().power), (0, power), "{s} {hp}");
+        }
+    }
+
+    /// Rocks touching each other along the way: some meet the ball in the same step, some one
+    /// after another. Restored from a checkpoint at any point, it goes on just the same.
+    #[test]
+    fn a_ball_going_through_a_chain_hits_each_rock_once_with_the_speed_it_has_left() {
+        let h = 1.0/120.0;
+        for (gap, aside) in [(0.1, 0.0), (0.03, 0.0), (0.02, 0.03)] {
+            let spots: Vec<_> = (0..4).map(|k| Vec2::new(0.5 + aside * (k % 2) as f32, 1.0 + gap * k as f32)).collect();
+            let mut s = FieldSim::new(FieldLayout::new(Mode::Duel, vec![1]), Tunables::default(), 0);
+            s.enable_local_asteroids(3);
+            s.set_extras(FieldExtras { no_schedule: true, bumpers: spots.iter().map(|&p| crate::StaticBumper::still(p, 0.05)).collect(), ..Default::default() });
+            for i in 0..4 { s.asteroids_mut().weaken(i); }
+            s.spawn_ball_at(7, Vec2::new(0.5, 0.88), Vec2::Y * 4.8, None);
+            let (mut speed, mut met) = (4.8f32, vec![]);
+            for tick in 0..60 {
+                let bytes = serde_json::to_vec(&s).unwrap();
+                let mut restored: FieldSim = serde_json::from_slice(&bytes).unwrap();
+                let events = s.step(h);
+                assert_eq!(events, restored.step(h), "{tick}");
+                assert_eq!(s.balls(), restored.balls(), "{tick}");
+                // Its own chips would reach some of them first.
+                s.asteroids_mut().sweep();
+                for e in events {
+                    let FieldEvent::StaticBumperHit { id: 7, bumper } = e else { continue };
+                    met.push(bumper);
+                    let spare = crate::arcade::wall_points(speed) - 1;
+                    assert!(spare >= 3, "four weak rocks don't stop a full shot");
+                    speed *= ((spare as f32 - 2.0) / 5.0).min(0.9);
+                }
+                let Some(b) = s.ball(7) else { break };
+                assert!(b.vel.distance(Vec2::Y * speed) < 1e-4, "{gap} {tick}: {} not {speed}", b.vel);
+            }
+            assert_eq!(met, [0, 1, 2, 3], "{gap} {aside}");
+            assert!((0..4).all(|i| s.rock_hp(i) == 0));
+        }
+    }
+
+    #[test]
+    fn a_ball_goes_through_a_drifting_rock_on_its_own_line() {
+        let h = 1.0/120.0;
+        let orbit = crate::StaticBumper::orbiting(Vec2::new(0.5, 1.2), Vec2::new(0.25, 0.1), 2.0, 0.13, 0.05);
+        let mut s = FieldSim::new(FieldLayout::new(Mode::Duel, vec![1]), Tunables::default(), 0);
+        s.enable_local_asteroids(3);
+        s.set_extras(FieldExtras { no_schedule: true, bumpers: vec![orbit], ..Default::default() });
+        s.asteroids_mut().weaken(0);
+        for _ in 0..30 { s.step(h); }
+        let way = Vec2::new(0.28, 0.96);
+        let next = orbit.pos_at(s.time() + h as f64);
+        assert!(orbit.vel_at(s.time()).length() > 0.3);
+        s.spawn_ball_at(7, next - way * (0.08 + 3.2 * h), way * 3.2, None);
+        assert_eq!(s.step(h), vec![FieldEvent::StaticBumperHit { id: 7, bumper: 0 }]);
+        for _ in 0..20 { assert!(s.step(h).is_empty()); }
+        let b = s.ball(7).unwrap();
+        assert!(b.vel.distance(way * 3.2 * 0.6) < 1e-4, "{}", b.vel);
+        assert!(b.pos.distance(next - way * 0.08 + b.vel * 20.0 * h) < 1e-4);
+    }
+
+    /// A level's rock comes back while the ball that went through it is still around. It is a
+    /// new rock: one contact, as for any other ball, and no second for staying pressed to it.
+    #[test]
+    fn a_rock_that_returns_takes_one_fresh_hit_from_the_ball_that_went_through() {
+        let h = 1.0/120.0;
+        let mut s = one_rock(false, 1, 0.05);
+        s.spawn_ball_at(7, Vec2::new(0.5, 1.09), Vec2::Y * 3.2, None);
+        let mut hits = 0;
+        for tick in 0..30 {
+            hits += s.step(h).iter().filter(|e| matches!(e, FieldEvent::StaticBumperHit { .. })).count();
+            s.asteroids_mut().sweep();
+            if tick == 2 {
+                assert_eq!((hits, s.rock_hp(0)), (1, 0));
+                assert!(s.ball(7).unwrap().pos.distance(Vec2::new(0.5, 1.2)) < 0.085, "inside its space");
+                s.replenish_lesson_rocks();
+            }
+        }
+        assert!((1..=2).contains(&hits), "{hits}");
+        // Three points if it met the new rock, none if it was already on its way out.
+        assert_eq!(s.rock_hp(0), if hits == 2 { 2 } else { 5 });
+        assert!(s.ball(7).unwrap().vel.length() >= 0.9);
+    }
+
+    #[test]
+    fn a_rock_by_the_roof_lets_a_ball_through_to_it_and_back() {
+        let h = 1.0/120.0;
+        let mut s = FieldSim::new(FieldLayout::new(Mode::Duel, vec![]), Tunables::default(), 0);
+        s.enable_local_asteroids(3);
+        s.set_extras(FieldExtras { no_schedule: true, bumpers: [1.9, 1.6].map(|y| crate::StaticBumper::still(Vec2::new(0.5, y), 0.05)).to_vec(), ..Default::default() });
+        for i in 0..2 { s.asteroids_mut().weaken(i); }
+        s.spawn_ball_at(7, Vec2::new(0.5, 1.75), Vec2::Y * 4.8, None);
+        let mut met = vec![];
+        for _ in 0..30 {
+            for e in s.step(h) {
+                if let FieldEvent::StaticBumperHit { bumper, .. } = e { met.push(bumper); }
+            }
+        }
+        assert_eq!(met, [0, 1]);
+        let b = s.ball(7).unwrap();
+        assert!(b.vel.y < -3.5 && b.pos.y < 1.6, "{} {}", b.pos, b.vel);
     }
 
     /// The halves of a split are placed a full ball apart, inside the walls and

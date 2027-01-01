@@ -377,7 +377,7 @@ impl GameScreen {
             self.thumbs_field.clear();
             return;
         }
-        self.thumbs_field = ctx.thumbs.field_points(self.pm().me().sim().is_some_and(|s| s.shard_hazard())).into_iter().map(|p| vp.to_field(p)).collect();
+        self.thumbs_field = ctx.thumbs.points().into_iter().map(|p| vp.to_field(p)).collect();
         let t = self.thumbs_field.clone();
         self.pm_mut().set_touches(&t);
     }

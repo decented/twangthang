@@ -4734,9 +4734,9 @@ mod checkpoint_layout_pin {
     fn current_hex(bytes: &[u8]) -> String {
         let mut control = bytes.to_vec();
         let at = MAGIC.len() + 4;
-        assert_eq!(&control[at-4..at], &2u32.to_be_bytes());
+        assert_eq!(&control[at-4..at], &3u32.to_be_bytes());
         control[at-4..at].copy_from_slice(&1u32.to_be_bytes());
-        assert_eq!(control[at], 16);
+        assert_eq!(control[at], 17);
         control[at] = 15;
         hex(&control)
     }

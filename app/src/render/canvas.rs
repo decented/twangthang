@@ -42,9 +42,12 @@ pub enum Kind {
     TwoTone = 9,
     /// A dark, angular rock with a glowing rim: `a` centre, `radius`, `b` = (turn in
     /// radians, shape seed), `thick` how bright the rim is (1 = normal). `color` is the fire
-    /// on the left of it, `color_b` on the right.
+    /// on the left of it, `color_b` on the right. `soft` is no softness here, to keep the
+    /// instance as it is: 0 to 4 is how many hits crack a whole rock, and 5 + n + f is piece
+    /// n (0 to 4) of a broken one about its own pivot, `f` (0..1) of the way from just
+    /// broken to apart and cooled.
     Rock = 10,
-    /// Tumbling angular asteroid chip. `b` carries angle and facet variation.
+    /// Small plain asteroid chip, for a miniature field. `b` carries angle and facet variation.
     Chip = 11,
 }
 
@@ -238,7 +241,7 @@ impl Canvas {
         self.push(Kind::Chip, c, Vec2::new(angle, facet), radius, 0.0, 0.0, color, 0.0);
     }
 
-    /// A rock with a glowing rim (see [`Kind::Rock`]).
+    /// A rock with a glowing rim, cracked by `hits` of them (see [`Kind::Rock`]).
     #[allow(clippy::too_many_arguments)]
     pub fn rock(
         &mut self,
@@ -247,20 +250,38 @@ impl Canvas {
         turn: f32,
         seed: f32,
         heat: f32,
+        hits: u8,
         left: Rgba,
         right: Rgba,
     ) {
-        self.push(
-            Kind::Rock,
-            c,
-            Vec2::new(turn, seed),
-            r,
-            heat,
-            0.0,
-            left,
-            0.0,
-        );
-        if let Some(last) = self.items.last_mut() {
+        self.stone(c, r, turn, seed, heat, hits.min(4) as f32, left, right);
+    }
+
+    /// Piece `cell` (0 to 4) of the same rock, its pivot at `c`. `apart` in 0..=1 takes it
+    /// from just broken, when the five rebuild the cracked rock, to a cooled one in flight.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rock_piece(
+        &mut self,
+        c: Vec2,
+        r: f32,
+        turn: f32,
+        seed: f32,
+        heat: f32,
+        cell: u8,
+        apart: f32,
+        left: Rgba,
+        right: Rgba,
+    ) {
+        // Short of 1, which would be the next piece.
+        let part = 5.0 + cell.min(4) as f32 + apart.clamp(0.0, 0.999);
+        self.stone(c, r, turn, seed, heat, part, left, right);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stone(&mut self, c: Vec2, r: f32, turn: f32, seed: f32, heat: f32, part: f32, left: Rgba, right: Rgba) {
+        let before = self.len();
+        self.push(Kind::Rock, c, Vec2::new(turn, seed), r, heat, part, left, 0.0);
+        if let Some(last) = self.items.get_mut(before) {
             last.color_b = [right.0[0], right.0[1], right.0[2]];
         }
     }

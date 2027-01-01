@@ -326,8 +326,9 @@ mod tests {
         g.age = 2.0;
         g.rocks.truncate(2);
         let source = Vec2::new(0.25, 1.25);
-        // Seed zero sends its first primary about 4.5 degrees upfield.
-        let target = source + Vec2::new(0.23, 0.018);
+        // Straight on from the ball that breaks the first: the middle fragment
+        // always hits it and the other four always miss.
+        let target = source + Vec2::new(0.0, 0.2);
         g.rocks[0].centre = source;
         g.rocks[1].centre = target;
         g.sync();
@@ -340,7 +341,7 @@ mod tests {
         g.step(h);
         assert_eq!(g.sim().fragments().count(), 5);
         assert_eq!(g.breakdown(), Some((10, 0)));
-        g.step(0.15);
+        g.step(0.25);
         assert_eq!(g.wave(), 2);
         assert_eq!(g.breakdown(), Some((10, CLEAR_BONUS)));
         let awards: Vec<_> = g.events().iter().filter_map(|e| match e {

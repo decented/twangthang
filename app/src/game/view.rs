@@ -49,9 +49,11 @@ pub struct FieldView {
     pub band: Option<ViewBand>,
     pub bumpers: Vec<Bumper>,
     pub ghost_hp: Vec<u8>,
+    /// Placement serial of each rock in `bumpers`, the same on every phone and on the
+    /// chunks it breaks into.
+    pub ghost_placement: Vec<u32>,
     pub ghost_radius: f32,
     pub fragments: Vec<twang_core::ChipView>,
-    pub shard_warnings: Vec<(Vec2, Vec2, f32)>,
     pub shard_pops: Vec<(Vec2, f32)>,
     pub rock_bursts: Vec<(Vec2, u8, f32)>,
     pub incoming: Vec<IncomingWarning>,
@@ -99,8 +101,11 @@ impl FieldView {
             band,
             bumpers: sim.bumpers().to_vec(),
             ghost_hp: sim.bumpers().iter().map(|b| sim.ghost_hp(b.by)).collect(),
-            fragments: sim.chip_views().collect(),
-            shard_warnings: sim.shard_warnings().collect(),
+            ghost_placement: sim.bumpers().iter().map(|b| sim.ghost_placement(b.by)).collect(),
+            // Smooth at any fps, like the balls. Chunks do not run on handicap time.
+            fragments: sim.chip_views()
+                .map(|c| twang_core::ChipView { pos: c.pos + c.velocity * lead, age: c.age + lead, ..c })
+                .collect(),
             shard_pops: sim.shard_pops().to_vec(),
             rock_bursts: sim.rock_bursts().to_vec(),
             incoming,
@@ -156,8 +161,8 @@ impl FieldView {
             band,
             bumpers: snap.bumpers.clone(),
             ghost_hp: snap.rocks.live.iter().map(|r| r.1).collect(),
+            ghost_placement: snap.rocks.live.iter().map(|r| r.0).collect(),
             fragments: snap.rocks.chips().collect(),
-            shard_warnings: vec![],
             shard_pops: vec![],
             rock_bursts: snap.rocks.bursts().collect(),
             incoming: Vec::new(),
@@ -274,7 +279,7 @@ pub(crate) mod tests {
         let mut sim = FieldSim::new(layout_for(Mode::Party, 0, &[1, 2], 77), t.clone(), 0);
         sim.enable_local_asteroids(77);
         let at = Vec2::new(0.5, 1.25);
-        assert!(sim.place_ordered(77, 1, 2, at));
+        assert!(sim.place_ordered(77, 6, 2, at));
         for (id, speed) in [(1, 1.6), (2, 4.8)] {
             sim.spawn_ball_at(id, at - Vec2::Y * 0.09, Vec2::Y * speed, None);
             sim.step(t.sim_step);
@@ -282,11 +287,14 @@ pub(crate) mod tests {
             let v = FieldView::from_snapshot(&sim.snapshot(), sim.layout().clone(), &t);
             if id == 1 {
                 assert_eq!(v.ghost_hp, vec![3]);
+                assert_eq!(v.ghost_placement, vec![6]);
+                assert_eq!(FieldView::from_sim(&sim, 0.0, vec![]).ghost_placement, vec![6]);
             } else {
                 assert!(v.bumpers.is_empty());
                 assert_eq!(v.fragments.len(), 5);
                 assert_eq!(v.rock_bursts.len(), 1);
                 assert!(v.fragments.iter().all(|c| c.source == twang_core::RockSource::Ghost(2)));
+                assert!(v.fragments.iter().all(|c| c.placement == 6 && c.heading.unwrap().distance(Vec2::Y) < 0.02));
             }
         }
     }

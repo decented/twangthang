@@ -853,8 +853,8 @@ mod migration_tests {
             tunables: twang_core::Tunables::default(), handicaps: vec![10;3],
         });
         let e = twang_core::ShardExit {
-            epoch:42, from, to, lane:(0,1), x:0.5, source:twang_core::RockSource::Ghost(2),
-            placement:5, index:2, velocity:twang_core::Vec2::Y*3.2, power:1, secondary:true,
+            epoch:42, from, to, lane:(0,1), x:0.3, source:twang_core::RockSource::Ghost(2),
+            placement:5, index:2, velocity:twang_core::Vec2::Y*2.2, power:1, secondary:true,
         };
         for (i,msg) in [start,ToClient::Shards { delivery: 1, chips:vec![e] }].iter().enumerate() {
             let outputs = vec![Output { recipient:player, delivery:Delivery::Reliable,
@@ -867,26 +867,25 @@ mod migration_tests {
     }
 
     #[test]
-    fn shard_match_bot_duplicate_recovery_during_dodge() {
+    fn shard_duplicate_recovery_as_it_flies_at_a_bots_band() {
         use twang_core::BandState;
         let (mut live, context, player, records) = certified_shard();
         let restore = |c: &BotCrew| {
             BotCrew::migration_restore(&c.migration_checkpoint().unwrap(),LoopClock::manual().0).unwrap().0
         };
         let mut replay = restore(&live);
-        let mut lifts = 0;
-        let mut last = BandState::None;
+        let mut popped = false;
         for tick in 1..=150u64 {
             let now = tick*1000/60;
             for c in [&mut live,&mut replay] {
                 c.migration_step(&context,player,now,now,&[],false).unwrap();
             }
             let sim = live.bots[0].session.sim().unwrap();
-            let state = sim.band_state();
-            if state == BandState::Cooldown && last != state { lifts += 1; }
-            last = state;
-            if matches!(tick,20|35|45) {
-                if tick == 35 { assert_eq!(state,BandState::Cooldown); }
+            assert!(!matches!(sim.band_state(),BandState::Cooldown | BandState::Snapped));
+            popped |= !sim.shard_pops().is_empty();
+            // Announced, in flight, then spent on the band.
+            if matches!(tick,20|60|100) {
+                assert_eq!((tick == 20,tick == 60),(sim.shard_warnings().count() == 1,sim.chip_views().count() == 1));
                 replay = restore(&replay);
                 replay.migration_recovery_step(&context,player,now,now,&records).unwrap();
             }
@@ -897,8 +896,7 @@ mod migration_tests {
             assert_eq!(crate::migration::encode_component(&live.bots[0].player).unwrap(),
                 crate::migration::encode_component(&other.player).unwrap());
         }
-        assert_eq!(lifts,1);
-        assert!(matches!(last,BandState::Slack | BandState::Taut));
+        assert!(popped);
     }
 
     #[test]
@@ -912,7 +910,7 @@ mod migration_tests {
         let (mut replay,_) = BotCrew::migration_restore(&bytes,LoopClock::manual().0).unwrap();
         replay.migration_step(&context,player,0,0,&records,true).unwrap();
         let mut seen = false;
-        for tick in 0..145 {
+        for tick in 0..165 {
             if tick == 60 {
                 let image = replay.migration_checkpoint().unwrap();
                 replay = BotCrew::migration_restore(&image,LoopClock::manual().0).unwrap().0;
@@ -925,7 +923,7 @@ mod migration_tests {
             a.step(h);
             b.step(h);
         }
-        assert!(seen && !replay.bots[0].session.sim().unwrap().shard_hazard());
+        assert!(seen && !replay.bots[0].session.sim().unwrap().shards_live());
     }
 
     #[test]
