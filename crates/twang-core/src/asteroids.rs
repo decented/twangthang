@@ -45,9 +45,11 @@ const REACH: f32 = 2.5;
 /// field does it while the host still holds the grant for its own rock.
 pub const SHARD_MAX_FLIGHT: f32 = 3.5;
 
-/// Whether a break on some field could have made this velocity. Refuses NaN.
-fn possible(v: Vec2, t: &crate::Tunables, rounding: f32) -> bool {
-    (MIN_SPEED..=FASTEST * t.max_arrival_speed() + rounding).contains(&v.length())
+/// Whether a break on some field could have made this velocity. Refuses NaN. Each later
+/// check of a chunk allows more `slack` at both ends than the one that let it in, so a
+/// forged chunk on the very edge can't be accepted first and refused every frame after.
+fn possible(v: Vec2, t: &crate::Tunables, slack: f32) -> bool {
+    (MIN_SPEED - slack..=FASTEST * t.max_arrival_speed() + slack).contains(&v.length())
 }
 
 /// Appearance retained locally when the source collider is removed.
@@ -411,7 +413,7 @@ impl Asteroids {
                     && f.pos.x >= -0.05 && f.pos.x <= t.field_w + 0.05
                     && f.pos.y >= -0.05 && f.pos.y <= t.field_h + 0.05
                     && f.ttl > 0.0 && f.age >= 0.0 && f.ttl.is_finite() && f.age.is_finite()
-                    && possible(f.velocity, t, 0.001) && (1..=5).contains(&f.power)
+                    && possible(f.velocity, t, 0.002) && (1..=5).contains(&f.power)
                     // Counting a flight down a step at a time drifts a little.
                     && f.ttl + f.age <= 0.005 + if f.heading.is_some() { flight(f.velocity.length()) }
                         else if f.velocity.y < 0.0 { t.field_h / -f.velocity.y + t.sim_step }
@@ -951,6 +953,35 @@ mod tests {
         // The limit follows the match's own settings.
         let gentle = Tunables { max_fire_speed: 2.0, hold_bonus: 0.2, ..Tunables::default() };
         assert!(exit(UP * 2.04, 1, false).valid(&gentle) && !exit(UP * 2.1, 1, false).valid(&gentle));
+    }
+
+    /// A phone checks a chunk it accepted again every frame, turned towards its floor and
+    /// rounded for the view. One it lets in and then refuses would jam it.
+    #[test]
+    fn every_chip_the_wire_lets_in_passes_the_checks_that_follow() {
+        let t = Tunables::default();
+        let top = FASTEST * t.max_arrival_speed();
+        let mut accepted = 0;
+        for edge in [MIN_SPEED, top] {
+            for step in -60..=60 {
+                for degrees in 1..180 {
+                    let speed = edge + step as f32 * 0.0005;
+                    let velocity = Vec2::from_angle((degrees as f32).to_radians()) * speed;
+                    let exit = ShardExit { epoch: 0, from: 0, to: 1, lane: (0, 1), x: 0.5,
+                        source: RockSource::Ghost(2), placement: 1, index: 4, velocity, power: 1, secondary: true };
+                    if !exit.valid(&t) { continue; }
+                    accepted += 1;
+                    let mut a = Asteroids::new(3);
+                    a.routing = true;
+                    let velocity = incoming(velocity);
+                    a.pieces.push(Fragment { heading: None, age: 0.0, placement: 1, index: 4, pos: Vec2::new(0.5, t.field_h),
+                        source: exit.source, velocity, ttl: t.field_h / -velocity.y + t.sim_step, power: 1, secondary: true });
+                    assert!(a.valid(0, 1, &[], &t), "{speed} at {degrees}");
+                    assert!(RockFrame::capture(0, Some(&a)).valid(1, &[], &t), "{speed} at {degrees}");
+                }
+            }
+        }
+        assert!(accepted > 20_000, "{accepted}");
     }
 
     #[test]
