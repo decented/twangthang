@@ -759,6 +759,8 @@ const GOES_THROUGH: u8 = 3;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ArcadePhysics {
     pub outbound: Vec<BallId>,
+    /// Balls being turned back towards the band.
+    pub steered: Vec<BallId>,
     pub strengths: Vec<f32>,
     pub roofs: Vec<(BallId, f32)>,
     pub impacts: Vec<(BallId, u8, f32)>,
@@ -1499,6 +1501,16 @@ impl FieldSim {
         }
     }
 
+    /// Turn a free ball towards `heading` (a unit vector) by at most `angle` radians. Its
+    /// place and speed stay.
+    pub(crate) fn turn_ball(&mut self, id: BallId, heading: Vec2, angle: f32) {
+        if let Some(b) = self.balls.iter_mut().find(|b| b.id == id && b.caught.is_none()) {
+            let speed = b.vel.length();
+            let by = b.vel.angle_to(heading).clamp(-angle, angle);
+            b.vel = Vec2::from_angle(by).rotate(b.vel).normalize_or_zero() * speed;
+        }
+    }
+
     /// Remove a ball (e.g. host respawned it elsewhere). A held ball frees the band.
     pub fn remove_ball(&mut self, id: BallId) {
         if let Some(a) = &mut self.asteroids { a.forget(id); }
@@ -1907,7 +1919,8 @@ impl FieldSim {
     ) -> bool {
         let mut t = self.t.clone();
         // Keep the entire advertised 360-degree launch direction until first contact.
-        if self.arcade.as_ref().is_some_and(|a|a.outbound.contains(&ball.id)){
+        // So may a ball being turned back to the band, which has to pass through level.
+        if self.arcade.as_ref().is_some_and(|a| a.outbound.contains(&ball.id) || a.steered.contains(&ball.id)) {
             t.min_vertical_frac=0.0;
         }
         let r = t.ball_radius;

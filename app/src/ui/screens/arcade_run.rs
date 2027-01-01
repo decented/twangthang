@@ -452,7 +452,6 @@ impl ArcadeRunScreen {
                     let c = self.fp(ctx, Vec2::new(0.5, 1.45));
                     self.sparkles.burst(c, theme_gold(), 40);
                 }
-                ArcadeEvent::Redropped { .. } => ctx.audio.play(Sfx::UiTick),
             }
         }
     }

@@ -28,7 +28,6 @@ struct Run {
     /// Points at direct rock contacts and explicit wave bonuses.
     peg_points: u32,
     ring_jumps: u32,
-    redrops: u32,
     boards: u32,
     wells: usize,
     ring: Option<RingPath>,
@@ -68,7 +67,6 @@ fn run_game(mut game: Box<dyn Arcade>, seed: u64, skill: f32, active_only: bool,
         scored_sum: 0,
         peg_points: 0,
         ring_jumps: 0,
-        redrops: 0,
         boards: 0,
         wells: 0,
         ring: None,
@@ -118,7 +116,6 @@ fn run_game(mut game: Box<dyn Arcade>, seed: u64, skill: f32, active_only: bool,
                 }
                 ArcadeEvent::Popped { .. } => run.pops += 1,
                 ArcadeEvent::RingMoved { .. } => run.ring_jumps += 1,
-                ArcadeEvent::Redropped { .. } => run.redrops += 1,
                 ArcadeEvent::BoardCleared => run.boards += 1,
                 _ => {}
             }
@@ -269,6 +266,69 @@ fn the_other_games_do_what_their_rules_say() {
         }
     }
     assert!(seen.into_iter().any(|v| v), "no active entrances");
+}
+
+/// A band that follows the lowest ball down. With few balls in play it is pinched, so it
+/// splits them.
+fn follower(sim: &FieldSim) -> [Vec2; 2] {
+    let (t, y) = (sim.tunables(), 0.25);
+    let due = |b: &&Ball| (b.pos.y - y) / -b.vel.y;
+    let next = sim.balls().iter().filter(|b| b.vel.y < 0.0 && b.pos.y > y).min_by(|a, b| due(a).total_cmp(&due(b)));
+    let x = next.map_or(0.5, |b| {
+        // Off the side walls on the way.
+        let w = t.field_w - 2.0 * t.ball_radius;
+        let u = (b.pos.x + b.vel.x * due(&b) - t.ball_radius).rem_euclid(2.0 * w);
+        t.ball_radius + if u > w { 2.0 * w - u } else { u }
+    });
+    let half = if sim.balls().len() < 3 { 0.13 } else { 0.17 };
+    let x = x.clamp(half, t.field_w - half);
+    [Vec2::new(x - half, y), Vec2::new(x + half, y)]
+}
+
+/// A ball leaves play by being conceded, or through a portal, and no other way: however long
+/// it stays up, it is the same ball, moves only as far as it flies, and comes back.
+/// Half-speed balls, because those stay up longest.
+#[test]
+fn no_ball_is_ever_taken_out_of_play() {
+    const H: f32 = 1.0 / 120.0;
+    const TOUCHED: fn(&ArcadeEvent) -> [Option<BallId>; 2] = |e| match e {
+        ArcadeEvent::Field(FieldEvent::BandBounce { id, .. } | FieldEvent::Fired { id, .. } | FieldEvent::Caught { id, .. }) => [Some(*id), None],
+        ArcadeEvent::Field(FieldEvent::Split { parent, child, .. }) => [Some(*parent), Some(*child)],
+        _ => [None, None],
+    };
+    let mut longest = 0.0f32;
+    for kind in ArcadeKind::ALL {
+        for seed in 1..=3 {
+            let mut g = kind.create(seed);
+            g.set_handicap(5);
+            let mut was: Vec<(BallId, Vec2, f32, bool, f32)> = vec![];
+            while !g.finished() && g.elapsed() < 60.0 {
+                let touches = follower(g.sim());
+                g.set_touches(&touches);
+                g.step(H);
+                // A hit target of Bullseye's collapses and takes the ball in, for a fresh one.
+                let gone = |id| g.events().iter().any(|e| matches!(e, ArcadeEvent::Collapsed { .. }) || matches!(e,
+                    ArcadeEvent::Field(FieldEvent::GoalConceded { id: i, .. } | FieldEvent::PortalSunk { ball: i, .. }) if *i == id));
+                let mut now = vec![];
+                for b in g.sim().balls() {
+                    let touched = b.is_held() || g.events().iter().any(|e| TOUCHED(e).contains(&Some(b.id)));
+                    let age = was.iter().find(|w| w.0 == b.id).filter(|_| !touched).map_or(0.0, |w| w.4 + H);
+                    longest = longest.max(age);
+                    now.push((b.id, b.pos, b.vel.length(), touched, age));
+                }
+                for &(id, pos, speed, touched, _) in &was {
+                    match now.iter().find(|n| n.0 == id) {
+                        None => assert!(gone(id), "{} {seed}: ball {id} went at {:.2} {:?}", kind.name(), g.elapsed(), g.events()),
+                        Some(n) if touched || n.3 => {}
+                        // A rock may push it out by a hair.
+                        Some(n) => assert!(pos.distance(n.1) < speed.max(n.2) * H + 0.02, "{} {seed}: {pos} to {}", kind.name(), n.1),
+                    }
+                }
+                was = now;
+            }
+        }
+    }
+    assert!(longest > 10.0 && longest < 40.0, "longest away {longest}");
 }
 
 #[test]
