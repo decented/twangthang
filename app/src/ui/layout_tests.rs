@@ -1457,17 +1457,17 @@ fn all_text(r: &Rendered) -> String {
 }
 
 #[test]
-fn the_rivals_list_offers_wall_and_sniper_and_no_league() {
+fn the_rivals_list_offers_all_three_and_no_league() {
     for &(w, h, ppp) in SMALL_PHONES.iter().chain(std::iter::once(&TINY)) {
         let r = render(ShotScene::Rivals, w, h, ppp);
         let mut cards: Vec<&str> = r.boxed.iter().map(|b| b.0.as_str()).filter(|l| !l.contains("Back") && *l != widgets::TRIAL_BADGE).collect();
         // A button is noted once for each frame drawn.
         let mut seen = std::collections::HashSet::new();
         cards.retain(|l| seen.insert(*l));
-        assert_eq!(cards, ["Computer · Wall", "Computer · Sniper"], "{w}x{h}");
+        assert_eq!(cards, ["Computer · Wall", "Computer · Sniper", "Computer · Rusher"], "{w}x{h}");
         for scene in [ShotScene::SoloHub, ShotScene::Rivals, ShotScene::RivalScout, ShotScene::RivalResult] {
             let text = all_text(&render(scene, w, h, ppp));
-            assert!(!text.contains("rusher") && !text.contains("league"), "{scene:?} at {w}x{h}: {text}");
+            assert!(!text.contains("league"), "{scene:?} at {w}x{h}: {text}");
         }
     }
 }

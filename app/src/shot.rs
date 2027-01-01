@@ -200,7 +200,7 @@ fn first_screen(opts: &Options, profile: &Profile, data_dir: &Path) -> Box<dyn S
         ShotScene::HostLeft => Box::new(NoticeScreen::host_left()),
         ShotScene::SoloHub => Box::new(SoloScreen::new()),
         ShotScene::Rivals => Box::new(RivalsScreen::new()),
-        ShotScene::RivalScout => Box::new(RivalsScreen::scout(RivalChallenge::single(Rival::Sniper))),
+        ShotScene::RivalScout => Box::new(RivalsScreen::scout(RivalChallenge::single(Rival::Rusher))),
         ShotScene::RivalResult => Box::new(RivalsScreen::demo_result()),
         ShotScene::RivalDuel => {
             let mut m = crate::game::PracticeMatch::rival(Rival::Wall, &profile.name, profile.style, opts.seed.unwrap_or(7));
