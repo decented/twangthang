@@ -29,7 +29,7 @@ impl Rival {
         match self {
             Self::Wall => "Wide and soft, slow to cross",
             Self::Sniper => "Catches, then shoots hard",
-            Self::Rusher => "Fast, overruns slow balls",
+            Self::Rusher => "Lunges fast, slow to get up",
         }
     }
 
@@ -37,7 +37,7 @@ impl Rival {
         match self {
             Self::Wall => "Watch Wall. Aim for the wider gap.",
             Self::Sniper => "It barely moves. Aim far away from it.",
-            Self::Rusher => "Slow the ball down with a wide band.",
+            Self::Rusher => "Draw it to one side, then shoot the other way.",
         }
     }
 
@@ -58,9 +58,9 @@ impl Rival {
             },
             Self::Rusher => BotTuning {
                 reaction_base: 0.20, reaction_per_speed: 0.06, aim_error_base: 0.04,
-                aim_error_per_speed: 0.115,
-                hand_speed: 4.0, catch_chance: 0.10, catch_max_speed: 1.5,
-                fire_delay: 0.2, fire_rate: 2.4, taut_width: 0.34, band_y: 0.54, ..hard
+                aim_error_per_speed: 0.04,
+                hand_speed: 4.0, catch_chance: 0.0, catch_max_speed: 1.5,
+                fire_delay: 0.2, fire_rate: 2.4, taut_width: 0.32, band_y: 0.54, ..hard
             },
         }
     }
@@ -123,7 +123,10 @@ impl Records {
 enum Movement {
     Wall { slide: f32, recenter: f32 },
     Sniper { slide: f32, recenter: f32, follow_seconds: f32, ready: f32 },
-    Rusher { stride: f32, lean_after: f32 },
+    /// A ball at least `reach` off the middle brings a lunge that runs `past` its mark.
+    /// It lands lower by `dip` and wider by `sprawl`. Getting up for the next ball takes
+    /// `up_seconds`, and until then it can only `shuffle`.
+    Rusher { reach: f32, past: f32, up_seconds: f32, shuffle: f32, dip: f32, sprawl: f32 },
 }
 
 impl Rival {
@@ -131,10 +134,14 @@ impl Rival {
         match self {
             Self::Wall => Movement::Wall { slide: 0.22, recenter: 0.04 },
             Self::Sniper => Movement::Sniper { slide: 0.18, recenter: 0.08, follow_seconds: 3.0, ready: 0.40 },
-            Self::Rusher => Movement::Rusher { stride: 0.50, lean_after: 0.90 },
+            Self::Rusher => Movement::Rusher { reach: 0.15, past: 0.10, up_seconds: 1.5, shuffle: 0.08, dip: 0.14, sprawl: 0.16 },
         }
     }
 }
+
+/// How fast a Rusher lunges, and the seconds it takes to drop flat after one.
+const LUNGE: f32 = 2.4;
+const DROP: f32 = 0.30;
 
 #[derive(Clone, Copy, Default)]
 struct Observation {
@@ -149,15 +156,25 @@ struct Stance {
     // Offset of the centre of the band from the middle of the field.
     offset: f32,
     lateral_speed: f32,
+    // Seconds a Sniper that shot, or a Rusher that lunged, still needs to recover.
     follow: f32,
-    chase: f32,
+    // A Rusher's lunge: its side (0 when ready) and how far out it goes.
     direction: f32,
+    mark: f32,
+    lunging: bool,
+    // Down after a lunge, it has seen the next ball and is getting up.
+    roused: bool,
+    // Ready before this ball came, so it may lunge for it.
+    braced: bool,
+    // How flat it lies, 0 to 1.
+    low: f32,
     lane: Option<f32>,
     spread: Option<f32>,
 }
 
 impl Stance {
-    fn track(&mut self, motion: Movement, dt: f32, requested: f32, approaching: bool, holding: bool) -> f32 {
+    fn track(&mut self, motion: Movement, dt: f32, requested: f32, seen: Observation) -> f32 {
+        let Observation { approaching, holding, .. } = seen;
         let (goal, rate) = match motion {
             // Stay planted after covering a lane. Moving a wide guard to
             // the opposite side takes time, especially after a quick return.
@@ -180,20 +197,37 @@ impl Stance {
                     if approaching { (requested, slide * ease) } else { (0.0, recenter * ease) }
                 }
             }
-            // Rusher presses high. A prolonged approach carries the first
-            // lunge beyond its mark. Reset when the ball leaves or is held.
-            Movement::Rusher { stride, lean_after } => {
-                if approaching && !holding {
-                    if self.direction == 0.0 && requested.abs() > 0.01 {
-                        self.direction = requested.signum();
-                    }
-                    self.chase += dt;
-                } else {
-                    self.chase = 0.0;
-                    self.direction = 0.0;
+            // Quick to anywhere while it is ready. A ball to one side makes it
+            // lunge that way, and too far. It lies there until it sees the next
+            // ball, and has to get up before it can cross the field again.
+            Movement::Rusher { reach, past, up_seconds, shuffle, .. } => {
+                let coming = approaching && !holding;
+                // One lunge for each ball, and none for the one it got up for.
+                self.braced = !coming || (self.braced && self.direction == 0.0);
+                if self.braced && coming && requested.abs() >= reach {
+                    self.direction = requested.signum();
+                    self.mark = 0.0;
+                    self.lunging = true;
                 }
-                let carry = stride * (self.chase - lean_after).max(0.0);
-                (requested + self.direction * carry, 4.0)
+                if self.lunging && !coming {
+                    self.lunging = false;
+                    self.follow = up_seconds;
+                    self.roused = false;
+                } else if self.direction != 0.0 && !self.lunging {
+                    self.roused |= coming;
+                    if self.roused { self.follow = (self.follow - dt).max(0.0); }
+                    if self.follow == 0.0 { self.direction = 0.0; }
+                }
+                let flat = if self.lunging { 0.0 } else { self.follow / up_seconds };
+                self.low += (flat - self.low).clamp(-dt / DROP, dt / DROP);
+                if self.lunging {
+                    self.mark = self.mark.max(requested * self.direction + past);
+                    (self.mark * self.direction, LUNGE)
+                } else if holding || (self.direction != 0.0 && !coming) {
+                    (self.offset, 0.0)
+                } else {
+                    (requested, if self.direction != 0.0 { shuffle } else { LUNGE })
+                }
             }
         };
         if let Movement::Wall { slide, .. } = motion {
@@ -211,7 +245,7 @@ impl Stance {
     }
 
     fn pose(&mut self, motion: Movement, dt: f32, hands: [Vec2; 2], t: &twang_core::Tunables, seen: Observation) -> [Vec2; 2] {
-        let Observation { approaching, holding, outbound } = seen;
+        let Observation { approaching, holding, outbound, .. } = seen;
         if let Movement::Wall { .. } = motion {
             if approaching {
                 self.lane = None;
@@ -227,7 +261,7 @@ impl Stance {
         let left = hands[0] + lift + axis * hands[0].x.clamp(0.0, t.band_offset);
         let right = hands[1] + lift - axis * (t.field_w - hands[1].x).clamp(0.0, t.band_offset);
         let requested = (left.x + right.x - t.field_w) * 0.5;
-        let offset = self.track(motion, dt, requested, approaching, holding);
+        let offset = self.track(motion, dt, requested, seen);
         if let Movement::Sniper { ready, .. } = motion {
             let spread = self.spread.get_or_insert(ready);
             // Start poised for a catch. Open for a bounce only after the
@@ -242,6 +276,15 @@ impl Stance {
                 let x = (offset + t.field_w * 0.5).clamp(t.band_x_min + half, t.band_x_max - half);
                 self.offset = x - t.field_w * 0.5;
                 let c = Vec2::new(x, (left.y + right.y) * 0.5);
+                return twang_core::touches_for_ends(c - Vec2::X * half, c + Vec2::X * half, t);
+            }
+        }
+        if let Movement::Rusher { dip, sprawl, .. } = motion {
+            if self.low > 0.0 {
+                let half = 0.5 * (left.distance(right) + sprawl * self.low);
+                let x = (offset + t.field_w * 0.5).clamp(t.band_x_min + half, t.band_x_max - half);
+                self.offset = x - t.field_w * 0.5;
+                let c = Vec2::new(x, (left.y + right.y) * 0.5 - dip * self.low);
                 return twang_core::touches_for_ends(c - Vec2::X * half, c + Vec2::X * half, t);
             }
         }
@@ -360,6 +403,10 @@ impl RivalHands {
 mod tests {
     use super::*;
     use twang_core::{FieldLayout, Mode, Tunables};
+
+    fn sees(approaching: bool, holding: bool) -> Observation {
+        Observation { approaching, holding, ..Observation::default() }
+    }
 
     // Any shot at the open side beats a planted Wall, and a hard one down the
     // middle doesn't. Two real Duel fields with a fixed transit delay. Branch only after
@@ -523,13 +570,13 @@ mod tests {
                 let mut wall = Stance::default();
                 let guard = Rival::Wall.movement();
                 let Movement::Wall { slide, .. } = guard else { panic!() };
-                for _ in 0..hz / 3 { wall.track(guard, step, side * 0.24, true, false); }
+                for _ in 0..hz / 3 { wall.track(guard, step, side * 0.24, sees(true, false)); }
                 let planted = wall.offset * side;
                 assert!((wall.lateral_speed * side - slide).abs() < 1e-5);
                 let mut peak = planted;
                 for _ in 0..hz {
                     let before = wall.lateral_speed;
-                    let x = wall.track(guard, step, -side * 0.24, true, false);
+                    let x = wall.track(guard, step, -side * 0.24, sees(true, false));
                     peak = peak.max(x * side);
                     assert!((wall.lateral_speed - before).abs() <= slide / 0.25 * step + 1e-5);
                     assert!(wall.lateral_speed.abs() <= slide + 1e-5);
@@ -540,32 +587,104 @@ mod tests {
 
         let mut sniper = Stance::default();
         let shot = Rival::Sniper.movement();
-        sniper.track(shot, dt, 0.0, false, true);
-        let first = sniper.track(shot, dt, 0.2, true, false);
+        sniper.track(shot, dt, 0.0, sees(false, true));
+        let first = sniper.track(shot, dt, 0.2, sees(true, false));
         assert!(first > 0.0);
-        for _ in 0..300 { sniper.track(shot, dt, 0.0, false, false); }
-        let recovered = sniper.track(shot, dt, 0.2, true, false);
+        for _ in 0..300 { sniper.track(shot, dt, 0.0, sees(false, false)); }
+        let recovered = sniper.track(shot, dt, 0.2, sees(true, false));
         assert!(recovered > first);
     }
 
+    // Through the real controller and reaction queue: a ball to one side for a second,
+    // two seconds of nothing, a ball to the other side for two seconds, then nothing.
+    // The line's middle and width every tenth of a second.
+    fn rusher_path(hz: u64, side: f32, off: f32) -> Vec<(Vec2, f32)> {
+        let mut sim = FieldSim::new(FieldLayout::new(Mode::Duel, vec![1]), Tunables::default(), 0);
+        let mut hands = RivalHands::new(Rival::Rusher, 13);
+        hands.update(&sim, 0.5, 0, 0);
+        sim.spawn_ball_at(7, Vec2::new(0.5 + side * off, 1.7), -Vec2::Y, Some(1));
+        let mut path = Vec::new();
+        for frame in 1..=7 * hz {
+            let (then, now) = ((frame - 1) * 1000 / hz, frame * 1000 / hz);
+            if frame == hz + 1 { sim.remove_ball(7); }
+            if frame == 3 * hz + 1 { sim.spawn_ball_at(8, Vec2::new(0.5 - side * off, 1.95), -Vec2::Y * 0.8, Some(1)); }
+            if frame == 5 * hz + 1 { sim.remove_ball(8); }
+            sim.set_touches(&hands.update(&sim, 0.5, then, now));
+            sim.step((now - then) as f32 / 1000.0);
+            if frame % (hz / 10) == 0 {
+                let b = sim.band_view();
+                path.push(((b.a + b.b) * 0.5 - Vec2::X * 0.5, b.width));
+            }
+        }
+        path
+    }
+
     #[test]
-    fn rivals_rusher_carries_a_long_lunge_on_either_side_then_resets() {
+    fn rivals_rusher_lunges_past_its_mark_lies_low_then_gets_up() {
+        let Movement::Rusher { dip, sprawl, .. } = Rival::Rusher.movement() else { panic!() };
+        let (high, narrow) = (Rival::Rusher.tuning().band_y, Rival::Rusher.tuning().taut_width);
         for side in [-1.0, 1.0] {
-            let mut stance = Stance::default();
-            let motion = Rival::Rusher.movement();
-            for _ in 0..30 { stance.track(motion, 1.0 / 60.0, 0.08 * side, true, false); }
-            let early = stance.offset * side;
-            for _ in 0..60 { stance.track(motion, 1.0 / 60.0, 0.08 * side, true, false); }
-            assert!(stance.offset * side > early);
-            stance.track(motion, 1.0 / 60.0, 0.0, false, false);
-            assert_eq!((stance.direction, stance.chase), (0.0, 0.0));
+            let path = rusher_path(60, side, 0.28);
+            let at = |s: f32| { let (p, w) = path[(s * 10.0).round() as usize - 1]; (p.x * side, p.y, w) };
+            let (x, y, w) = at(0.2);
+            assert!(x.abs() < 1e-4 && (y - high).abs() < 1e-4 && (w - narrow).abs() < 1e-4, "moved before it could see the ball");
+            // Out and too far, still up, while the ball is coming.
+            let (x, y, w) = at(0.9);
+            assert!(x > 0.30 && y > high - 0.01 && w < narrow + 0.01, "{:?}", at(0.9));
+            // Flat where it landed, until it has seen the next ball.
+            for s in [1.8, 2.5, 3.2] {
+                let (x, y, w) = at(s);
+                assert!(x > 0.2 && y < high - dip + 0.01 && w > narrow + sprawl - 0.01, "{s} s: {:?}", at(s));
+            }
+            // Halfway up it is still on the wrong side. Then it gets across, without a second lunge.
+            let (x, y, _) = at(4.0);
+            assert!(x > 0.1 && y > high - dip + 0.03 && y < high - 0.03, "{:?}", at(4.0));
+            let (x, y, _) = at(5.0);
+            assert!((-0.33..-0.19).contains(&x) && y > high - 0.01, "{:?}", at(5.0));
+            assert!(at(7.0).0.abs() < 0.05 && at(7.0).1 > high - 0.01, "not ready again: {:?}", at(7.0));
+        }
+        // A ball near the middle needs no lunge.
+        assert!(rusher_path(60, 1.0, 0.0).iter().all(|(p, _)| p.y > high - 0.01));
+    }
+
+    #[test]
+    fn rivals_rusher_cannot_cross_until_it_is_up() {
+        let motion = Rival::Rusher.movement();
+        let Movement::Rusher { shuffle, up_seconds, .. } = motion else { panic!() };
+        for hz in [30, 60, 120] {
+            let dt = 1.0 / hz as f32;
+            for side in [-1.0, 1.0] {
+                let mut s = Stance::default();
+                s.track(motion, dt, 0.0, sees(false, false));
+                for _ in 0..hz / 2 { s.track(motion, dt, side * 0.2, sees(true, false)); }
+                for _ in 0..3 * hz { s.track(motion, dt, 0.0, sees(false, false)); }
+                let landed = s.offset * side;
+                assert!(landed > 0.25, "it waits where it landed");
+                for _ in 0..hz { s.track(motion, dt, -side * 0.2, sees(true, false)); }
+                assert!((landed - s.offset * side - shuffle).abs() < 0.005);
+                for _ in 0..(up_seconds * hz as f32) as u32 { s.track(motion, dt, -side * 0.2, sees(true, false)); }
+                assert!(s.offset * side < -0.19 && !s.lunging, "up again, it gets there");
+            }
+        }
+    }
+
+    #[test]
+    fn rivals_rusher_moves_the_same_at_any_frame_rate() {
+        for side in [-1.0, 1.0] {
+            let want = rusher_path(120, side, 0.28);
+            for hz in [30, 60] {
+                for (i, ((p, w), (q, v))) in rusher_path(hz, side, 0.28).into_iter().zip(&want).enumerate() {
+                    // No further apart than a lunge covers in two slow frames.
+                    assert!(p.distance(*q) < LUNGE / 15.0 && (w - v).abs() < 0.03, "{hz} Hz, {} ms: {p:?} {w} and {q:?} {v}", (i + 1) * 100);
+                }
+            }
         }
     }
 
     #[test]
     fn rivals_neutral_pose_stays_fixed_at_both_frame_rates() {
         for hz in [30_u64, 60] {
-            for (who, width) in [(Rival::Wall, 0.48), (Rival::Sniper, 0.40), (Rival::Rusher, 0.34)] {
+            for (who, width) in [(Rival::Wall, 0.48), (Rival::Sniper, 0.40), (Rival::Rusher, 0.32)] {
                 let mut sim = FieldSim::new(FieldLayout::new(Mode::Duel, vec![1]), Tunables::default(), 0);
                 let mut hands = RivalHands::new(who, 13);
                 let initial = hands.update(&sim, 0.5, 0, 0);
