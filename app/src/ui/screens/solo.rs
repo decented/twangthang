@@ -130,7 +130,7 @@ impl SoloScreen {
                 let total = p.arcade_total();
                 ("8 high-score games".to_string(), format!("Total {total}"))
             }
-            SoloAction::Rivals => ("Two computer opponents".to_string(), "Wall and Sniper".to_string()),
+            SoloAction::Rivals => ("Three computer opponents".to_string(), "Wall, Sniper and Rusher".to_string()),
             SoloAction::Quick => ("A practice match vs bots".to_string(), "You pick the skill".to_string()),
             SoloAction::Back => (String::new(), String::new()),
         }

@@ -1465,6 +1465,10 @@ fn the_rivals_list_offers_all_three_and_no_league() {
         let mut seen = std::collections::HashSet::new();
         cards.retain(|l| seen.insert(*l));
         assert_eq!(cards, ["Computer · Wall", "Computer · Sniper", "Computer · Rusher"], "{w}x{h}");
+        let hub = all_text(&render(ShotScene::SoloHub, w, h, ppp));
+        assert!(hub.contains("three computer opponents"), "{w}x{h}: {hub}");
+        // Short cards leave the names out when there is no room for them.
+        assert!(h < 800.0 || hub.contains("wall, sniper and rusher"), "{w}x{h}: {hub}");
         for scene in [ShotScene::SoloHub, ShotScene::Rivals, ShotScene::RivalScout, ShotScene::RivalResult] {
             let text = all_text(&render(scene, w, h, ppp));
             assert!(!text.contains("league"), "{scene:?} at {w}x{h}: {text}");
