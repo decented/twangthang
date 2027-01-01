@@ -44,6 +44,7 @@ pub mod notice;
 pub mod play_online;
 pub mod practice_setup;
 pub mod results;
+pub mod rivals;
 pub mod settings;
 pub mod signin;
 pub mod solo;
@@ -99,6 +100,8 @@ pub enum ScreenKind {
     PlayOnline,
     /// One training drill (intro, run, result).
     Drill,
+    /// Local computer duels.
+    Rivals,
     /// The Arcade list: eight high-score games.
     Arcade,
     /// One Arcade game (3-2-1, run, result).

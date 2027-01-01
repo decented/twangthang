@@ -5,6 +5,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use super::rivals::{Rival, RivalHands};
 use crate::util::Rng;
 use twang_core::{BotController, BotTuning, Difficulty, Slot, Tunables, Vec2};
 use twang_session::{
@@ -202,6 +203,9 @@ pub struct PracticeMatch {
     me: ClientSession,
     bots: Vec<Bot>,
     autopilot: Option<SkillBot>,
+    rival: Option<RivalHands>,
+    #[cfg(test)]
+    rival_events: Vec<SessionEvent>,
     started: bool,
     /// Sim seconds fed to the local session (vs `FieldSim::time`, which only
     /// advances in whole 1/120 s steps): the render extrapolation lead.
@@ -238,16 +242,25 @@ impl PracticeMatch {
     /// ([`HostConfig::initial_balls`]; `None` = `ceil(alive / 2)`).
     #[allow(clippy::too_many_arguments)]
     pub fn with_balls(bots: usize, skill: f32, name: &str, style: impl Into<Style>, seed: u64, tunables: Tunables, initial_balls: Option<u8>) -> PracticeMatch {
-        let style: Style = style.into();
+        Self::build(bots, skill, name, style.into(), seed, tunables, initial_balls, None, 0)
+    }
+
+    pub fn rival(who: Rival, name: &str, style: Style, seed: u64) -> Self {
+        Self::build(1, 0.5, name, style, seed, Tunables::default(), None, Some(who), 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(bots: usize, skill: f32, name: &str, style: Style, seed: u64, tunables: Tunables,
+             initial_balls: Option<u8>, rival: Option<Rival>, first_ball_to: Slot) -> Self {
         let bots = bots.clamp(1, 7);
         let kind = if bots == 1 { PracticeKind::Duel } else { PracticeKind::Party };
         let (clock, t) = LoopClock::manual();
         let hub = LoopbackHub::new(clock, seed);
         let host = HostAuthority::new(
             Box::new(hub.host()),
-            // The local player (slot 0) always gets the first ball: no match starts with a
+            // Both public constructors serve slot 0 first: no match starts with a
             // bot's serve and is won without a touch.
-            HostConfig { room_name: "Practice".into(), seed: Some(seed), tunables, initial_balls, first_ball_to: Some(0), ..HostConfig::default() },
+            HostConfig { room_name: "Practice".into(), seed: Some(seed), tunables, initial_balls, first_ball_to: Some(first_ball_to), ..HostConfig::default() },
         );
         let mut me = ClientSession::new(Box::new(hub.connect(LoopbackConfig::PERFECT)), name, style);
         // Solo practice keeps the canonical by-slot lanes (the shuffled order is for multiplayer).
@@ -262,6 +275,9 @@ impl PracticeMatch {
             me,
             bots: Vec::new(),
             autopilot: None,
+            #[cfg(test)]
+            rival_events: Vec::new(),
+            rival: rival.map(|r| RivalHands::new(r, seed.wrapping_add(97))),
             started: false,
             fed: 0.0,
             random_bumpers: None,
@@ -272,7 +288,7 @@ impl PracticeMatch {
         for i in 0..bots {
             let link = m._hub.connect(LoopbackConfig { latency_ms: 12, jitter_ms: 4, lossy_loss: 0.0 });
             let c = (color + 1 + i as u8 * if bots == 1 { 1 } else { 2 }) % 8;
-            let name = BOT_NAMES[(seed as usize + i * 3) % BOT_NAMES.len()];
+            let name = rival.map(Rival::name).unwrap_or(BOT_NAMES[(seed as usize + i * 3) % BOT_NAMES.len()]);
             let mut session = ClientSession::new(Box::new(link), name, c);
             session.set_seeded_order(false);
             let player = SkillBot::new(skill, seed.wrapping_add(97 * (i as u64 + 1)));
@@ -423,7 +439,8 @@ impl PracticeMatch {
     }
 
     fn step_ms(&mut self, ms: u64) -> Vec<SessionEvent> {
-        let now = self.now() + ms;
+        let observed_at = self.now();
+        let now = observed_at + ms;
         self.clock.store(now, Ordering::Relaxed);
         self.host.update(now);
         for b in &mut self.bots {
@@ -434,8 +451,23 @@ impl PracticeMatch {
             if *b.session.phase() == ClientPhase::Results && !b.session.is_ready() {
                 b.session.set_ready(true);
             }
-            b.player.drive(&mut b.session, now);
-            b.session.update(now);
+            if let Some(hands) = &mut self.rival {
+                if matches!(b.session.phase(), ClientPhase::Countdown | ClientPhase::Playing) {
+                    if let Some(sim) = b.session.sim() {
+                        let x = self.me.sim().map_or(0.5, |s| {
+                            let band = s.band_view();
+                            (band.a.x + band.b.x) * 0.5
+                        });
+                        let touches = hands.update(sim, x, observed_at, now);
+                        b.session.set_touches(&touches);
+                    }
+                }
+            } else {
+                b.player.drive(&mut b.session, now);
+            }
+            let _events = b.session.update(now);
+            #[cfg(test)]
+            if self.rival.is_some() { self.rival_events.extend(_events); }
         }
         if let Some(schedule) = self.random_bumpers {
             schedule.update(&mut self.me);
@@ -1012,3 +1044,7 @@ mod tests {
         assert!(found.is_empty(), "{} stalls over {secs} s:\n{}", found.len(), found.join("\n"));
     }
 }
+
+#[cfg(test)]
+#[path = "rival_balance.rs"]
+mod rival_balance;

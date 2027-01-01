@@ -1,4 +1,4 @@
-//! The Solo hub (PLAY SOLO on Home): Climb, Endless, Training, Arcade and Quick match.
+//! The Solo hub (PLAY SOLO on Home): Climb, Endless, Training, Arcade, Rivals and Quick match.
 //!
 //! Each card shows where you are (level reached and stars, best Endless score,
 //! medals earned). Progress is read from `solo.json` when the screen opens and
@@ -28,6 +28,7 @@ pub enum SoloAction {
     Endless,
     Training,
     Arcade,
+    Rivals,
     Quick,
     Back,
 }
@@ -43,19 +44,20 @@ impl Default for SoloScreen {
     }
 }
 
-const CARDS: [(SoloAction, &str, u32); 5] = [
+const CARDS: [(SoloAction, &str, u32); 6] = [
     (SoloAction::Climb, "Climb", 0x22d3ee),
     (SoloAction::Endless, "Endless", 0xff8a3d),
     (SoloAction::Training, "Training", 0xa3e635),
     (SoloAction::Arcade, "Arcade", 0xf472b6),
+    (SoloAction::Rivals, "Rivals", 0x34d399),
     (SoloAction::Quick, "Quick match", 0x6d7cff),
 ];
 
-const CARD_ICONS: [Icon; 5] = [Icon::Climb, Icon::Endless, Icon::Target, Icon::Arcade, Icon::Band];
+const CARD_ICONS: [Icon; 6] = [Icon::Climb, Icon::Endless, Icon::Target, Icon::Arcade, Icon::Split, Icon::Band];
 
 struct Layout {
     title_y: f32,
-    cards: [Rect; 5],
+    cards: [Rect; 6],
 }
 
 impl SoloScreen {
@@ -75,13 +77,14 @@ impl SoloScreen {
             SoloAction::Endless => start_endless(ctx),
             SoloAction::Training => Transition::To(Box::new(TrainingScreen::new())),
             SoloAction::Arcade => Transition::To(Box::new(ArcadeScreen::new())),
+            SoloAction::Rivals => Transition::To(Box::new(super::rivals::RivalsScreen::new())),
             SoloAction::Quick => Transition::To(Box::new(PracticeSetupScreen::new())),
             SoloAction::Back => Transition::To(Box::new(HomeScreen::new())),
         }
     }
 
-    /// The five cards share the height left under the title: they shrink (and so does the
-    /// gap) on short phones, down to 54 points each, so all of them are always on screen.
+    /// The six cards share the height left under the title: they shrink (and so does the
+    /// gap) on short phones, down to 52 points each, so all of them are always on screen.
     fn layout(ctx: &Ctx) -> Layout {
         let vp = &ctx.viewport;
         let w = vp.screen.x;
@@ -90,12 +93,13 @@ impl SoloScreen {
         let n = CARDS.len() as f32;
         let compact = vp.screen.y < 760.0;
         let title_y = top + if compact { 70.0 } else { 92.0 };
-        let y0 = title_y + if compact { 46.0 } else { 58.0 };
+        let tiny = vp.screen.y - top - vp.insets.bottom.max(16.0) < 520.0;
+        let y0 = title_y + if tiny { 28.0 } else { 58.0 };
         // Clear of the gesture bar even where the inset reads zero.
         let bottom = vp.screen.y - vp.insets.bottom.max(16.0) - if compact { 12.0 } else { 20.0 };
-        let gap = if compact { 8.0 } else { 14.0 };
-        let ch = ((bottom - y0 - gap * (n - 1.0)) / n).clamp(54.0, 112.0);
-        let cards = [0, 1, 2, 3, 4].map(|i| rect_cs(Vec2::new(w * 0.5, y0 + ch * 0.5 + i as f32 * (ch + gap)), Vec2::new(cw, ch)));
+        let gap = if tiny { 4.0 } else if compact { 8.0 } else { 14.0 };
+        let ch = ((bottom - y0 - gap * (n - 1.0)) / n).clamp(52.0, 112.0);
+        let cards = [0, 1, 2, 3, 4, 5].map(|i| rect_cs(Vec2::new(w * 0.5, y0 + ch * 0.5 + i as f32 * (ch + gap)), Vec2::new(cw, ch)));
         Layout { title_y, cards }
     }
 
@@ -126,6 +130,7 @@ impl SoloScreen {
                 let total = p.arcade_total();
                 ("8 high-score games".to_string(), format!("Total {total}"))
             }
+            SoloAction::Rivals => ("Two computer opponents".to_string(), "Wall and Sniper".to_string()),
             SoloAction::Quick => ("A practice match vs bots".to_string(), "You pick the skill".to_string()),
             SoloAction::Back => (String::new(), String::new()),
         }
@@ -170,7 +175,9 @@ impl Screen for SoloScreen {
         let w = ctx.viewport.screen.x;
         let p = egui.layer_painter(egui::LayerId::background());
         widgets::spaced_text(&p, Pos2::new(w * 0.5, l.title_y), "SOLO", theme::title(36.0), theme::TEXT, 4.0);
-        p.text(Pos2::new(w * 0.5, l.title_y + 32.0), Align2::CENTER_CENTER, "Play on your own, get sharper", theme::ui_medium(15.0), theme::TEXT_DIM);
+        if l.cards[0].min.y > l.title_y + 45.0 {
+            p.text(Pos2::new(w * 0.5, l.title_y + 32.0), Align2::CENTER_CENTER, "Play on your own, get sharper", theme::ui_medium(15.0), theme::TEXT_DIM);
+        }
         let mut act = None;
         let vp = ctx.viewport;
         widgets::screen_area(egui, "solo", |ui| {
@@ -186,6 +193,15 @@ impl Screen for SoloScreen {
                 // line is drawn in its own corner.
                 if widgets::neon_button(ui, r, name, name, Some(&sub1), style, true).clicked() {
                     act = Some(*a);
+                }
+                if *a == SoloAction::Rivals {
+                    // Beside the card's name, on the same line.
+                    let size = (r.height() * 0.36).clamp(15.0, 22.0);
+                    let name_w = widgets::spaced_width(ui.painter(), &name.to_uppercase(), &theme::ui_bold(size), 1.6);
+                    let left = r.center().x + name_w * 0.5 + 6.0;
+                    let room = r.max.x - 6.0 - left;
+                    let x = left + widgets::trial_badge_size(ui.painter(), room).x * 0.5;
+                    widgets::trial_badge(ui.painter(), Pos2::new(x, r.center().y - size * 0.42), room);
                 }
                 let ic = if i == 0 { Color32::from_rgb(6, 10, 24) } else { c };
                 paint_icon(ui.painter(), Pos2::new(r.min.x + 38.0, r.center().y), CARD_ICONS[i], ic, self.t);

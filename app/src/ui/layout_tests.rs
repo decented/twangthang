@@ -123,6 +123,9 @@ const SCREENS: &[ShotScene] = &[
     ShotScene::AcademyReady,
     ShotScene::HostLeft,
     ShotScene::SoloHub,
+    ShotScene::Rivals,
+    ShotScene::RivalScout,
+    ShotScene::RivalResult,
     ShotScene::Friends,
     ShotScene::FriendsList,
     ShotScene::ClimbMap,
@@ -1261,11 +1264,11 @@ fn the_arcade_list_shows_all_eight_rows_at_320x480_and_on_the_usual_phones() {
     assert!(problems.is_empty(), "layout problems:\n{}", problems.join("\n"));
 }
 
-/// The Solo hub's five cards (Climb, Endless, Training, Arcade, Quick match) fit a 320 x 480 dp
+/// The Solo hub's six cards (Climb, Endless, Training, Arcade, Rivals, Quick match) fit a 320 x 480 dp
 /// phone: each inside the screen, none over another, and the card text clear of itself.
 #[test]
-fn the_solo_hub_fits_five_cards_at_320x480_and_on_the_usual_phones() {
-    let labels = ["Climb", "Endless", "Training", "Arcade", "Quick match"];
+fn the_solo_hub_fits_six_cards_at_320x480_and_on_the_usual_phones() {
+    let labels = ["Climb", "Endless", "Training", "Arcade", "Rivals", "Quick match"];
     let mut problems = Vec::new();
     for &(w, h, ppp) in SMALL_PHONES.iter().chain(std::iter::once(&TINY)) {
         check(ShotScene::SoloHub, w, h, ppp, &mut problems);
@@ -1433,4 +1436,59 @@ fn the_end_game_button_and_the_only_bots_line_fit_320x480_and_the_usual_phones()
         }
     }
     assert!(problems.is_empty(), "layout problems:\n{}", problems.join("\n"));
+}
+
+#[test]
+fn rivals_show_the_computer_label_and_fit_small_phones() {
+    let mut problems = Vec::new();
+    for &(w, h, ppp) in SMALL_PHONES.iter().chain(std::iter::once(&TINY)) {
+        for scene in [ShotScene::Rivals, ShotScene::RivalScout, ShotScene::RivalResult] {
+            check(scene, w, h, ppp, &mut problems);
+            let r = render(scene, w, h, ppp);
+            assert!(r.texts.iter().any(|t| t.s.to_lowercase().contains("computer")), "{scene:?} at {w}x{h}");
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// Everything drawn, run together: spaced headings are painted a letter at a time.
+fn all_text(r: &Rendered) -> String {
+    r.texts.iter().map(|t| t.s.as_str()).collect::<String>().to_lowercase()
+}
+
+#[test]
+fn the_rivals_list_offers_wall_and_sniper_and_no_league() {
+    for &(w, h, ppp) in SMALL_PHONES.iter().chain(std::iter::once(&TINY)) {
+        let r = render(ShotScene::Rivals, w, h, ppp);
+        let mut cards: Vec<&str> = r.boxed.iter().map(|b| b.0.as_str()).filter(|l| !l.contains("Back") && *l != widgets::TRIAL_BADGE).collect();
+        // A button is noted once for each frame drawn.
+        let mut seen = std::collections::HashSet::new();
+        cards.retain(|l| seen.insert(*l));
+        assert_eq!(cards, ["Computer · Wall", "Computer · Sniper"], "{w}x{h}");
+        for scene in [ShotScene::SoloHub, ShotScene::Rivals, ShotScene::RivalScout, ShotScene::RivalResult] {
+            let text = all_text(&render(scene, w, h, ppp));
+            assert!(!text.contains("rusher") && !text.contains("league"), "{scene:?} at {w}x{h}: {text}");
+        }
+    }
+}
+
+#[test]
+fn the_trial_badge_is_clear_of_everything_on_the_rivals_screens() {
+    for &(w, h, ppp) in SMALL_PHONES.iter().chain(std::iter::once(&TINY)) {
+        for scene in [ShotScene::SoloHub, ShotScene::Rivals, ShotScene::RivalScout, ShotScene::RivalResult] {
+            let r = render(scene, w, h, ppp);
+            let at = format!("{scene:?} at {w}x{h}");
+            assert!(r.texts.iter().any(|t| t.s == widgets::TRIAL_BADGE), "{at}: no badge");
+            let pill = r.boxed.iter().find(|b| b.0 == widgets::TRIAL_BADGE).expect("badge pill").1;
+            assert!(pill.min.x >= 0.0 && pill.max.x <= w && pill.min.y >= 0.0 && pill.max.y <= h, "{at}: {pill:?} leaves the screen");
+            for t in r.texts.iter().filter(|t| t.s != widgets::TRIAL_BADGE) {
+                let core = t.rect.shrink2(egui::vec2(1.0, t.rect.height() * 0.17));
+                assert!(!core.intersects(pill), "{at}: {:?} {:?} is under the badge {pill:?}", t.s, t.rect);
+            }
+            if scene == ShotScene::SoloHub {
+                let card = r.boxed.iter().find(|b| b.0 == "Rivals").expect("Rivals card").1;
+                assert!(card.contains_rect(pill), "{at}: {pill:?} is not on the Rivals card {card:?}");
+            }
+        }
+    }
 }

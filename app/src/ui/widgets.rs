@@ -218,6 +218,33 @@ pub fn header_title(p: &egui::Painter, screen_w: f32, y: f32, text: &str, size: 
     spaced_fit(p, Pos2::new(cx, y), text, font, sz, sz * 0.8, sp, theme::TEXT, span)
 }
 
+/// The badge on a mode on trial. The word is set here only.
+pub const TRIAL_BADGE: &str = "EXPERIMENTAL";
+
+/// The badge's text and pill size, set a little smaller where `max_w` is tight.
+fn trial_badge_layout(p: &egui::Painter, max_w: f32) -> (std::sync::Arc<egui::Galley>, egui::Vec2) {
+    let size = fit_size(p, TRIAL_BADGE, theme::ui_bold, 10.5, 8.5, max_w - 12.0);
+    let text = p.layout_no_wrap(TRIAL_BADGE.to_string(), theme::ui_bold(size), theme::GOLD);
+    let pill = text.size() + egui::vec2(12.0, 5.0);
+    (text, pill)
+}
+
+/// Size of the [`trial_badge`] pill.
+pub fn trial_badge_size(p: &egui::Painter, max_w: f32) -> egui::Vec2 {
+    trial_badge_layout(p, max_w).1
+}
+
+/// [`TRIAL_BADGE`] in a small pill centred on `center`. Returns the pill's rect.
+pub fn trial_badge(p: &egui::Painter, center: Pos2, max_w: f32) -> egui::Rect {
+    let (text, size) = trial_badge_layout(p, max_w);
+    let r = egui::Rect::from_center_size(center, size);
+    p.rect(r, CornerRadius::same((r.height() * 0.5) as u8), theme::GOLD.gamma_multiply(0.12), Stroke::new(1.0_f32, theme::GOLD.gamma_multiply(0.75)), StrokeKind::Inside);
+    let at = r.center() - text.size() * 0.5;
+    contained(TRIAL_BADGE, r, egui::Rect::from_min_size(at, text.size()));
+    p.galley(at, text, theme::GOLD);
+    r
+}
+
 /// A big custom button. Returns the response (check `.clicked()`).
 pub fn neon_button(ui: &mut egui::Ui, rect: egui::Rect, id: &str, label: &str, sub: Option<&str>, style: ButtonStyle, enabled: bool) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
