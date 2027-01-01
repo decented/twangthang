@@ -148,6 +148,11 @@ pub enum ShotScene {
     HostLeft,
     /// The Solo hub (Climb, Endless, Training, Quick match).
     SoloHub,
+    Rivals,
+    RivalScout,
+    RivalLeague,
+    RivalResult,
+    RivalDuel,
     /// The Friends hub (Host, Join, Nearby, Friends).
     Friends,
     /// The people you've played with, with a few demo entries.
@@ -304,6 +309,11 @@ impl ShotScene {
             "invite-toast" | "invite" => ShotScene::InviteToast,
             "host-left" => ShotScene::HostLeft,
             "solo" | "solo-hub" => ShotScene::SoloHub,
+            "rivals" => ShotScene::Rivals,
+            "rival-scout" => ShotScene::RivalScout,
+            "rival-league" => ShotScene::RivalLeague,
+            "rival-result" => ShotScene::RivalResult,
+            "rival-duel" => ShotScene::RivalDuel,
             "friends" => ShotScene::Friends,
             "friends-list" => ShotScene::FriendsList,
             "play-online-intro" => ShotScene::PlayOnlineIntro,

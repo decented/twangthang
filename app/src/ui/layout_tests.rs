@@ -123,6 +123,10 @@ const SCREENS: &[ShotScene] = &[
     ShotScene::AcademyReady,
     ShotScene::HostLeft,
     ShotScene::SoloHub,
+    ShotScene::Rivals,
+    ShotScene::RivalScout,
+    ShotScene::RivalLeague,
+    ShotScene::RivalResult,
     ShotScene::Friends,
     ShotScene::FriendsList,
     ShotScene::ClimbMap,
@@ -1261,11 +1265,11 @@ fn the_arcade_list_shows_all_eight_rows_at_320x480_and_on_the_usual_phones() {
     assert!(problems.is_empty(), "layout problems:\n{}", problems.join("\n"));
 }
 
-/// The Solo hub's five cards (Climb, Endless, Training, Arcade, Quick match) fit a 320 x 480 dp
+/// The Solo hub's six cards (Climb, Endless, Training, Arcade, Rivals, Quick match) fit a 320 x 480 dp
 /// phone: each inside the screen, none over another, and the card text clear of itself.
 #[test]
-fn the_solo_hub_fits_five_cards_at_320x480_and_on_the_usual_phones() {
-    let labels = ["Climb", "Endless", "Training", "Arcade", "Quick match"];
+fn the_solo_hub_fits_six_cards_at_320x480_and_on_the_usual_phones() {
+    let labels = ["Climb", "Endless", "Training", "Arcade", "Rivals", "Quick match"];
     let mut problems = Vec::new();
     for &(w, h, ppp) in SMALL_PHONES.iter().chain(std::iter::once(&TINY)) {
         check(ShotScene::SoloHub, w, h, ppp, &mut problems);
@@ -1433,4 +1437,17 @@ fn the_end_game_button_and_the_only_bots_line_fit_320x480_and_the_usual_phones()
         }
     }
     assert!(problems.is_empty(), "layout problems:\n{}", problems.join("\n"));
+}
+
+#[test]
+fn rivals_show_the_computer_label_and_fit_small_phones() {
+    let mut problems = Vec::new();
+    for &(w, h, ppp) in SMALL_PHONES.iter().chain(std::iter::once(&TINY)) {
+        for scene in [ShotScene::Rivals, ShotScene::RivalScout, ShotScene::RivalLeague, ShotScene::RivalResult] {
+            check(scene, w, h, ppp, &mut problems);
+            let r = render(scene, w, h, ppp);
+            assert!(r.texts.iter().any(|t| t.s.to_lowercase().contains("computer")), "{scene:?} at {w}x{h}");
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }

@@ -4,6 +4,8 @@
 
 use crate::audio::Audio;
 use crate::cli::{Options, ShotScene};
+use crate::game::rivals::Rival;
+use crate::ui::screens::rivals::{Challenge as RivalChallenge, RivalsScreen};
 use crate::engine::{Engine, FrameOut};
 use crate::game::pilot::PilotMode;
 use crate::game::PracticeKind;
@@ -197,6 +199,16 @@ fn first_screen(opts: &Options, profile: &Profile, data_dir: &Path) -> Box<dyn S
         ShotScene::Calibrate => Box::new(CalibrateScreen::new(profile.grip()).with_pilot(Pilot::new(PilotMode::Hold))),
         ShotScene::HostLeft => Box::new(NoticeScreen::host_left()),
         ShotScene::SoloHub => Box::new(SoloScreen::new()),
+        ShotScene::Rivals => Box::new(RivalsScreen::new()),
+        ShotScene::RivalScout => Box::new(RivalsScreen::scout(RivalChallenge::single(Rival::Sniper))),
+        ShotScene::RivalLeague => Box::new(RivalsScreen::scout(RivalChallenge::league())),
+        ShotScene::RivalResult => Box::new(RivalsScreen::demo_result()),
+        ShotScene::RivalDuel => {
+            let mut m = crate::game::PracticeMatch::rival(Rival::Rusher, &profile.name, profile.style, opts.seed.unwrap_or(7));
+            m.set_autopilot(true);
+            m.start();
+            Box::new(crate::ui::screens::game::GameScreen::rival(m, RivalChallenge::single(Rival::Rusher), opts))
+        }
         ShotScene::Friends => Box::new(FriendsScreen::new()),
         ShotScene::FriendsList => Box::new(FriendsListScreen::new()),
         ShotScene::PlayOnlineIntro => Box::new(crate::ui::screens::play_online::PlayOnlineScreen::new(crate::ui::screens::play_online::Return::Friends)),
@@ -508,7 +520,7 @@ fn ready(scene: ShotScene, kind: ScreenKind, stats: Option<SceneStats>, elapsed:
     let s = stats.unwrap_or_default();
     match scene {
         ShotScene::Splash | ShotScene::Home | ShotScene::Setup => true,
-        ShotScene::PracticeDuel | ShotScene::PracticeParty => kind == ScreenKind::Game && (s.max_ball_speed > 0.8 || elapsed > after + 8.0),
+        ShotScene::PracticeDuel | ShotScene::PracticeParty | ShotScene::RivalDuel => kind == ScreenKind::Game && (s.max_ball_speed > 0.8 || elapsed > after + 8.0),
         // The first wells come at 12 s (0.75 s fade): the full picture once they are in,
         // the other halfway through the fade-in.
         ShotScene::Wells => kind == ScreenKind::Game && s.wells_fade >= 1.0 && s.max_ball_speed > 0.5,

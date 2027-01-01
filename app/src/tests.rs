@@ -3959,3 +3959,64 @@ fn tapping_a_spectator_tab_shows_that_player() {
         assert_eq!(g.driver().me().ghost_target(), was);
     }
 }
+
+#[test]
+fn rivals_duels_record_once_and_leave_climb_and_arcade_untouched() {
+    use crate::game::rivals::{Records, Rival};
+    use crate::ui::screens::rivals::Challenge;
+    let mut h = scratch_harness("rivals-duels");
+    h.opts.seed = Some(17);
+    let mut solo = SoloProgress::default();
+    solo.record_climb(1, true, 1, 42_000);
+    solo.record_arcade(ArcadeKind::Juggler, 37);
+    solo.save(&h.data_dir).unwrap();
+    let path = h.data_dir.join("solo.json");
+    let before = std::fs::read(&path).unwrap();
+    let menu = SoloScreen::new().act(SoloAction::Rivals, &mut h.ctx(0.0, 0.0));
+    assert_eq!(kind_of(&menu), Some(ScreenKind::Rivals));
+    for who in Rival::ALL {
+        let Transition::To(mut game) = Challenge::single(who).play(&mut h.ctx(0.0, 0.0)) else { panic!() };
+        assert_eq!(game.kind(), ScreenKind::Game);
+        // No touches. Concede three lives through the real local Duel and result path.
+        for _ in 0..60 * 180 {
+            let tr = game.update(&mut h.ctx(1.0 / 60.0, 0.0));
+            if !tr.is_none() {
+                assert_eq!(kind_of(&tr), Some(ScreenKind::Rivals));
+                break;
+            }
+        }
+        let row = Records::load(&h.data_dir).unwrap().get(who);
+        assert_eq!(row.wins + row.losses, 1, "{who:?}");
+    }
+    let saved = Records::load(&h.data_dir).unwrap();
+    let Transition::To(mut game) = Challenge::league().play(&mut h.ctx(0.0, 0.0)) else { panic!() };
+    let leave = game.as_any_mut().downcast_mut::<GameScreen>().unwrap().leave_match();
+    assert_eq!(kind_of(&leave), Some(ScreenKind::Rivals));
+    assert_eq!(Records::load(&h.data_dir).unwrap(), saved);
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert_eq!(SoloProgress::load_or_default(&h.data_dir).arcade_total(), 37);
+    let _ = std::fs::remove_dir_all(h.data_dir);
+}
+
+#[test]
+fn rivals_records_keep_unknown_or_damaged_saves_intact() {
+    use crate::game::rivals::{Records, Rival};
+    let h = scratch_harness("rivals-records");
+    let dir = &h.data_dir;
+    Records::record(dir, Rival::Wall, true).unwrap();
+    Records::record(dir, Rival::Sniper, false).unwrap();
+    let records = Records::load(dir).unwrap();
+    assert_eq!(records.get(Rival::Wall).wins, 1);
+    assert_eq!(records.get(Rival::Sniper).losses, 1);
+    assert_eq!(records.get(Rival::Rusher), Default::default());
+    let path = dir.join("rivals.json");
+    let mut value = serde_json::to_value(records).unwrap();
+    value["future"] = true.into();
+    for bytes in [serde_json::to_vec(&value).unwrap(), b"{".to_vec()] {
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(Records::record(dir, Rival::Wall, true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+    assert!(!dir.join("solo.json").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}

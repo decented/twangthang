@@ -75,6 +75,8 @@ pub struct GameScreen {
     /// as soon as the ghost may.
     demo_styles: Vec<(Slot, Style)>,
     demo_bumper: bool,
+    rival: Option<super::rivals::Challenge>,
+    rival_result: Option<super::rivals::RivalsScreen>,
 }
 
 /// What has happened so far (screenshot staging conditions read these).
@@ -148,6 +150,25 @@ impl GameScreen {
             end_sent: false,
             demo_styles: Vec::new(),
             demo_bumper: false,
+            rival: None,
+            rival_result: None,
+        }
+    }
+
+    pub(crate) fn rival(m: PracticeMatch, challenge: super::rivals::Challenge, opts: &Options) -> Self {
+        let mut game = Self::with_match(m.into(), opts);
+        game.rival = Some(challenge);
+        game.label_rival();
+        game
+    }
+
+    // The full label is local display text. A session name alone is limited to 12 characters.
+    fn label_rival(&mut self) {
+        if let Some(challenge) = self.rival {
+            let mine = self.pm().my_slot();
+            for (slot, name, _) in &mut self.roster.players {
+                if *slot != mine { *name = format!("Computer · {}", challenge.who.name()); }
+            }
         }
     }
 
@@ -207,10 +228,25 @@ impl GameScreen {
         self.paused = on && self.m.is_some();
     }
 
-    /// Quit the match (online: leave the room) and go home.
+    // Consume the challenge once, before exposing the banner or the pause menu.
+    // A repeated MatchOver or the subsequent Results cannot write a second time.
+    fn decide_rival(&mut self, ctx: &mut Ctx, winner: Option<Slot>) {
+        if let Some(challenge) = self.rival.take() {
+            let won = winner.map(|slot| slot == self.pm().my_slot());
+            self.rival_result = Some(challenge.finish(ctx, won));
+        }
+    }
+
+    /// Leaving after a local decision still shows that result and league progress.
     pub fn leave_match(&mut self) -> Transition {
         if let Some(mut m) = self.m.take() {
             m.leave();
+        }
+        if let Some(result) = self.rival_result.take() {
+            return Transition::To(Box::new(result));
+        }
+        if self.rival.is_some() {
+            return Transition::To(Box::new(super::rivals::RivalsScreen::new()));
         }
         Transition::To(Box::new(super::home::HomeScreen::new()))
     }
@@ -558,6 +594,7 @@ impl Screen for GameScreen {
             let fresh = roster_of(self.pm());
             let new_match = evs.iter().any(|e| matches!(e, SessionEvent::CountdownStarted));
             self.roster = self.roster_with_demo(if new_match { fresh } else { kept_roster(&self.roster, fresh) });
+            self.label_rival();
         }
         self.view = self.build_view();
         for ev in &evs {
@@ -596,6 +633,12 @@ impl Screen for GameScreen {
 
         let over = matches!(self.pm().me().phase(), ClientPhase::Over | ClientPhase::Results);
         if over {
+            if self.rival.is_some() {
+                let client = self.pm().me();
+                if let Some(winner) = client.winner().or_else(|| client.results().map(|r| r.winner)) {
+                    self.decide_rival(ctx, winner);
+                }
+            }
             self.over_for += dt;
             ctx.audio.set_hum(None);
         }
@@ -603,6 +646,9 @@ impl Screen for GameScreen {
             ctx.audio.set_hum(None);
             let m = self.m.take().expect("match");
             ctx.online.platform.set_keep_screen_on(false);
+            if let Some(result) = self.rival_result.take() {
+                return Transition::To(Box::new(result));
+            }
             return Transition::To(Box::new(ResultsScreen::new(m, self.roster.clone(), ctx.opts.clone())));
         }
         Transition::None
@@ -643,7 +689,8 @@ impl Screen for GameScreen {
         let now = self.pm().now();
         // Countdown.
         if let Some(ms) = self.pm().me().countdown_ms(now) {
-            countdown_overlay(&p, Pos2::new(center.x, center.y), ms, "GET READY");
+            let rival = self.rival.map(|r| format!("Computer · {}", r.who.name()));
+            countdown_overlay(&p, Pos2::new(center.x, center.y), ms, rival.as_deref().unwrap_or("GET READY"));
         } else if self.go_flash > 0.0 {
             let a = self.go_flash;
             widgets::shadow_text(&p, Pos2::new(center.x, center.y - 30.0), Align2::CENTER_CENTER, "GO!", theme::title(96.0 * (1.0 + (1.0 - a) * 0.3)), color::player_egui(2).gamma_multiply(a));
@@ -777,6 +824,74 @@ pub fn my_slot(g: &GameScreen) -> Slot {
 #[cfg(test)]
 mod roster_tests {
     use super::*;
+
+    #[test]
+    fn rivals_keep_the_computer_label_through_countdown_and_play() {
+        use crate::game::rivals::Rival;
+        use crate::ui::screens::{rivals::Challenge, test_support::Harness};
+        for who in Rival::ALL {
+            let mut h = Harness::new();
+            let mut m = PracticeMatch::rival(who, "Me", 2u8.into(), 17);
+            m.start();
+            let mut game = GameScreen::rival(m, Challenge::single(who), &h.opts);
+            for _ in 0..240 {
+                assert!(game.update(&mut h.ctx(1.0 / 60.0, 0.0)).is_none());
+            }
+            assert_eq!(game.roster.name(1), format!("Computer · {}", who.name()));
+            assert!(game.pm().practice().is_some());
+        }
+    }
+
+    #[test]
+    fn rivals_banner_back_leave_counts_each_decision_once_including_repeated_events() {
+        use crate::game::rivals::{Records, Rival};
+        use crate::ui::screens::{rivals::Challenge, test_support::{Harness, temp_dir}};
+        for winner in [Some(0), Some(1), None] {
+            let mut h = Harness::new();
+            h.data_dir = temp_dir("rivals-banner");
+            let mut m = PracticeMatch::rival(Rival::Wall, "Me", 2u8.into(), 17);
+            m.start();
+            let mut game = GameScreen::rival(m, Challenge::league(), &h.opts);
+            game.decide_rival(&mut h.ctx(0.0, 0.0), winner);
+            game.over_for = 0.01;
+            assert!(game.rival_result.is_some());
+            game.decide_rival(&mut h.ctx(0.0, 0.0), winner);
+            assert!(game.back(&mut h.ctx(0.0, 0.0)).is_none());
+            assert!(game.paused);
+            let Transition::To(mut screen) = game.leave_match() else { panic!() };
+            assert_eq!(screen.kind(), ScreenKind::Rivals);
+            assert!(screen.update(&mut h.ctx(0.01, 0.0)).is_none());
+            game.release(&mut h.ctx(0.0, 0.0));
+            let row = Records::load(&h.data_dir).unwrap().get(Rival::Wall);
+            assert_eq!(row.wins, u32::from(winner == Some(0)));
+            assert_eq!(row.losses, u32::from(winner == Some(1)));
+            assert_eq!(h.data_dir.join("rivals.json").exists(), winner.is_some());
+            let _ = std::fs::remove_dir_all(&h.data_dir);
+        }
+    }
+
+    #[test]
+    fn rivals_first_real_banner_frame_has_already_saved_the_decision() {
+        use crate::game::rivals::{Records, Rival};
+        use crate::ui::screens::{rivals::Challenge, test_support::{Harness, temp_dir}};
+        let mut h = Harness::new();
+        h.data_dir = temp_dir("rivals-first-frame");
+        let mut m = PracticeMatch::rival(Rival::Wall, "Me", 2u8.into(), 17);
+        m.start();
+        let mut game = GameScreen::rival(m, Challenge::league(), &h.opts);
+        for _ in 0..60 * 180 {
+            assert!(game.update(&mut h.ctx(1.0 / 60.0, 0.0)).is_none());
+            if game.over_for > 0.0 { break; }
+        }
+        assert!(game.over_for > 0.0 && game.over_for < OVER_HOLD);
+        let before = Records::load(&h.data_dir).unwrap();
+        let row = before.get(Rival::Wall);
+        assert_eq!(row.wins + row.losses, 1);
+        game.back(&mut h.ctx(0.0, 0.0));
+        assert!(matches!(game.leave_match(), Transition::To(_)));
+        assert_eq!(Records::load(&h.data_dir).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&h.data_dir);
+    }
 
     /// A player who leaves mid-match (the old host after a takeover) drops
     /// out of the lobby, but their field stays on the HUD as OUT: the card
