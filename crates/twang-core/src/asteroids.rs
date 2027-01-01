@@ -448,6 +448,7 @@ impl Asteroids {
     pub fn valid(&self, epoch: u64, owner: Slot, bumpers: &[crate::Bumper], t: &crate::Tunables) -> bool {
         let view = RockFrame::capture(0, Some(self));
         let mut ids = std::collections::BTreeSet::new();
+        let mut touching = std::collections::BTreeSet::new();
         self.routing && self.exits.is_empty() && self.fixture_serial == 0
             && self.warnings.iter().all(|w| {
                 let e = w.exit;
@@ -461,7 +462,8 @@ impl Asteroids {
             && self.ghosts.iter().zip(bumpers).all(|(&(by, ref rock), b)| {
                 by == b.by && rock.placement == b.serial && rock.source == RockSource::Ghost(by) && rock.placement <= self.last
                     && rock.from == b.pos && rock.at == b.pos && rock.radius == t.bumper_radius
-                    && rock.touching.len() <= 1024
+                    // A ball is in contact with one rock at most.
+                    && rock.touching.len() <= 1024 && rock.touching.iter().all(|id| touching.insert(*id))
             })
             && self.pieces.iter().all(|f| {
                 matches!(f.source, RockSource::Ghost(by) if by < 8 && by != owner)
@@ -689,7 +691,15 @@ impl Asteroids {
         let rock = self.targets_mut().nth(i).unwrap();
         if rock.hp == 0 || rock.touching.contains(&ball.id) { return Knock::Nothing; }
         rock.touching.push(ball.id);
-        self.damage(i, crate::arcade::wall_points(incoming.length()) as u8, None, breaker, 1.0).map_or(Knock::Held, Knock::Broke)
+        let knock = self.damage(i, crate::arcade::wall_points(incoming.length()) as u8, None, breaker, 1.0).map_or(Knock::Held, Knock::Broke);
+        // Coming off this rock ends the ball's contact with any other, however close they
+        // stand, so one shut in between rocks wears them down.
+        if !matches!(knock, Knock::Broke(spare) if spare >= crate::sim::GOES_THROUGH) {
+            for (k, rock) in self.targets_mut().enumerate() {
+                if k != i { rock.touching.retain(|id| *id != ball.id); }
+            }
+        }
+        knock
     }
 
     /// The next number in 0..1 from the asteroids' own seed.

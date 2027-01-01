@@ -806,7 +806,7 @@ fn bumper_reflect(ball: &mut Ball, centre: Vec2, radius: f32, drift: Vec2, t: &T
 
 /// Points a ball must have to spare when it breaks a rock to go straight on. With fewer it
 /// comes back off it. Either way it keeps its speed.
-const GOES_THROUGH: u8 = 3;
+pub(crate) const GOES_THROUGH: u8 = 3;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ArcadePhysics {
@@ -3193,6 +3193,67 @@ mod tests {
             let mut restored: FieldSim = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
             assert_eq!((restored.bumpers(), restored.validate_checkpoint()), (s.bumpers(), Ok(())));
             assert!(!restored.place_ordered(0, 13, 3, Vec2::new(0.5, 0.7)));
+        }
+    }
+
+    /// Rocks placed close round a ball, or round one by a wall, leave it no room to part from
+    /// them. It knocks its way out, whatever its speed and the players' handicap.
+    #[test]
+    fn a_ball_ringed_by_placed_rocks_breaks_out() {
+        let h = 1.0/120.0;
+        for (n, walled) in [(3u32, false), (4, false), (2, true)] {
+            let centre = Vec2::new(if walled { 0.0375 } else { 0.5 }, 1.2);
+            let mut trapped = 0;
+            for k in 0..200 {
+                let mut s = FieldSim::new(FieldLayout::new(Mode::Duel, vec![1]), Tunables::default(), 0);
+                s.enable_match_asteroids();
+                s.set_handicap([5, 10, 15][k % 3]);
+                for i in 0..n {
+                    let turn = if walled { i as f32 * 2.0 - 1.0 } else { k as f32 * 0.37 + i as f32 * std::f32::consts::TAU / n as f32 };
+                    let at = centre + Vec2::from_angle(turn) * (0.084 + 0.0005 * (k % 5) as f32);
+                    assert!(s.place_ordered(0, i + 1, 2 + (i % 2) as u8, at));
+                }
+                s.spawn_ball_at(7, centre, Vec2::from_angle(k as f32 * 1.91) * (0.9 + 0.1 * (k % 20) as f32), None);
+                let out = (0..120 * 3).any(|_| {
+                    s.step(h);
+                    assert_eq!(s.validate_checkpoint(), Ok(()));
+                    s.ball(7).is_none_or(|b| b.pos.distance(centre) > 0.15)
+                });
+                trapped += usize::from(!out);
+            }
+            assert_eq!(trapped, 0, "of 200 still inside {n} rocks after 3 s");
+        }
+    }
+
+    #[test]
+    fn a_saved_ball_in_contact_with_two_rocks_is_refused() {
+        let mut s = FieldSim::new(FieldLayout::new(Mode::Duel, vec![1]), Tunables::default(), 0);
+        s.enable_match_asteroids();
+        for (serial, y) in [(1, 1.2), (2, 1.5)] { assert!(s.place_ordered(0, serial, 3, Vec2::new(0.5, y))); }
+        s.spawn_ball_at(7, Vec2::new(0.5, 1.116), Vec2::Y, None);
+        s.step(1.0/120.0);
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(text.contains("\"touching\":[7]"), "{text}");
+        assert_eq!(s.validate_checkpoint(), Ok(()));
+        let bad: FieldSim = serde_json::from_str(&text.replace("\"touching\":[]", "\"touching\":[7]")).unwrap();
+        assert!(bad.validate_checkpoint().is_err());
+    }
+
+    /// Slow or fast, full on or just brushing it, one meeting with one rock is one hit.
+    #[test]
+    fn one_meeting_with_a_rock_is_one_hit() {
+        let h = 1.0/120.0;
+        for tenths in [5u8, 10, 15] {
+            for k in 0..60 {
+                let across = 0.0849 * (k as f32 / 59.0);
+                for speed in [0.5, 0.9, 1.6] {
+                    let mut s = one_rock(true, 5, 0.05);
+                    s.set_handicap(tenths);
+                    s.spawn_ball_at(7, Vec2::new(0.5 + across, 1.08), Vec2::Y * speed, None);
+                    let hits = (0..120).flat_map(|_| s.step(h)).filter(|e| matches!(e, FieldEvent::BumperHit { .. })).count();
+                    assert!(hits == 1 || hits == 0 && across > 0.08, "{across} {speed}: {hits}");
+                }
+            }
         }
     }
 
