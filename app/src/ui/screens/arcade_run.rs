@@ -366,7 +366,7 @@ impl ArcadeRunScreen {
             }
             hands.to_vec()
         } else {
-            ctx.thumbs.field_points(self.game.sim().shard_hazard()).into_iter().map(|p| vp.to_field(p)).collect()
+            ctx.thumbs.points().into_iter().map(|p| vp.to_field(p)).collect()
         };
         self.thumbs_field = touches.clone();
         self.game.set_touches(&touches);

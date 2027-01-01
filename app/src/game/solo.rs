@@ -84,7 +84,7 @@ impl Sector {
         match self {
             Sector::Orbit => ("Welcome to the Climb", "Beat the bots, one level at a time. Some levels are challenges: no opponent, a clock and a goal. Start with slow balls."),
             Sector::Nebula => ("Gravity wells", "Wells bend every ball that comes near. Some come and go, some stay where they are. Use them."),
-            Sector::Singularity => ("Space rocks", "Glowing rocks now sit in the field. They bounce any ball, yours and theirs. Bank your shots off them."),
+            Sector::Singularity => ("Space rocks", "Glowing rocks now sit in the field. They bounce any ball, yours and theirs. Bank a shot off them, or blast through with a hard one."),
             Sector::Pulsar => ("More balls", "Two balls, then three, at once. Wells and rocks stay in play, and some rocks start to drift."),
             Sector::Quasar => ("Fast and moving", "Balls come in fast, and some targets move. Be early."),
             Sector::EventHorizon => ("Everything", "Wells, drifting rocks, three balls, fast play, and Ace bots. This is the end of the Climb."),
@@ -511,9 +511,9 @@ impl SoloProgress {
     fn arcade_key(k: ArcadeKind) -> String {
         match k {
             // Keep all six unchanged boards. Retain earlier Shatter
-            // and Pile Up scores outside the destructible-rock total.
-            ArcadeKind::Pegs => "shatter@3".to_owned(),
-            ArcadeKind::PileUp => "pileup@5".to_owned(),
+            // and Pile Up scores outside the total for the present rock rules.
+            ArcadeKind::Pegs => "shatter@4".to_owned(),
+            ArcadeKind::PileUp => "pileup@6".to_owned(),
             ArcadeKind::Fog => "nebula@1".to_owned(),
             _ => format!("{}@{ARCADE_SCORING}", k.board()),
         }
@@ -999,8 +999,8 @@ mod tests {
         assert_eq!(again.arcade_total(), 84);
         assert_eq!(again.arcade["fog"], 23);
         assert_eq!(again.arcade["nebula@1"], 14);
-        assert_eq!(again.arcade["shatter@3"], 10);
-        assert_eq!(again.arcade["pileup@5"], 10);
+        assert_eq!(again.arcade["shatter@4"], 10);
+        assert_eq!(again.arcade["pileup@6"], 10);
         assert_eq!(q.previous_arcade_total(), 71);
         assert_eq!(SoloProgress::default().arcade_scoring, ARCADE_SCORING);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1012,7 +1012,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("solo.json"), br#"{"version":2,"arcade_scoring":3,
             "arcade":{"squeeze":236,"pileup":69,"fog":23,"pegs":55,"shatter@1":309,
-            "shatter@2":77,"pileup@4":88,
+            "shatter@2":77,"pileup@4":88,"shatter@3":43,"pileup@5":31,
             "pileup@3":16,"squeeze@3":55,"juggler@3":31,"speedball@3":7,
             "bullseye@3":38,"nebula@1":26,"orbit@3":9,"future@8":700},
             "endless":{"best_score":17,"peak_level":11}}"#).unwrap();

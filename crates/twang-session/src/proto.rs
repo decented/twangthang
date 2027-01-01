@@ -42,8 +42,9 @@ use twang_core::{BallEntry, BallId, Exit, FieldSnapshot, Mode, Slot, Tunables, V
 /// (`ToClient::HostKey`, appended last).
 /// v15: `LinkKind::Relayed`, appended last (a player who came in through the host's relay).
 /// v16: ordered ghost placement and destructible rock frames. No v15 fallback.
-/// v17: asteroid chunks fly on from whatever broke the rock, each at its own slower speed,
-/// and a rock frame gives each one's breaker heading. No v16 fallback.
+/// v17: asteroid chunks fly on from whatever broke the rock, each at its own slower speed
+/// (at most half that of the fastest shot), and a rock frame gives each one's breaker
+/// heading. No v16 fallback.
 pub const PROTO_VERSION: u8 = 17;
 /// Largest encoded message, version byte included.
 pub const MAX_MSG: usize = 1024;

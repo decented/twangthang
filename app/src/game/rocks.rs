@@ -164,30 +164,9 @@ pub fn draw_tail(canvas: &mut Canvas, r: &Rock, map: impl Fn(Vec2) -> Vec2, scal
     }
 }
 
-/// The cues and bursts of a full or a rotated miniature field, under its chunks.
+/// The pops and bursts of a full or a rotated miniature field, under its chunks.
 /// The caller clips this draw span to its viewport, including partial bursts.
 pub(crate) fn draw_effects(canvas: &mut Canvas, v: &super::FieldView, map: impl Fn(Vec2) -> Vec2, scale: f32, dim: f32) {
-    // Keep the landing point fixed. The stem always ends at the moving
-    // arrowhead, aligned with the actual incoming velocity after rotation.
-    for &(pos, dir, progress) in &v.shard_warnings {
-        let start = map(pos + dir * 0.045);
-        let tip = map(pos + dir * (0.22 + 0.16 * progress));
-        let axis = (tip - start).normalize_or_zero();
-        let across = Vec2::new(-axis.y, axis.x);
-        let wing = (scale * 0.052).clamp(3.0, 15.0);
-        let base = tip - axis * wing;
-        let radius = (scale * 0.008).clamp(1.5, 3.0);
-        let amber = Rgba::hex(0xffae38).intensity(dim * (1.0 + 0.25 * progress));
-        canvas.glow_line(start, tip, radius * 3.5, amber.intensity(0.24));
-        // Outline the entire arrow before its fill so the joints stay solid
-        // and the direction remains legible over bright lanes and wells.
-        for (r, color) in [(radius + 1.4, Rgba::hex(0x140d19)), (radius, amber)] {
-            canvas.capsule(start, tip, r, color, 0.0);
-            for sign in [-1.0, 1.0] {
-                canvas.capsule(base + across * (sign * wing * 0.85), tip, r, color, 0.0);
-            }
-        }
-    }
     for &(pos, age) in &v.shard_pops {
         let t = age / 0.16;
         let c = map(pos);
@@ -222,20 +201,30 @@ pub(crate) fn draw_effects(canvas: &mut Canvas, v: &super::FieldView, map: impl 
     }
 }
 
-/// The chunks of a miniature field, where a piece of rock would be a speck: small plain chips.
+/// A tint at full strength, with a little white in it, so that what glows in a dark colour is as
+/// easy to see as the rest. `shapes.wgsl` does the same to the rim of a piece.
+fn glowing(c: Rgba) -> Rgba {
+    let [r, g, b, _] = c.0;
+    c.intensity(1.0 / r.max(g).max(b).max(0.02)).whiten(0.1)
+}
+
+/// The chunks of a miniature field, where a piece of rock would be a speck: small plain chips,
+/// each with a bright edge and a glow round it.
 /// Derive the tumble from the flight vector and simulation age, without sampling or advancing
 /// any RNG.
 pub(crate) fn draw_chips(canvas: &mut Canvas, v: &super::FieldView, map: impl Fn(Vec2) -> Vec2, dim: f32, roster: &dyn super::Looks) {
     for chip in &v.fragments {
-        let color = match chip.source {
+        let color = glowing(match chip.source {
             RockSource::Fixture(b) => tint(look_of(&b)),
             RockSource::Ghost(by) => roster.rgba(by),
-        };
+        });
         let dir = chip.velocity.y.atan2(chip.velocity.x);
         let facet = (dir * 7.0).sin().abs();
         let spin = (14.0 + 9.0 * facet) * if chip.velocity.x < 0.0 { -1.0 } else { 1.0 };
         let angle = dir + spin * chip.age;
-        canvas.chip(map(chip.pos), 1.9, angle, facet, color.whiten(0.16).intensity(1.32 * dim));
+        let at = map(chip.pos);
+        canvas.glow(at, 4.5, color.intensity(0.35 * dim));
+        canvas.chip(at, 1.9, angle, facet, color.intensity(1.3 * dim));
     }
 }
 
@@ -289,7 +278,7 @@ pub(crate) fn pivot(cell: u8, turn: f32) -> Vec2 {
 }
 
 /// The chunks of a full-size field: each one a piece of the rock it came from, starting in its
-/// place there and easing onto its flight, tumbling as its broken edges cool.
+/// place there and easing onto its flight, tumbling, with a glowing edge all round it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_pieces(
     canvas: &mut Canvas, v: &super::FieldView, breaks: &mut Breaks, time: f32, map: impl Fn(Vec2) -> Vec2, scale: f32, roster: &dyn super::Looks,
@@ -306,7 +295,7 @@ pub(crate) fn draw_pieces(
         };
         let radius = radius * scale;
         let turn = breaks.turn(chip, look, time);
-        // One from another field left its rock there: it comes in cooling and on its flight.
+        // One from another field left its rock there: it comes in whole and on its flight.
         let (cell, age, out) = match chip.heading {
             Some(heading) => (cell_of(chip.index, turn, heading), chip.age, 1.0 - smoothstep(0.0, EASE_SECS, chip.age)),
             None => (chip.index % CELLS as u8, chip.age + EASE_SECS, 0.0),
@@ -320,8 +309,9 @@ pub(crate) fn draw_pieces(
         let (rate, way) = (spark01(look, chip.index as i64, 5), spark01(look, chip.index as i64, 6));
         let tumble = (1.5 + 2.5 * rate) * if way < 0.5 { -1.0 } else { 1.0 };
         pieces.push((at, radius, look, turn + tumble * chip.age, cell, apart, left, right));
-        // At first the five glows add up to the rock's own.
-        canvas.glow(at, radius * (1.7 - 0.5 * apart), own.intensity(0.045 + 0.2 * apart));
+        // At first the five glows add up to the rock's own. Each has its own almost at once.
+        let lit = smoothstep(0.0, 0.05, age);
+        canvas.glow(at, radius * (1.7 - 0.5 * apart), own.lerp(glowing(own), lit).intensity(0.045 + 0.155 * lit));
     }
     for (at, radius, look, turn, cell, apart, left, right) in pieces {
         canvas.rock_piece(at, radius, turn.rem_euclid(TAU), seed_of(look), breathe(look, time), cell, apart, left, right);
@@ -442,13 +432,15 @@ mod tests {
             for p in &pieces {
                 assert_eq!((p.color, p.b[1], p.radius), (tint(7).0, 7.0, 0.05 * 165.0));
             }
-            // A miniature field keeps its small plain chips.
+            // A miniature field keeps its small plain chips, each in a glow.
             let mut mini = Canvas::new();
             draw_chips(&mut mini, &view, |p| p * 56.0, 1.0, &StyledRoster::default());
-            assert_eq!(mini.len(), 5);
-            assert!(mini.items.iter().all(|it| it.kind == crate::render::Kind::Chip as u32
-                && it.radius == 1.9 && it.color == tint(7).whiten(0.16).intensity(1.32).0));
-            (pieces.iter().map(|p| p.b[0]).collect::<Vec<_>>(), mini.items[0].b[0])
+            assert_eq!(mini.len(), 10);
+            for (i, it) in mini.items.iter().enumerate() {
+                let (kind, radius, k) = if i % 2 == 0 { (crate::render::Kind::Glow, 4.5, 0.35) } else { (crate::render::Kind::Chip, 1.9, 1.3) };
+                assert_eq!((it.kind, it.radius, it.color), (kind as u32, radius, glowing(tint(7)).intensity(k).0));
+            }
+            (pieces.iter().map(|p| p.b[0]).collect::<Vec<_>>(), mini.items[1].b[0])
         };
         let (first, chip) = render(&sim);
         for _ in 0..6 { sim.step(1.0 / 120.0); }

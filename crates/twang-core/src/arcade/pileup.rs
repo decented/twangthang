@@ -263,19 +263,21 @@ mod tests {
 
     #[test]
     fn tight_roof_ricochet_only_pays_for_live_surfaces() {
-        for (y, speed, expected) in [(1.86, 4.8, 20), (1.872, 1.6, 8)] {
+        for (y, speed, steps, expected) in [(1.86, 3.2, 6, 7), (1.86, 4.8, 6, 10), (1.872, 1.6, 3, 8)] {
             let mut g = PileUp::new(4);
             g.core.first_drop = 0.0;
             let pos = Vec2::new(0.25, y);
             g.core.extras.bumpers.push(StaticBumper::still(pos, 0.05));
             g.placed.push(pos);
             g.core.apply();
-            g.core.sim.spawn_ball_at(1, Vec2::new(0.25, if speed > 4.0 { 1.955 } else { 1.960 }), -Vec2::Y * speed, None);
-            for _ in 0..3 { g.step(1.0 / 120.0); }
-            // Lethal first hit removes the third surface. The slower case
-            // reaches the roof and separates even though the endpoint does not.
+            g.core.sim.spawn_ball_at(1, Vec2::new(0.25, if speed > 2.0 { 1.955 } else { 1.960 }), -Vec2::Y * speed, None);
+            for _ in 0..steps { g.step(1.0 / 120.0); }
+            // Lethal first hit removes the third surface: the ball comes back to
+            // the roof, or goes on down through the rock with more to spare. The
+            // slowest case reaches the roof and separates even though the
+            // endpoint does not.
             assert_eq!(g.score(), expected);
-            if speed > 4.0 {
+            if speed > 2.0 {
                 assert!(g.placed.is_empty());
             } else {
                 assert_eq!(g.sim().rock_hp(0), 0);
@@ -285,24 +287,28 @@ mod tests {
 
     #[test]
     fn ricochet_uses_arrival_speed_and_contacts_must_separate() {
-        let mut g = PileUp::new(4);
-        g.core.first_drop = 100.0;
-        let p = Vec2::new(0.5, 1.6);
-        g.core
-            .extras
-            .bumpers
-            .push(StaticBumper::still(p, BUMPER_RADIUS));
-        g.core.apply();
-        g.core
-            .sim
-            .spawn_ball_at(1, Vec2::new(0.5, 1.7), -Vec2::Y * 4.8, None);
-        g.step(0.01);
-        assert_eq!(g.score(), wall_points(4.8));
-        assert!(g.core.extras.bumpers.is_empty());
-        assert_eq!(g.sim().fragments().count(), 5);
-        assert_eq!(g.score(), 10);
-        g.step(0.25);
-        assert!(g.score() > 10);
-        assert_eq!(g.returns(), 0);
+        // Broken with a little to spare the ball comes back to the roof, with
+        // more it goes on down.
+        for (speed, points, later) in [(3.2, 6, 7), (4.8, 10, 10)] {
+            let mut g = PileUp::new(4);
+            g.core.first_drop = 100.0;
+            let p = Vec2::new(0.5, 1.6);
+            g.core
+                .extras
+                .bumpers
+                .push(StaticBumper::still(p, BUMPER_RADIUS));
+            g.core.apply();
+            g.core
+                .sim
+                .spawn_ball_at(1, Vec2::new(0.5, 1.7), -Vec2::Y * speed, None);
+            g.step(0.01);
+            assert_eq!(wall_points(speed), points);
+            assert_eq!(g.score(), points);
+            assert!(g.core.extras.bumpers.is_empty());
+            assert_eq!(g.sim().fragments().count(), 5);
+            g.step(0.35);
+            assert_eq!(g.score(), later);
+            assert_eq!(g.returns(), 0);
+        }
     }
 }

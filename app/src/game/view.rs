@@ -54,7 +54,6 @@ pub struct FieldView {
     pub ghost_placement: Vec<u32>,
     pub ghost_radius: f32,
     pub fragments: Vec<twang_core::ChipView>,
-    pub shard_warnings: Vec<(Vec2, Vec2, f32)>,
     pub shard_pops: Vec<(Vec2, f32)>,
     pub rock_bursts: Vec<(Vec2, u8, f32)>,
     pub incoming: Vec<IncomingWarning>,
@@ -107,7 +106,6 @@ impl FieldView {
             fragments: sim.chip_views()
                 .map(|c| twang_core::ChipView { pos: c.pos + c.velocity * lead, age: c.age + lead, ..c })
                 .collect(),
-            shard_warnings: sim.shard_warnings().collect(),
             shard_pops: sim.shard_pops().to_vec(),
             rock_bursts: sim.rock_bursts().to_vec(),
             incoming,
@@ -165,7 +163,6 @@ impl FieldView {
             ghost_hp: snap.rocks.live.iter().map(|r| r.1).collect(),
             ghost_placement: snap.rocks.live.iter().map(|r| r.0).collect(),
             fragments: snap.rocks.chips().collect(),
-            shard_warnings: vec![],
             shard_pops: vec![],
             rock_bursts: snap.rocks.bursts().collect(),
             incoming: Vec::new(),

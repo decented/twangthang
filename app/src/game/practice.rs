@@ -181,8 +181,8 @@ impl SkillBot {
             return;
         }
         if let Some(sim) = session.sim() {
-            let hands = self.bot.match_touches(sim, dt);
-            session.set_touches(hands.as_ref().map_or(&[][..], |pair| &pair[..]));
+            let hands = self.bot.update(sim, dt);
+            session.set_touches(&hands);
         }
     }
 }

@@ -101,9 +101,9 @@ fn play_to_results(w: &mut World) {
 /// now ends in well under 3:00, so this one stops early to test attrition.)
 #[test]
 fn eight_bots_at_150ms_with_5pct_lossy_loss_run_clean_then_attrition_ends_it() {
-    // (Seed picked so that a leaver is holding a ball when it goes; the obstacles reshuffled play in v0.6.0.)
+    // (Seed picked so that a leaver is holding a ball when it goes; the obstacles reshuffled play in v0.6.0, and balls going through broken rocks did again.)
     let link = LoopbackConfig { latency_ms: 150, jitter_ms: 30, lossy_loss: 0.05 };
-    let mut w = World::new(8, link, 0x7A47);
+    let mut w = World::new(8, link, 0x7A48);
     w.host.start(w.now()).unwrap();
     w.run_until(30_000, |_| false);
     w.assert_clean();

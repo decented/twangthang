@@ -844,6 +844,19 @@ fn asteroid_break_frames() -> Result<(), String> {
     write_png(&root.join("all-rocks.png"), 1200, 1200, &a)?;
     write_png(&root.join("all-pieces.png"), 1200, 1200, &b)?;
     assert!(off < 97 * 8, "the break shows");
+    assert!(a.iter().any(|&v| v > 200), "nothing was drawn");
+
+    // The five pieces as they leave and settle, in every colour and in some very dark ones.
+    let mut tints = Canvas::new();
+    for (row, hex) in rocks::EMBERS.into_iter().chain([0x141450, 0x3a0a0a, 0x0a2a10, 0x222222]).enumerate() {
+        for (col, age) in [0.05f32, 0.15, 0.4, 1.0].into_iter().enumerate() {
+            for n in 0..5 {
+                let at = Vec2::new(50.0 + 100.0 * col as f32 + 18.0 * (n as f32 - 2.0), 20.0 + 40.0 * row as f32);
+                tints.rock_piece(at, 17.0, 0.9 * n as f32, row as f32, 1.0, n, 1.0 - (-age / 0.35).exp(), Rgba::hex(hex), Rgba::hex(hex));
+            }
+        }
+    }
+    write_png(&root.join("tints.png"), 1200, 1200, &render(&tints, side, 3.0, 0.0)?)?;
 
     let roster = StyledRoster::default();
     let h = 1.0 / 120.0;
@@ -984,7 +997,7 @@ fn asteroid_edge_pixels() -> Result<(), String> {
         edges.rock_bursts.push((p - dir * 0.03, 5, 0.07));
         for (index, distance) in [(0, 0.0), (3, 0.08)] {
             edges.fragments.push(ChipView {
-                pos: p + dir * distance, velocity: dir * 4.0, age: 0.07, source: RockSource::Ghost(2),
+                pos: p + dir * distance, velocity: dir * 2.2, age: 0.07, source: RockSource::Ghost(2),
                 placement: 1, index, heading: Some(dir),
             });
         }
@@ -1043,7 +1056,7 @@ mod shard_receipt {
     use crate::ui::hud::{draw_mini_field, HudLayout, HUD_H};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
-    use twang_core::{BandState, FieldEvent, Mode, RockSource, ShardExit, SnapReason};
+    use twang_core::{BandState, FieldEvent, Mode, RockSource, ShardExit};
     use twang_session::proto::{self, MatchPhase, MatchStateView, PlayerState, StartInfo, ToClient, ToHost};
     use twang_session::transport::{ClientNetEvent, ClientTransport};
     use twang_session::{BotPlayer, ClientSession, SessionEvent};
@@ -1090,7 +1103,7 @@ mod shard_receipt {
         fn deliver(&self, to: u8, slope: f32) {
             self.push(ToClient::Shards { delivery: 1, chips: vec![ShardExit {
                 epoch: 42, from: 1-to, to, lane: (0,1), x: 0.5, source: RockSource::Ghost(2),
-                placement: 5 + u32::from(to), index: 2, velocity: Vec2::new(-slope, 1.0).normalize() * 4.0,
+                placement: 5 + u32::from(to), index: 2, velocity: Vec2::new(-slope, 1.0).normalize() * 2.2,
                 power: 5, secondary: false,
             }] });
         }
@@ -1108,15 +1121,15 @@ mod shard_receipt {
         }
     }
 
-    fn snaps(events: &[SessionEvent]) -> usize {
-        events.iter().filter(|e| matches!(e,
-            SessionEvent::Field(FieldEvent::BandSnapped { reason: SnapReason::Fragment, .. }))).count()
+    fn snapped(events: &[SessionEvent]) -> bool {
+        events.iter().any(|e| matches!(e, SessionEvent::Field(FieldEvent::BandSnapped { .. })))
     }
 
     #[test]
     fn simultaneous_and_bot() {
         // Identical late reliable deliveries, duplicate on the next frame,
         // suppress all thumbnail traffic during the launch/contact window.
+        // Each band takes its fragment and stays up.
         for bot_seat in [false, true] {
             let mut seats = [Link::seat(0), Link::seat(1)];
             let mut bot = BotPlayer::new(Difficulty::Normal, 77);
@@ -1131,26 +1144,28 @@ mod shard_receipt {
                     } else {
                         s.set_touches(&[Vec2::new(0.21,0.25),Vec2::new(0.79,0.25)]);
                     }
-                    let count = snaps(&s.update(now));
-                    if bot_seat && i == 1 && matches!(tick,30|60|69|80|100) {
+                    assert!(!snapped(&s.update(now)));
+                    if bot_seat && i == 1 && matches!(tick,30|60|80|100|115) {
                         bot_states.push((now,s.sim().unwrap().band_state()));
                     }
                     if tick == 31 { assert_eq!(s.sim().unwrap().shard_warnings().count(),1); }
-                    for _ in 0..count { hits[i].push(now); }
+                    let f = s.sim().unwrap();
+                    if hits[i].is_empty() && !f.shard_pops().is_empty() { hits[i].push(now); }
+                    if tick > 1 { assert!(!matches!(f.band_state(),BandState::Snapped | BandState::Cooldown)); }
                 }
                 for i in 0..2 {
                     seats[i].0.relay(&seats[1-i].0, (65..=90).contains(&tick));
                 }
             }
-            eprintln!("bot_seat={bot_seat} fragment snaps ms={hits:?} sampled_bot_band={bot_states:?}");
+            eprintln!("bot_seat={bot_seat} fragment pops ms={hits:?} sampled_bot_band={bot_states:?}");
             assert_eq!(hits[0].len(),1);
             assert!(hits[0][0] >= 1500 + 650);
             if !bot_seat { assert_eq!(hits[0],hits[1]); }
             for (i,(_,s)) in seats.iter().enumerate() {
-                assert!(hits[i].len() <= 1 && !s.sim().unwrap().shard_hazard());
+                assert!(hits[i].len() == 1 && !s.sim().unwrap().shards_live());
                 let pair = &s.snapshots()[&(1-i as u8)];
                 assert!(pair.latest.1 > 2500);
-                if !bot_seat { assert_eq!(pair.latest.0.band.as_ref().unwrap().state, BandState::Snapped); }
+                if !bot_seat { assert_eq!(pair.latest.0.band.as_ref().unwrap().state, BandState::Taut); }
             }
         }
     }
@@ -1172,9 +1187,9 @@ mod shard_receipt {
             let mini = HudLayout::mini_field(HudLayout::new(&vp,2).cards[0]);
             let target = Offscreen::new(&gpu.device,w,h);
             for hz in [30u64,60] {
-                for (action, slope) in [("snap",0.0),("lift",0.0),("pinch",0.0),("left",-0.5),("right",0.5)] {
+                for (action, slope) in [("taut",0.0),("lift",0.0),("pinch",0.0),("left",-0.5),("right",0.5)] {
                     // The oblique cases use lifted hands so the shard can run
-                    // out through the side after crossing the visible cue.
+                    // out through the side or the floor.
                     let lift = matches!(action, "lift" | "left" | "right");
                     let heading = Vec2::new(slope,-1.0).normalize();
                     let (wire,mut client) = Link::seat(0);
@@ -1184,16 +1199,14 @@ mod shard_receipt {
                     thumbs.set_screen(screen);
                     thumbs.advance_clock(0.0);
                     let mut last = 1000;
-                    let mut cue: Option<u64> = None;
                     let mut launch = None;
                     let mut end = None;
                     let mut remote_seen = false;
-                    let mut count = 0;
                     let mut pop = false;
                     let label = format!("{w}x{h}-{hz}hz-{action}");
                     // Synthetic send at 1.0 s, delivery at 1.5 s. No warning clock
                     // runs in transit. Maximum speed, highest touch row.
-                    for tick in 1..=2*hz {
+                    for tick in 1..=3*hz {
                         let now = 1000 + tick*1000/hz;
                         let previous = last;
                         let dt = (now-last) as f32 / 1000.0;
@@ -1207,52 +1220,46 @@ mod shard_receipt {
                             if react && lift { thumbs.touch(id,TouchPhase::Ended,pos(0.29)); }
                             if react && action == "pinch" { thumbs.touch(id,TouchPhase::Moved,pos(0.1)); }
                         }
-                        let pts: Vec<_> = thumbs.field_points(client.sim().unwrap().shard_hazard())
+                        let pts: Vec<_> = thumbs.points()
                             .into_iter().map(|p| vp.to_field(p)).collect();
                         client.set_touches(&pts);
                         let events = client.update(now);
-                        count += snaps(&events);
+                        assert!(!snapped(&events));
                         wire.relay(&watch,false);
                         observer.update(now);
                         let sim = client.sim().unwrap();
                         let local = FieldView::from_sim(sim,0.0,vec![]);
                         let snap = observer.snapshots()[&0].interpolated(now);
                         let remote = FieldView::from_snapshot(&snap,observer.layout_of(0).unwrap(),&t);
-                        assert!(remote.shard_warnings.is_empty() && remote.shard_pops.is_empty());
+                        assert!(remote.shard_pops.is_empty());
                         for e in &events { scene.on_event(e,Some(&local),&roster,&audio,&mut haptics); }
                         scene.update(dt,Some(&local),&roster);
                         pop |= !local.shard_pops.is_empty();
-                        if now < 1500 { assert!(!sim.shard_hazard()); continue; }
+                        if now < 1500 { assert!(!sim.shards_live()); continue; }
                         if !local.fragments.is_empty() && launch.is_none() {
                             launch = Some(now);
-                            assert!(now - cue.unwrap() >= 650);
-                            assert!((local.fragments[0].velocity - heading * 4.0).length() < 0.001);
+                            assert!(now - 1500 >= 650);
+                            assert!((local.fragments[0].velocity - heading * 2.2).length() < 0.001);
                         }
-                        if now == 2600 {
+                        if now == 3500 {
                             match action {
-                                "snap" => assert_eq!(snap.band.as_ref().unwrap().state,BandState::Snapped),
+                                "taut" => assert_eq!(snap.band.as_ref().unwrap().state,BandState::Taut),
                                 "lift" | "left" | "right" => assert!(snap.band.is_none()),
                                 _ => assert_eq!(snap.band.as_ref().unwrap().state,BandState::Overcharged),
                             }
                         }
-                        let stage = if now == 1500 {
-                            assert_eq!(local.shard_warnings.len(),1);
-                            let (_,dir,p) = local.shard_warnings[0];
-                            assert!((dir - heading).length() < 0.001 && p == 0.0);
-                            "cue"
-                        } else if now == 2000 {
-                            assert!(local.shard_warnings[0].2 > 0.5);
+                        // Nothing on the field announces it: it can do no harm.
+                        let stage = if now == 2000 {
+                            assert!(sim.shard_warnings().count() == 1 && local.fragments.is_empty());
                             "ready"
                         } else if !remote_seen && !remote.fragments.is_empty() {
                             remote_seen = true;
                             "flight"
-                        } else if end.is_none() && !sim.shard_hazard() {
+                        } else if end.is_none() && !sim.shards_live() {
                             end = Some(now);
-                            let first = cue.unwrap();
-                            assert!(previous - first >= 650);
-                            eprintln!("{label} contact_or_exit_window_ms=({},{}]",previous-first,now-first);
+                            eprintln!("{label} contact_or_exit_window_ms=({},{}]",previous-1500,now-1500);
                             "outcome"
-                        } else if now == 2600 {
+                        } else if now == 3500 {
                             "settled"
                         } else { continue };
                         // Composite the receiver and a different phone's real OppCard
@@ -1271,69 +1278,26 @@ mod shard_receipt {
                         };
                         let pixels = render(&local,&remote)?;
                         write_png(&root.join(format!("{label}-{stage}-{now}.png")),w,h,&pixels)?;
-                        if matches!(stage,"cue"|"ready"|"flight") {
-                            let mut a = local.clone();
-                            let mut b = remote.clone();
-                            let bounds = if stage != "flight" {
-                                a.shard_warnings.clear();
-                                vp.field
-                            } else {
-                                b.fragments.clear();
-                                mini
-                            };
-                            let control = render(&a,&b)?;
-                            let mut bright = 0;
-                            let mut peak = 0;
-                            let mut rows = (h,0);
-                            // Require visible pixels at the true leading point
-                            // and BOTH trailing wings, at receipt and in motion.
-                            let mut marks = [false; 3];
-                            let arrow = local.shard_warnings.first().map(|&(origin, _, progress)| {
-                                let tip = vp.to_screen(origin + heading * (0.22 + 0.16 * progress));
-                                let axis = Vec2::new(heading.x,-heading.y);
-                                let across = Vec2::new(-axis.y,axis.x);
-                                let size = (vp.scale() * 0.052).clamp(3.0,15.0);
-                                let back = tip - axis * size;
-                                [tip, back + across * (0.85 * size), back - across * (0.85 * size)]
-                            });
-                            for (i,(p,q)) in pixels.chunks_exact(4).zip(control.chunks_exact(4)).enumerate() {
-                                let x = i as u32 % w;
-                                let y = i as u32 / w;
-                                let xy = Vec2::new(x as f32+0.5,y as f32+0.5);
-                                if !bounds.contains(xy) { continue; }
-                                // Encoded RGB brightness difference, not a claim
-                                // about physical panel brightness or accessibility.
-                                let value = |c: &[u8]| (54*c[0] as i32+183*c[1] as i32+19*c[2] as i32)/256;
-                                let delta = value(p)-value(q);
-                                peak = peak.max(delta);
-                                if delta >= 24 {
-                                    bright += 1;
-                                    rows = (rows.0.min(y),rows.1.max(y));
-                                    if let Some(points) = arrow {
-                                        for (mark,point) in marks.iter_mut().zip(points) {
-                                            *mark |= xy.distance(point) <= 2.0;
-                                        }
-                                    }
-                                }
-                            }
-                            eprintln!("{label} {stage} t={now} brighter_pixels={bright} peak={peak} rows={rows:?}");
+                        if stage == "flight" {
+                            // The other phone's small view of it is there to be seen.
+                            let mut gone = remote.clone();
+                            gone.fragments.clear();
+                            let control = render(&local,&gone)?;
+                            // Encoded RGB brightness difference, not a claim
+                            // about physical panel brightness or accessibility.
+                            let value = |c: &[u8]| (54*c[0] as i32+183*c[1] as i32+19*c[2] as i32)/256;
+                            let bright = pixels.chunks_exact(4).zip(control.chunks_exact(4)).enumerate().filter(|(i,(p,q))| {
+                                let xy = Vec2::new((*i as u32 % w) as f32+0.5,(*i as u32 / w) as f32+0.5);
+                                mini.contains(xy) && value(p)-value(q) >= 24
+                            }).count();
+                            eprintln!("{label} t={now} brighter_pixels={bright}");
                             assert!(bright > 0);
-                            if stage != "flight" {
-                                assert_eq!(marks,[true;3],"{label} {stage} missing inbound arrow pixels");
-                                assert!(bright >= 12 && (rows.1-rows.0) as f32 >= vp.scale()*0.12);
-                                if stage == "cue" { cue = Some(now); }
-                            }
                         }
                     }
                     assert!(remote_seen);
-                    assert_eq!((count,pop),match action {
-                        "snap" => (1,false), "pinch" => (0,true), _ => (0,false),
-                    });
-                    let elapsed = end.unwrap() - cue.unwrap();
-                    assert!(elapsed >= 650);
+                    assert_eq!(pop,matches!(action,"taut" | "pinch"));
                     assert_eq!(client.sim().unwrap().splits_minted(),0);
-                    eprintln!("{label} receipt=1500 visible={} launch={} outcome={} elapsed_ms={elapsed} snaps={count} pop={pop}",
-                        cue.unwrap(),launch.unwrap(),end.unwrap());
+                    eprintln!("{label} receipt=1500 launch={} outcome={} pop={pop}",launch.unwrap(),end.unwrap());
                 }
             }
         }
