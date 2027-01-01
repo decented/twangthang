@@ -119,7 +119,8 @@ pub struct MatchSpec {
     /// a short match gives a player fewer chances to concede (and so a fair shot at three stars);
     /// the host still gives the bot `lives`, and the screen calls the match won early.
     pub bot_lives: u8,
-    /// Balls the host keeps in play; 0 leaves it to the host (half the players, rounded up: the bosses).
+    /// Balls the host keeps in play; 0 leaves it to the host (half the players, rounded up: the bosses after
+    /// the first).
     pub balls: u8,
     /// Multiplier on the speed balls start at (the 3-star tier's).
     pub ball_speed: f32,
@@ -534,7 +535,7 @@ pub(crate) fn speed_base(n: usize) -> f32 {
 }
 
 /// Slower balls on the level where a new obstacle arrives (so a new thing never comes with a
-/// jump in difficulty): the twin rocks, level 47, and the first Party
+/// jump in difficulty): the twin rocks, level 47, the first Party, boss 10, and the first
 /// of three, boss 20. The first two-ball Party against three opponents
 /// needs a little more time to track both balls now that opponents keep
 /// their grip through a tier change. See [`WANT_OFFSET`] for how the
@@ -543,6 +544,7 @@ pub(crate) fn speed_base(n: usize) -> f32 {
 /// through, left the level too easy for a weaker player beside that boss.
 fn new_element_relief(n: usize) -> f32 {
     match n {
+        10 => 0.02,
         20 => 0.20,
         21 => 0.05,
         47 => 0.08,
@@ -557,12 +559,13 @@ fn bumpers_for(n: usize, count: usize) -> Vec<StaticBumper> {
         [0.0, 0.5].map(|phase| StaticBumper::orbiting(centre, Vec2::splat(0.18), 14.0, phase, 0.06))
     };
     match n {
-        // Round the fixed well, from its right-hand side: the first ball has a clear way up.
+        // To and fro below the fixed well, from the right: the first ball has a clear way up.
+        // Going round the well itself it kept three stars well below their line.
         34 | 35 => {
             return vec![StaticBumper::orbiting(
-                Vec2::new(0.5, 1.5),
-                Vec2::new(0.28, 0.2),
-                12.0,
+                Vec2::new(0.5, 1.3),
+                Vec2::new(0.28, 0.05),
+                16.0,
                 0.0,
                 0.05,
             )]
@@ -650,7 +653,9 @@ fn match_cfg(sec: usize, pos: usize) -> (u8, u8, Wells, usize) {
     match sec {
         0 => (
             if boss { 2 } else { 1 },
-            if boss { 0 } else { 1 },
+            // One ball in the first Party too: with two, a weaker player finished it 15 points
+            // less often than level 9.
+            1,
             Wells::None,
             0,
         ),
@@ -706,7 +711,7 @@ fn match_cfg(sec: usize, pos: usize) -> (u8, u8, Wells, usize) {
 fn match_new(n: usize) -> &'static str {
     match n {
         1 => "Slow balls and the gentlest bot. Win to open the next level.",
-        10 => "A boss: a Party of two bots and two balls.",
+        10 => "A boss: a Party of two bots, with one ball between you.",
         11 => "Gravity wells come and go. Ball paths bend near them.",
         17 => "A fixed well in a match: it stays where it is.",
         21 => {
@@ -715,7 +720,7 @@ fn match_new(n: usize) -> &'static str {
         22 => "A second rock.",
         29 => "A third rock.",
         31 => "Two balls at once against a single bot, with a fixed well and a rock.",
-        34 => "A rock on the move: it circles the well. Pick your moment.",
+        34 => "A rock on the move: it drifts from side to side below the well. Pick your moment.",
         39 => "Three balls at once against a single bot.",
         41 => "Faster balls, and a rock that drifts round a long oval.",
         47 => "Twin rocks, slowly circling each other. Wait for the gap.",
@@ -914,7 +919,7 @@ pub const ROOM: [f32; 18] = [
 /// inside the par) follows the matches' for the reference pilot (`climb_eval::calibrate_v`).
 pub const V: [f32; 18] = [
     0.36, -0.8, 0.16, 0.24, -0.33, -0.03, 0.0, 0.51, 0.3, 0.04, 0.79, 0.85, 0.91, -0.67, -0.8,
-    0.32, 0.16, 0.41,
+    0.32, 0.16, 0.65,
 ];
 
 /// How much more than the climb's score alone would ask each challenge asks for (added to the
@@ -945,8 +950,8 @@ pub(crate) fn trend_u(kind: ChallengeKind, sec: usize, room: f32, want: f32) -> 
 /// (`climb_eval::calibrate_u`; a test holds each to at least 10%). The 2-star par is
 /// [`PAR_STEP`] longer; the 1-star tier has none.
 pub const PAR: [f32; 18] = [
-    40.0, 9.0, 14.5, 10.5, 6.0, 0.0, 19.5, 10.5, 18.5, 0.0, 7.5, 14.0, 15.0, 81.0, 25.0, 21.0, 0.0,
-    13.0,
+    40.0, 9.0, 14.5, 10.5, 6.0, 0.0, 19.5, 10.5, 18.5, 0.0, 7.5, 14.0, 15.0, 87.5, 25.0, 21.0, 0.0,
+    14.5,
 ];
 
 /// A per-level nudge to the score a level is built for (positive = harder), empty except where
@@ -955,12 +960,14 @@ pub const PAR: [f32; 18] = [
 /// the level before" check in [`build`] still holds, so an offset cannot make a level easier than that.
 /// Level 57's (+1.2, the room below challenge 58) is the last sector's: band zones left that
 /// sector's finish rate 0.2 points over its bound, a miss within seed noise.
+/// At level 10 (-1.6) bot skill pays back only part of what one slightly slower ball takes off
+/// the score, so a weaker player finishes the first Party.
 /// At level 20, moving speed relief from 0.15 to 0.20 removes 0.05 × 45 = 2.25 points.
 /// Lower the target by the same amount so the solver keeps the previous nominal bot skill.
 /// The ordering check in [`build`] can still raise the target.
 /// At level 22 (+2.0) the bot gets better along with the second rock, which on its own made the
 /// level easier to finish for a weaker player while making it harder to win cleanly.
-pub const WANT_OFFSET: [(usize, f32); 5] = [(7, 2.0), (12, -1.7), (20, -2.25), (22, 2.0), (57, 1.2)];
+pub const WANT_OFFSET: [(usize, f32); 6] = [(7, 2.0), (10, -1.6), (12, -1.7), (20, -2.25), (22, 2.0), (57, 1.2)];
 
 fn want_offset(n: usize) -> f32 {
     WANT_OFFSET
