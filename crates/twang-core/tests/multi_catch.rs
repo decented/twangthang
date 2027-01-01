@@ -458,6 +458,26 @@ fn a_snapshot_shows_every_held_ball() {
     assert!(band.sag > 0.05);
 }
 
+#[test]
+fn a_saved_field_whose_held_balls_disagree_is_refused() {
+    let mut sim = FieldSim::new(layout_for(Mode::Duel, 0, &[1], 3), Tunables::default(), 0);
+    sim.enable_match_asteroids();
+    level_band(&mut sim, Y, 0.18);
+    sim.step(DT);
+    for id in 1..=2 {
+        land(&mut sim, id, 0.5);
+        run(&mut sim, 20);
+    }
+    assert_eq!(sim.validate_checkpoint(), Ok(()));
+    for key in ["held_time", "sag_target"] {
+        let text = serde_json::to_string(&sim).unwrap();
+        let at = text.rfind(&format!("\"{key}\":")).unwrap() + key.len() + 3;
+        let end = at + text[at..].find([',', '}']).unwrap();
+        let bad: FieldSim = serde_json::from_str(&format!("{}0.01{}", &text[..at], &text[end..])).unwrap();
+        assert!(bad.validate_checkpoint().is_err(), "{key}");
+    }
+}
+
 // ---- bots -----------------------------------------------------------------------
 
 #[test]

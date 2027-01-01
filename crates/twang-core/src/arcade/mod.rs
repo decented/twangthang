@@ -1399,6 +1399,38 @@ mod tests {
         assert!(g.core.sim.ball(13).is_none());
     }
 
+    /// Three balls fired together are three returns, all counted at the one speed, even where each
+    /// return raises the pace.
+    #[test]
+    fn balls_fired_together_each_count_and_leave_level() {
+        for returns in [0, 30] {
+            let mut g = Fog::new(1);
+            g.core().first_drop = 0.0;
+            g.core().returns = returns;
+            let hands = |w: f32| {
+                let half = Vec2::new(w * 0.5, 0.0);
+                crate::touches_for_ends(Vec2::new(0.5, 0.5) - half, Vec2::new(0.5, 0.5) + half, &Tunables::default())
+            };
+            g.core().sim.set_touches(&hands(0.18));
+            drive(&mut g, 0.02);
+            for id in 21..=23 {
+                g.core().sim.spawn_ball_at(id, Vec2::new(0.5, 0.56), -Vec2::Y, None);
+                drive(&mut g, 0.1);
+            }
+            assert_eq!(g.core().sim.balls().iter().filter(|b| b.is_held()).count(), 3);
+            assert_eq!(g.core().returns, returns, "a catch is not a return yet");
+            let mut w = 0.18;
+            while g.core().returns == returns && w < 0.4 {
+                w += 0.01;
+                g.core().sim.set_touches(&hands(w));
+                drive(&mut g, 0.01);
+            }
+            assert_eq!(g.core().returns, returns + 3);
+            let v: Vec<f32> = (21..=23).map(|id| g.core().speed_of(id)).collect();
+            assert!(v.iter().all(|s| (s - v[0]).abs() < 2e-3), "{v:?}");
+        }
+    }
+
     #[test]
     fn full_circle_exit_directions_have_no_vertical_clamp() {
         let mut quadrants = [0usize; 4];

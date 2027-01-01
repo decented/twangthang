@@ -37,9 +37,9 @@ const FAN_DEG: f32 = 20.0;
 const ROW_GAP: f32 = 0.002;
 /// Time constant (seconds) with which held balls slide to their places side by side.
 const ROW_EASE: f32 = 0.05;
-/// For this long after a release its own balls pass through each other, so one coming back
-/// off a side wall is not swallowed by its neighbour.
-const VOLLEY_SECS: f64 = 0.6;
+/// For this long after a release (in the balls' own time) its balls pass through each other, so
+/// one coming back off a side wall is not swallowed by its neighbour.
+const VOLLEY_SECS: f32 = 0.6;
 
 /// A ball exiting a field.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -874,10 +874,9 @@ pub struct FieldSim {
     grip: Option<Grip>,
     /// Split speeds and angles (seeded from the match seed and the owner).
     rng: Pcg64Mcg,
-    /// The balls of the last release of two or more, and until when they don't fuse with each
-    /// other. Never serialised: it matters for a fraction of a second.
-    #[serde(skip)]
-    volley: (Vec<BallId>, f64),
+    /// The balls of the last release of two or more, and for how much longer they don't fuse
+    /// with each other (empty once that is over).
+    volley: (Vec<BallId>, f32),
 }
 
 /// Lowest handicap, in tenths (0.5).
@@ -917,6 +916,8 @@ impl FieldSim {
             || self.touches.len() > 2
             || !self.spawned.is_empty()
             || self.balls.len() > 1024
+            || self.volley.0.len() > 1024
+            || !(0.0..=VOLLEY_SECS).contains(&self.volley.1)
             || self.bumpers.len() > 7
             || !self.asteroids.as_ref().is_some_and(|a| a.valid(self.layout.seed, self.owner, &self.bumpers, &self.t))
             || self.band.history.len() > 1024
@@ -1773,6 +1774,12 @@ impl FieldSim {
             });
         }
         self.balls.append(&mut self.spawned);
+        if !self.volley.0.is_empty() {
+            self.volley.1 -= h * (self.handicap as f32 / 10.0);
+            if self.volley.1 <= 0.0 {
+                self.volley = (Vec::new(), 0.0);
+            }
+        }
         if self.arcade.is_none() { self.fuse_balls(ev); }
     }
 
@@ -1821,7 +1828,7 @@ impl FieldSim {
                     if a.family != b.family || a.caught.is_some() || b.caught.is_some() {
                         continue;
                     }
-                    if self.time < self.volley.1 && self.volley.0.contains(&a.id) && self.volley.0.contains(&b.id) {
+                    if self.volley.0.contains(&a.id) && self.volley.0.contains(&b.id) {
                         continue;
                     }
                     let d = b.pos - a.pos;
@@ -2025,9 +2032,7 @@ impl FieldSim {
                     vec![(chord + fr.n * (r + CONTACT_EPS), vel)]
                 }
                 _ => {
-                    let ids = row.iter().map(|&i| self.balls[i].id).collect();
-                    let secs = VOLLEY_SECS * HANDICAP_DEFAULT as f64 / self.handicap as f64;
-                    self.volley = (ids, self.time + secs);
+                    self.volley = (row.iter().map(|&i| self.balls[i].id).collect(), VOLLEY_SECS);
                     self.volley(&row, &fr, speed)
                 }
             };

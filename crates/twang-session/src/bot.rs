@@ -76,6 +76,12 @@ impl BotPlayer {
         self.last
     }
 
+    /// Start from the band as it stands on `sim`.
+    #[cfg(test)]
+    pub(crate) fn take_up_band(&mut self, sim: &twang_core::FieldSim) {
+        self.bot.resume_live_band(sim);
+    }
+
     /// Play at another difficulty from now on (the lobby's selector). The
     /// controller starts over, which costs it one reaction time.
     pub fn set_difficulty(&mut self, difficulty: Difficulty) {

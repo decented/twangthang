@@ -218,6 +218,8 @@ pub struct GameScene {
     notice: Option<(SnapReason, Vec2, f32)>,
     /// Hold charge last frame (the full-charge pop fires when it reaches 1).
     prev_hold: f32,
+    /// When the last shot was heard and felt: balls fired together are one shot.
+    shot_at: Option<f32>,
     last_band: Vec<Vec2>,
     last_tension: f32,
     rng: Rng,
@@ -238,6 +240,18 @@ pub struct GameScene {
     rock_hits: Vec<(u8, f32)>,
     /// The rocks whose pieces are flying.
     breaks: rocks::Breaks,
+}
+
+/// The middle of the held balls and how far the outermost is from it (0 with one ball).
+fn held_group(v: &FieldView) -> Option<(Vec2, f32)> {
+    let held = || v.balls.iter().filter(|b| b.held).map(|b| b.pos);
+    let n = held().count();
+    let mid = match n {
+        0 => return None,
+        1 => held().next()?,
+        _ => held().sum::<Vec2>() / n as f32,
+    };
+    Some((mid, held().map(|p| p.distance(mid)).fold(0.0, f32::max)))
 }
 
 impl GameScene {
@@ -262,6 +276,7 @@ impl GameScene {
             near: 0.0,
             notice: None,
             prev_hold: 0.0,
+            shot_at: None,
             last_band: Vec::new(),
             last_tension: 0.0,
             rng: Rng::new(seed ^ 0xFEED),
@@ -343,7 +358,11 @@ impl GameScene {
                 self.pops.push(Pop { pos: *pos, color: my, fade: fade(0.25), size: 0.06 });
                 self.kick_v += Vec2::new(0.0, 40.0 * (speed / 2.6).min(1.0));
             }
-            FieldEvent::Caught { .. } => {
+            FieldEvent::Caught { id, pos, .. } => {
+                if view.is_some_and(|v| v.balls.iter().any(|b| b.held && b.id != *id)) {
+                    // It joins the balls already held: a ring where it landed.
+                    self.pops.push(Pop { pos: *pos, color: my.whiten(0.4), fade: fade(0.35), size: 0.11 });
+                }
                 audio.play(Sfx::Twang(0.05));
                 haptics.pulse(Pulse::Catch);
                 if let Some(b) = band {
@@ -352,8 +371,12 @@ impl GameScene {
                 }
             }
             FieldEvent::Fired { power, speed, id, .. } => {
-                audio.play(Sfx::Fire { power: *power, tension: (speed / 3.2).clamp(0.2, 1.0) });
-                haptics.pulse(if *power { Pulse::PowerFire } else { Pulse::Fire });
+                let first = self.shot_at != Some(self.time);
+                self.shot_at = Some(self.time);
+                if first {
+                    audio.play(Sfx::Fire { power: *power, tension: (speed / 3.2).clamp(0.2, 1.0) });
+                    haptics.pulse(if *power { Pulse::PowerFire } else { Pulse::Fire });
+                }
                 let pos = view.and_then(|v| v.balls.iter().find(|b| b.id == *id)).map(|b| b.pos);
                 if let Some(p) = pos {
                     let c = if *power { Rgba::hex(0xff8a3d) } else { my };
@@ -370,7 +393,7 @@ impl GameScene {
                     );
                     self.pops.push(Pop { pos: p, color: c, fade: fade(0.35), size: if *power { 0.16 } else { 0.1 } });
                 }
-                if *power {
+                if *power && first {
                     // Slight camera kick.
                     self.kick_v += Vec2::new(0.0, 160.0);
                     self.shake.start(3.0, 0.12);
@@ -677,9 +700,11 @@ impl GameScene {
                 // the hold charge builds.
                 let hold = if band.state == BandState::Holding { band.hold_charge.clamp(0.0, 1.0) } else { 0.0 };
                 if band.state == BandState::Holding {
-                    if let Some(ball) = v.balls.iter().find(|b| b.held) {
+                    let held: Vec<&super::view::ViewBall> = v.balls.iter().filter(|b| b.held).collect();
+                    if let Some((mid, reach)) = held_group(v) {
                         let speed = 1.0 + 1.6 * hold;
-                        for _ in 0..(3 + (hold * 4.0) as usize) {
+                        for i in 0..(3 + (hold * 4.0) as usize).max(held.len()) {
+                            let ball = held[i % held.len()];
                             let from = if self.rng.f32() < 0.5 { band.a } else { band.b };
                             let s = self.rng.f32();
                             let start = from.lerp(ball.pos, s * 0.4);
@@ -699,8 +724,13 @@ impl GameScene {
                         }
                         // Full charge: a ring pops off the ball and sparks fly out.
                         if hold >= 0.999 && self.prev_hold < 0.999 {
-                            self.pops.push(Pop { pos: ball.pos, color: Rgba::WHITE, fade: fade(0.4), size: 0.14 });
-                            self.particles.burst(ball.pos, &Burst { count: 18, speed: (0.2, 0.7), color: my.whiten(0.7).intensity(3.0), life: (0.15, 0.4), ..Burst::default() });
+                            self.pops.push(Pop { pos: mid, color: Rgba::WHITE, fade: fade(0.4), size: 0.14 + reach });
+                            self.particles.burst(mid, &Burst { count: 18, speed: (0.2, 0.7), color: my.whiten(0.7).intensity(3.0), life: (0.15, 0.4), ..Burst::default() });
+                        }
+                        // The charge dropped because another ball joined: the lost part flies off.
+                        if hold < self.prev_hold - 0.02 {
+                            let count = 8 + (40.0 * (self.prev_hold - hold)) as usize;
+                            self.particles.burst(mid, &Burst { count, speed: (0.25, 0.8), color: my.whiten(0.6).intensity(2.6), life: (0.15, 0.4), ..Burst::default() });
                         }
                     }
                 }
@@ -1024,6 +1054,11 @@ impl GameScene {
     fn draw_balls(&self, canvas: &mut Canvas, fp: &Fp, v: &FieldView) {
         let r = fp.s(v.ball_radius);
         let charge = v.band.as_ref().filter(|b| b.state == BandState::Holding).map_or(0.0, |b| b.hold_charge.clamp(0.0, 1.0));
+        // One shot, one ring: round the ball, or round all of them when several are held.
+        let group = held_group(v).filter(|(_, reach)| charge > 0.02 && *reach > 0.0);
+        let lone = group.is_none();
+        // Balls side by side share one glow, or they would run together into a white blob.
+        let share = 1.0 / v.balls.iter().filter(|b| b.held).count().max(1) as f32;
         for b in &v.balls {
             // The Arcade's Fog: a ball fades out as it rises into the fog (smoothstep from
             // the clear height to the opaque one) and is not drawn at all above it.
@@ -1051,7 +1086,8 @@ impl GameScene {
             // A held ball glows brighter and whiter as the hold charge builds.
             let h = if b.held { charge } else { 0.0 };
             let hold = if b.held { 1.0 + (0.15 + 0.1 * h) * (self.time * (10.0 + 8.0 * h)).sin() } else { 1.0 };
-            canvas.glow(p, r * (3.4 + 1.4 * h) * hold, tint.whiten(0.4 * h).intensity(0.55 + 0.55 * h));
+            let share = if b.held { share } else { 1.0 };
+            canvas.glow(p, r * (3.4 + 1.4 * h) * hold, tint.whiten(0.4 * h).intensity((0.55 + 0.55 * h) * share));
             match t_ends {
                 // A two-colour hitter: half one colour, half the other, split along the direction
                 // of travel (A on the left of travel), soft across the middle; the hot core stays.
@@ -1064,11 +1100,11 @@ impl GameScene {
                 }
                 _ => {
                     canvas.soft_circle(p, r * 1.05, r * 0.25, tint.whiten(0.3 * h).intensity(1.4 + 0.5 * h), 1.0);
-                    canvas.circle_add(p, r * 0.82, tint.whiten(0.8 + 0.2 * h).intensity(3.2 + 1.2 * h));
+                    canvas.circle_add(p, r * 0.82, tint.whiten(0.8 + 0.2 * h).intensity((3.2 + 1.2 * h) * (0.3 + 0.7 * share)));
                 }
             }
-            if h > 0.02 {
-                self.draw_charge_ring(canvas, p, r, tint, h);
+            if h > 0.02 && lone {
+                self.draw_charge_ring(canvas, p, r * 2.0, tint, h);
             }
             if b.power {
                 canvas.ring(p, r * 1.35, 2.0, Rgba::hex(0xff8a3d).intensity(2.5), 1.0);
@@ -1077,14 +1113,17 @@ impl GameScene {
                 canvas.fade_since(start, fog_k);
             }
         }
+        if let Some((mid, reach)) = group {
+            let tint = v.balls.iter().find(|b| b.held).and_then(|b| self.trails.get(&b.id)).map_or(Rgba::WHITE, |t| t.tint);
+            self.draw_charge_ring(canvas, fp.p(mid), fp.s(reach) + r * 1.5, tint, charge);
+        }
     }
 
-    /// The hold charge as a ring round the held ball: a faint track, an arc that sweeps
+    /// The hold charge as a ring of radius `rr` round the held ball or balls: a faint track, an arc that sweeps
     /// round clockwise from the top as the charge builds, and, at full charge, a
     /// complete white-hot double ring pulsing with a bloom (unmistakable, even small).
-    fn draw_charge_ring(&self, canvas: &mut Canvas, p: Vec2, r: f32, tint: Rgba, h: f32) {
+    fn draw_charge_ring(&self, canvas: &mut Canvas, p: Vec2, rr: f32, tint: Rgba, h: f32) {
         let full = h >= 0.999;
-        let rr = r * 2.0;
         let n = 40;
         let ring_col = tint.whiten(0.45 + 0.4 * h);
         canvas.ring(p, rr, 1.2, ring_col.intensity(0.28), 1.0);
@@ -1604,6 +1643,38 @@ mod tests {
         let sim = holding_sim(1.45);
         let band = FieldView::from_sim(&sim, 0.0, Vec::new()).band.unwrap();
         assert!(band.hold_charge >= 0.95, "carried into the view: {}", band.hold_charge);
+    }
+
+    #[test]
+    fn a_joining_ball_shows_and_the_release_is_one_shot() {
+        let mut sim = holding_sim(1.2);
+        let before = FieldView::from_sim(&sim, 0.0, Vec::new());
+        let mut s = GameScene::new(6);
+        s.update(1.0 / 60.0, Some(&before), &StyledRoster::default());
+        let mid = sim.ball(sim.band_view().held_ball.unwrap()).unwrap().pos;
+        let line = sim.band_view().a.y;
+        sim.spawn_ball_at(90, Vec2::new(mid.x, line + 0.06), Vec2::new(0.0, -0.9), None);
+        let mut h = NoHaptics { on: true, ..Default::default() };
+        let mut joined = false;
+        for _ in 0..12 {
+            for e in sim.step(1.0 / 120.0) {
+                let v = FieldView::from_sim(&sim, 0.0, Vec::new());
+                joined |= matches!(e, FieldEvent::Caught { id: 90, .. });
+                s.on_event(&field(e), Some(&v), &StyledRoster::default(), &Audio::silent(), &mut h);
+            }
+        }
+        assert!(joined && h.count == 1 && h.last_ms == Some(Pulse::Catch.millis()), "{joined} {}", h.count);
+        assert_eq!(s.pops.len(), 1, "a ring where it landed");
+        let v = FieldView::from_sim(&sim, 0.0, Vec::new());
+        assert!(v.band.as_ref().unwrap().hold_charge < before.band.as_ref().unwrap().hold_charge - 0.2);
+        // Two balls of one release, in one frame: felt once.
+        for id in [before.balls[0].id, 90] {
+            s.on_event(&field(FieldEvent::Fired { id, power: true, speed: 2.0, widen_rate: 1.0, charge: 0.4 }), Some(&v), &StyledRoster::default(), &Audio::silent(), &mut h);
+        }
+        assert_eq!(h.count, 2);
+        s.update(1.0 / 60.0, Some(&v), &StyledRoster::default());
+        s.on_event(&field(FieldEvent::Fired { id: 90, power: false, speed: 1.0, widen_rate: 1.0, charge: 0.0 }), Some(&v), &StyledRoster::default(), &Audio::silent(), &mut h);
+        assert_eq!(h.count, 3, "the next shot is its own");
     }
 
     #[test]

@@ -2507,7 +2507,8 @@ impl ClientSession {
                     self.stats_dirty = true;
                 }
             }
-            FieldEvent::Snapped { .. } => {
+            // One snap, however many balls it let go.
+            FieldEvent::BandSnapped { ball: Some(_), .. } => {
                 self.stats.snaps += 1;
                 self.stats_dirty = true;
             }
@@ -2651,6 +2652,22 @@ mod tests {
             .iter()
             .filter(|b| matches!(proto::decode::<ToHost>(b), Ok(ToHost::Hello { .. })))
             .count()
+    }
+
+    #[test]
+    fn a_snap_that_lets_three_balls_go_is_one_snap_and_each_catch_is_a_return() {
+        use twang_core::SnapReason;
+        let (mut s, ..) = scripted(None);
+        for id in 1..=3 {
+            s.on_field_event(&FieldEvent::Caught { id, sag: 0.1, pos: Vec2::ZERO, speed_in: 1.0 }, 0);
+        }
+        for id in 1..=3 {
+            s.on_field_event(&FieldEvent::Snapped { id }, 0);
+        }
+        s.on_field_event(&FieldEvent::BandSnapped { reason: SnapReason::Held, ball: Some(1) }, 0);
+        // A full stretch with nothing held is not counted, as before.
+        s.on_field_event(&FieldEvent::BandSnapped { reason: SnapReason::Stretched, ball: None }, 0);
+        assert_eq!((s.stats.snaps, s.stats.catches, s.rally), (1, 3, 3));
     }
 
     #[test]
