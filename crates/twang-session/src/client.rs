@@ -2986,6 +2986,38 @@ mod migration_transaction_tests {
     fn ball_enter(id: BallId, arrive_at: u64) -> ToClient {
         ToClient::BallEnter { entry: twang_core::BallEntry::drop_in(id, 0.5, 0.0, 1.0), from: Some(1), arrive_at, lane: None }
     }
+    /// A rock the host counts but this field won't put up is reported back, so it stops counting.
+    #[test]
+    fn a_rock_this_field_cannot_take_is_reported_as_not_standing() {
+        let (mut client, capture) = seated();
+        client.on_start(StartInfo {
+            seed: 42,
+            mode: twang_core::Mode::Party,
+            slots: vec![0, 1, 2],
+            start_at: 0,
+            tunables: Tunables::default(),
+            handicaps: vec![10; 3],
+        });
+        client.phase = ClientPhase::Playing;
+        let place = |client: &mut ClientSession, epoch: u64, serial: u32, by: Slot| {
+            capture.lock().unwrap().reliable.clear();
+            client.on_msg_at(ToClient::BumperPlaced { epoch, serial, by, pos: Vec2::new(0.1 * serial as f32, 1.2) }, 0, None);
+            let sent: Vec<ToHost> = capture.lock().unwrap().reliable.iter().map(|b| proto::decode(b).unwrap()).collect();
+            (client.sim.as_ref().unwrap().bumpers().len(), sent)
+        };
+        for serial in 1..=3 {
+            assert_eq!(place(&mut client, 42, serial, 2), (serial as usize, vec![]));
+        }
+        let broken = |serial| vec![ToHost::RockBroken { epoch: 42, serial }];
+        assert_eq!(place(&mut client, 42, 4, 2), (3, broken(4)), "a fourth of one player's");
+        assert_eq!(place(&mut client, 42, 2, 2), (3, vec![]), "a repeat of one that stands");
+        assert_eq!(place(&mut client, 42, 4, 2), (3, broken(4)), "a repeat of one that doesn't");
+        assert_eq!(place(&mut client, 41, 5, 1), (3, vec![]), "another match's");
+        assert_eq!(place(&mut client, 42, 5, 7), (3, vec![]), "nobody's");
+        assert_eq!(place(&mut client, 42, 5, 1), (4, vec![]), "another player's first");
+        client.ghost = true;
+        assert_eq!(place(&mut client, 42, 4, 2), (4, vec![]), "a player who is out has no field to report");
+    }
     /// The balls a host can make this client hold (waiting and on the
     /// field) are bounded; an honest stream below the bound is untouched.
     #[test]

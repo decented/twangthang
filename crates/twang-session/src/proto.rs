@@ -803,7 +803,7 @@ mod tests {
         assert_eq!(PROTO_VERSION, 18);
         let b = encode(&ToHost::Ready(true)).unwrap();
         assert_eq!(b[0], 18);
-        for old in [4u8, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
+        for old in [4u8, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17] {
             let mut v = b.clone();
             v[0] = old;
             assert_eq!(decode::<ToHost>(&v), Err(WireError::Version(old)));

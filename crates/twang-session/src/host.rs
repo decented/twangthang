@@ -4193,10 +4193,12 @@ mod tests {
             placement: 2, index: 0, x: 0.4, lane: (0, 1), power: 1, secondary: false, velocity: Vec2::Y };
         host.on_play_msg(&mut m, 1, ToHost::Shards(vec![chip]));
         assert_eq!((m.standing(2), host.counters.bad_input), (2, 0));
-        // A field that ends takes its rocks with it.
+        // A field that ends takes its rocks with it, and no others.
+        place(&mut host, &mut m, 600_000, 1);
+        let standing = |m: &Match| m.grants.iter().filter(|g| g.broken.is_none()).map(|g| (g.owner, g.serial)).collect::<Vec<_>>();
+        assert_eq!(standing(&m), [(0, 3), (0, 4), (1, 5)]);
         host.eliminate(&mut m, 0, false);
-        assert!(!m.grants.is_empty() || m.standing(2) == 0);
-        assert!(m.grants.iter().all(|g| g.owner != 0));
+        assert_eq!((standing(&m), m.standing(2)), (vec![(1, 5)], 1));
     }
 
     /// The phone that takes over from a lost host counts the rocks standing as it did.
