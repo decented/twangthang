@@ -12,7 +12,10 @@ pub enum Rival {
 }
 
 impl Rival {
+    #[allow(dead_code)]
     pub const ALL: [Self; 3] = [Self::Wall, Self::Sniper, Self::Rusher];
+    /// Rusher is held back until its card's advice is shown to matter.
+    pub const OFFERED: [Self; 2] = [Self::Wall, Self::Sniper];
 
     pub fn name(self) -> &'static str {
         match self {

@@ -201,13 +201,12 @@ fn first_screen(opts: &Options, profile: &Profile, data_dir: &Path) -> Box<dyn S
         ShotScene::SoloHub => Box::new(SoloScreen::new()),
         ShotScene::Rivals => Box::new(RivalsScreen::new()),
         ShotScene::RivalScout => Box::new(RivalsScreen::scout(RivalChallenge::single(Rival::Sniper))),
-        ShotScene::RivalLeague => Box::new(RivalsScreen::scout(RivalChallenge::league())),
         ShotScene::RivalResult => Box::new(RivalsScreen::demo_result()),
         ShotScene::RivalDuel => {
-            let mut m = crate::game::PracticeMatch::rival(Rival::Rusher, &profile.name, profile.style, opts.seed.unwrap_or(7));
+            let mut m = crate::game::PracticeMatch::rival(Rival::Wall, &profile.name, profile.style, opts.seed.unwrap_or(7));
             m.set_autopilot(true);
             m.start();
-            Box::new(crate::ui::screens::game::GameScreen::rival(m, RivalChallenge::single(Rival::Rusher), opts))
+            Box::new(crate::ui::screens::game::GameScreen::rival(m, RivalChallenge::single(Rival::Wall), opts))
         }
         ShotScene::Friends => Box::new(FriendsScreen::new()),
         ShotScene::FriendsList => Box::new(FriendsListScreen::new()),

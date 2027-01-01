@@ -100,7 +100,7 @@ pub enum ScreenKind {
     PlayOnline,
     /// One training drill (intro, run, result).
     Drill,
-    /// Local computer duels and a three-round league.
+    /// Local computer duels.
     Rivals,
     /// The Arcade list: eight high-score games.
     Arcade,

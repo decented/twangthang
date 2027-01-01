@@ -3989,7 +3989,7 @@ fn rivals_duels_record_once_and_leave_climb_and_arcade_untouched() {
         assert_eq!(row.wins + row.losses, 1, "{who:?}");
     }
     let saved = Records::load(&h.data_dir).unwrap();
-    let Transition::To(mut game) = Challenge::league().play(&mut h.ctx(0.0, 0.0)) else { panic!() };
+    let Transition::To(mut game) = Challenge::single(Rival::Sniper).play(&mut h.ctx(0.0, 0.0)) else { panic!() };
     let leave = game.as_any_mut().downcast_mut::<GameScreen>().unwrap().leave_match();
     assert_eq!(kind_of(&leave), Some(ScreenKind::Rivals));
     assert_eq!(Records::load(&h.data_dir).unwrap(), saved);

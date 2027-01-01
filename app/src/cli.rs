@@ -150,7 +150,6 @@ pub enum ShotScene {
     SoloHub,
     Rivals,
     RivalScout,
-    RivalLeague,
     RivalResult,
     RivalDuel,
     /// The Friends hub (Host, Join, Nearby, Friends).
@@ -311,7 +310,6 @@ impl ShotScene {
             "solo" | "solo-hub" => ShotScene::SoloHub,
             "rivals" => ShotScene::Rivals,
             "rival-scout" => ShotScene::RivalScout,
-            "rival-league" => ShotScene::RivalLeague,
             "rival-result" => ShotScene::RivalResult,
             "rival-duel" => ShotScene::RivalDuel,
             "friends" => ShotScene::Friends,

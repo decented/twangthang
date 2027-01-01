@@ -130,7 +130,7 @@ impl SoloScreen {
                 let total = p.arcade_total();
                 ("8 high-score games".to_string(), format!("Total {total}"))
             }
-            SoloAction::Rivals => ("Local computer duels".to_string(), "League".to_string()),
+            SoloAction::Rivals => ("Two computer opponents".to_string(), "Wall and Sniper".to_string()),
             SoloAction::Quick => ("A practice match vs bots".to_string(), "You pick the skill".to_string()),
             SoloAction::Back => (String::new(), String::new()),
         }
@@ -193,6 +193,15 @@ impl Screen for SoloScreen {
                 // line is drawn in its own corner.
                 if widgets::neon_button(ui, r, name, name, Some(&sub1), style, true).clicked() {
                     act = Some(*a);
+                }
+                if *a == SoloAction::Rivals {
+                    // Beside the card's name, on the same line.
+                    let size = (r.height() * 0.36).clamp(15.0, 22.0);
+                    let name_w = widgets::spaced_width(ui.painter(), &name.to_uppercase(), &theme::ui_bold(size), 1.6);
+                    let left = r.center().x + name_w * 0.5 + 6.0;
+                    let room = r.max.x - 6.0 - left;
+                    let x = left + widgets::trial_badge_size(ui.painter(), room).x * 0.5;
+                    widgets::trial_badge(ui.painter(), Pos2::new(x, r.center().y - size * 0.42), room);
                 }
                 let ic = if i == 0 { Color32::from_rgb(6, 10, 24) } else { c };
                 paint_icon(ui.painter(), Pos2::new(r.min.x + 38.0, r.center().y), CARD_ICONS[i], ic, self.t);

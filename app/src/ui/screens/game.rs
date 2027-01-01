@@ -237,7 +237,7 @@ impl GameScreen {
         }
     }
 
-    /// Leaving after a local decision still shows that result and league progress.
+    /// Leaving after a local decision still shows that result.
     pub fn leave_match(&mut self) -> Transition {
         if let Some(mut m) = self.m.take() {
             m.leave();
@@ -851,7 +851,7 @@ mod roster_tests {
             h.data_dir = temp_dir("rivals-banner");
             let mut m = PracticeMatch::rival(Rival::Wall, "Me", 2u8.into(), 17);
             m.start();
-            let mut game = GameScreen::rival(m, Challenge::league(), &h.opts);
+            let mut game = GameScreen::rival(m, Challenge::single(Rival::Wall), &h.opts);
             game.decide_rival(&mut h.ctx(0.0, 0.0), winner);
             game.over_for = 0.01;
             assert!(game.rival_result.is_some());
@@ -878,7 +878,7 @@ mod roster_tests {
         h.data_dir = temp_dir("rivals-first-frame");
         let mut m = PracticeMatch::rival(Rival::Wall, "Me", 2u8.into(), 17);
         m.start();
-        let mut game = GameScreen::rival(m, Challenge::league(), &h.opts);
+        let mut game = GameScreen::rival(m, Challenge::single(Rival::Wall), &h.opts);
         for _ in 0..60 * 180 {
             assert!(game.update(&mut h.ctx(1.0 / 60.0, 0.0)).is_none());
             if game.over_for > 0.0 { break; }
