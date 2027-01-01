@@ -76,7 +76,8 @@ fn fire(sim: &mut FieldSim, mid: Vec2, along: Vec2, rate: f32) -> Vec<Shot> {
             .iter()
             .filter_map(|e| match e {
                 FieldEvent::Fired { id, speed, charge, .. } => {
-                    let b = sim.ball(*id).unwrap();
+                    // A long steep row reaches the top edge, where a ball leaves at once.
+                    let b = sim.ball(*id)?;
                     Some(Shot { id: *id, vel: b.vel, pos: b.pos, speed: *speed, charge: *charge })
                 }
                 FieldEvent::BandSnapped { .. } => panic!("snapped"),
@@ -269,6 +270,29 @@ fn the_fan_follows_the_aim_and_closes_evenly_at_the_lowest_angle() {
                 assert!(close(gaps[0], 20.0, 0.05) && close(0.5 * (a[0] + a[a.len() - 1]), aim, 0.5), "{what}");
             }
             assert!(shots.iter().all(|s| close(s.vel.length(), s.speed, 2e-3)), "{what}");
+        }
+    }
+}
+
+/// By a wall the row closes up over the band, so an outer ball of a wide fan leaves from right
+/// above it. None is aimed back into it: each leaves at the speed the shot was given.
+#[test]
+fn no_ball_of_a_wide_fan_is_fired_back_into_a_tilted_band() {
+    for n in [10u32, 11, 12, 13, 14, 16] {
+        for tilt in [-80.0f32, -65.0, -55.0, -40.0, 40.0, 50.0, 60.0, 70.0, 80.0] {
+            for to in [Vec2::new(0.2, 0.3), Vec2::new(0.2, 0.65), Vec2::new(0.8, 0.65), Vec2::new(0.8, 1.15)] {
+                let mut sim = holding(n, 0.2);
+                let turn = -tilt.to_radians();
+                for k in 1..=20 {
+                    let f = k as f32 / 20.0;
+                    let (mid, u) = (Vec2::new(0.5, Y).lerp(to, f), Vec2::from_angle(turn * f) * 0.1);
+                    sim.set_touches(&touches_for(mid - u, mid + u));
+                    sim.step(DT);
+                }
+                for s in fire(&mut sim, to, Vec2::from_angle(turn), 1.5) {
+                    assert!(close(s.vel.length(), s.speed, 1e-3), "{n} at {tilt} by {to}: {} at {} of {}", s.id, s.vel.length(), s.speed);
+                }
+            }
         }
     }
 }
@@ -490,7 +514,7 @@ fn a_bot_fires_everything_it_holds() {
         for id in 1..=6 {
             sim.spawn_ball_at(id, Vec2::new(0.4 + 0.03 * id as f32, 1.0 + 0.12 * id as f32), Vec2::new(0.0, -1.0), None);
         }
-        let (mut held_for, mut shots) = (0.0f32, 0);
+        let (mut held_for, mut shots, mut caught) = (0.0f32, 0, 0);
         for _ in 0..360 {
             let hands = bot.update(&sim, dt);
             sim.set_touches(&hands);
@@ -500,9 +524,10 @@ fn a_bot_fires_everything_it_holds() {
             held_for = if n > 0 { held_for + dt } else { 0.0 };
             assert!(held_for < 1.7, "seed {seed}: held {n} for {held_for}");
             shots += ev.iter().filter(|e| matches!(e, FieldEvent::Fired { .. })).count();
+            caught += ev.iter().filter(|e| matches!(e, FieldEvent::Caught { .. })).count();
             assert!(!ev.iter().any(|e| matches!(e, FieldEvent::BandSnapped { .. })), "seed {seed}");
         }
-        let _ = shots;
+        assert_eq!(shots + held(&sim).len(), caught, "seed {seed}");
     }
     assert!(most >= 2, "the bots never held two");
 }

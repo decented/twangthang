@@ -13,6 +13,7 @@ use rand::Rng;
 use rand_pcg::Pcg64Mcg;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::f32::consts::FRAC_PI_2;
 
 /// Separation left between a ball and a surface after contact resolution.
 const CONTACT_EPS: f32 = 1.0e-4;
@@ -762,14 +763,19 @@ fn row_places(n: usize, mean: f32, pitch: f32, (from, to): (f32, f32)) -> (f32, 
     (mean.clamp(from + half, (to - half).max(from + half)) - half, pitch)
 }
 
-/// Launch angles off vertical (radians, left to right) of `n` balls (two or more) released along
-/// `aim`: [`FAN_DEG`] apart about it. Where an outer ball would pass the lowest angle a shot may
-/// have, that side of the fan stops there and the balls share out what is left evenly.
-fn fan_angles(n: usize, aim: f32, min_vertical_frac: f32) -> impl Iterator<Item = f32> {
+/// Launch angles off vertical (radians, left to right) of `n` balls (two or more) released from a
+/// band whose normal is at `normal`: [`FAN_DEG`] apart about it. Where an outer ball would pass the
+/// lowest angle a shot may have, that side of the fan stops there and the balls share out what is
+/// left evenly. A fan of more than half a turn stops at the line of the band as well, or its outer
+/// balls would be fired back into it.
+fn fan_angles(n: usize, normal: f32, min_vertical_frac: f32) -> impl Iterator<Item = f32> {
     let limit = min_vertical_frac.clamp(0.0, 1.0).acos();
-    let aim = aim.clamp(-limit, limit);
+    let aim = normal.clamp(-limit, limit);
     let half = 0.5 * FAN_DEG.to_radians() * (n - 1) as f32;
-    let (from, to) = ((aim - half).max(-limit), (aim + half).min(limit));
+    let (mut from, mut to) = ((aim - half).max(-limit), (aim + half).min(limit));
+    if half > FRAC_PI_2 + 1.0e-3 {
+        (from, to) = (from.max(normal - FRAC_PI_2), to.min(normal + FRAC_PI_2));
+    }
     (0..n).map(move |k| from + (to - from) * (k as f32 / (n - 1) as f32))
 }
 
@@ -3252,6 +3258,28 @@ mod tests {
                     s.spawn_ball_at(7, Vec2::new(0.5 + across, 1.08), Vec2::Y * speed, None);
                     let hits = (0..120).flat_map(|_| s.step(h)).filter(|e| matches!(e, FieldEvent::BumperHit { .. })).count();
                     assert!(hits == 1 || hits == 0 && across > 0.08, "{across} {speed}: {hits}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_fan_keeps_to_the_open_side_of_the_band() {
+        let low = Tunables::default().min_vertical_frac;
+        let limit = low.acos();
+        for n in 2..=40usize {
+            for deg in -89..=89 {
+                let normal = (deg as f32).to_radians();
+                let a: Vec<f32> = fan_angles(n, normal, low).collect();
+                let gap = (a[n - 1] - a[0]) / (n - 1) as f32;
+                assert!(gap > 0.0 && a.windows(2).all(|w| (w[1] - w[0] - gap).abs() < 1e-5), "{n} at {deg}");
+                assert!(a.iter().all(|x| x.abs() <= limit + 1e-5), "{n} at {deg}");
+                if n > 10 {
+                    assert!(a.iter().all(|x| (x - normal).cos() > -1e-5), "{n} at {deg}: {a:?}");
+                } else {
+                    // Ten span half a turn: as wide as a fan gets before it is cut to the band.
+                    let (aim, half) = (normal.clamp(-limit, limit), (10.0 * (n - 1) as f32).to_radians());
+                    assert!((a[0] - (aim - half).max(-limit)).abs() < 1e-5 && (a[n - 1] - (aim + half).min(limit)).abs() < 1e-5);
                 }
             }
         }
