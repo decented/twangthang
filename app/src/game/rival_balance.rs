@@ -144,7 +144,7 @@ impl Player {
         let dt = self.last.map_or(0.0, |t| (next - t) as f32 / 1000.0);
         self.last = Some(next);
         let t = s.tunables();
-        let raw = self.bot.match_touches(s, dt)?;
+        let raw = self.bot.update(s, dt);
         if !self.plan.aims { return Some(raw); }
         let ball = match s.balls() {
             [b] => Some(vp.to_field(vp.to_screen(b.pos).round())),
