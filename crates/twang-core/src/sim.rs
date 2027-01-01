@@ -31,6 +31,15 @@ pub const BAND_SAMPLES: usize = 25;
 const NEAR_SNAP_EVENT_MIN: f32 = 1.0e-3;
 /// Slack when converting the step accumulator to a whole number of sub-steps.
 const ACC_EPS: f64 = 1.0e-4;
+/// Degrees between neighbouring balls of one release.
+const FAN_DEG: f32 = 20.0;
+/// Room left between balls side by side on the band and at their launch.
+const ROW_GAP: f32 = 0.002;
+/// Time constant (seconds) with which held balls slide to their places side by side.
+const ROW_EASE: f32 = 0.05;
+/// For this long after a release (in the balls' own time) its balls pass through each other, so
+/// one coming back off a side wall is not swallowed by its neighbour.
+const VOLLEY_SECS: f32 = 0.6;
 
 /// A ball exiting a field.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -75,18 +84,18 @@ pub enum FieldEvent {
         /// upfield, into the ball). `swing_factor` times this is what it added.
         swing: f32,
     },
-    /// A slack band caught a ball.
+    /// A slack band caught a ball, or a ball joined the ones a band was already holding.
     Caught {
         /// Ball id.
         id: BallId,
-        /// Target sag depth for this catch.
+        /// Target sag depth for this catch (a ball that joins takes the depth of the others).
         sag: f32,
         /// Where the ball touched the band.
         pos: Vec2,
         /// The ball's speed just before the catch.
         speed_in: f32,
     },
-    /// A caught ball was fired by widening the band.
+    /// A caught ball was fired by widening the band. One event for each ball held, left to right.
     Fired {
         /// Ball id.
         id: BallId,
@@ -100,8 +109,8 @@ pub enum FieldEvent {
         charge: f32,
     },
     /// The band snapped while holding a ball (whatever the reason, see
-    /// [`FieldEvent::BandSnapped`]); the ball was released. Not emitted for a stretch
-    /// snap with no ball held.
+    /// [`FieldEvent::BandSnapped`]); the ball was released. One event for each ball held, none
+    /// for a stretch snap with no ball held.
     Snapped {
         /// Ball id.
         id: BallId,
@@ -111,7 +120,7 @@ pub enum FieldEvent {
     BandSnapped {
         /// Why it snapped.
         reason: SnapReason,
-        /// The ball that was released, if one was held.
+        /// The ball that was released, if one was held (the one held longest, if several were).
         ball: Option<BallId>,
     },
     /// Never emitted any more (a held ball used to fade through the band; now a ball
@@ -318,13 +327,14 @@ impl Ball {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct Caught {
-    /// Position of the ball along the band, 0..1.
+    /// Position of the ball along the band, 0..1. Balls held together slide to lie side by side.
     s: f32,
     /// Seconds since the catch (drives the sag ease).
     ease_t: f32,
-    /// Seconds held (the hold charge and the hold snap run off this).
+    /// Hold clock in seconds (the hold charge and the hold snap run off this). Every ball held
+    /// at the same time has the same value; it drops when another joins.
     held_time: f64,
-    /// Final sag depth.
+    /// Final sag depth, the same for every ball held at the same time.
     sag_target: f32,
 }
 
@@ -481,9 +491,9 @@ pub struct BandView {
     /// Hold charge 0..1 while a ball is held (0 at the catch, 1 after `hold_charge_time`),
     /// 0 otherwise. Drives the glow.
     pub hold_charge: f32,
-    /// Current sag depth of the held ball (0 if none).
+    /// Current sag depth of the held balls (0 if none).
     pub sag: f32,
-    /// Id of the held ball, if any.
+    /// Id of the ball held longest, if any.
     pub held_ball: Option<BallId>,
     /// Remaining fraction (1..0) of the lift or snap cooldown; 0 when none.
     pub cooldown_frac: f32,
@@ -714,11 +724,53 @@ fn smoothstep(x: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-/// Shape of the sagging curve: 1 at `s`, 0 at both ends, smooth.
-fn sag_profile(t: f32, s: f32) -> f32 {
-    let s = s.clamp(0.01, 0.99);
-    let x = if t < s { (s - t) / s } else { (t - s) / (1.0 - s) };
+/// Shape of the sagging curve: 1 from `lo` to `hi` (one point with a single ball), 0 at both
+/// ends, smooth.
+fn sag_profile(t: f32, lo: f32, hi: f32) -> f32 {
+    let (lo, hi) = (lo.clamp(0.01, 0.99), hi.clamp(0.01, 0.99));
+    let x = if t < lo {
+        (lo - t) / lo
+    } else if t > hi {
+        (t - hi) / (1.0 - hi)
+    } else {
+        0.0
+    };
     (1.0 - x * x).max(0.0)
+}
+
+/// The stretch `from..to` of the line `p + u * q` that lies inside the box `lo..hi`
+/// (`from > to` if none of it does).
+fn span_inside(p: Vec2, u: Vec2, lo: Vec2, hi: Vec2) -> (f32, f32) {
+    let (mut from, mut to) = (-1.0e3f32, 1.0e3f32);
+    for (p, u, lo, hi) in [(p.x, u.x, lo.x, hi.x), (p.y, u.y, lo.y, hi.y)] {
+        if u.abs() > 1.0e-3 {
+            let (q0, q1) = ((lo - p) / u, (hi - p) / u);
+            from = from.max(q0.min(q1));
+            to = to.min(q0.max(q1));
+        }
+    }
+    (from, to)
+}
+
+/// `n` places (two or more) side by side about `mean`, kept within `from..=to` and closed up
+/// evenly if they don't fit: the first place and the distance between neighbours.
+fn row_places(n: usize, mean: f32, pitch: f32, (from, to): (f32, f32)) -> (f32, f32) {
+    let (from, to) = if from <= to { (from, to) } else { ((from + to) * 0.5, (from + to) * 0.5) };
+    let gaps = (n - 1) as f32;
+    let pitch = pitch.min((to - from) / gaps);
+    let half = pitch * gaps * 0.5;
+    (mean.clamp(from + half, (to - half).max(from + half)) - half, pitch)
+}
+
+/// Launch angles off vertical (radians, left to right) of `n` balls (two or more) released along
+/// `aim`: [`FAN_DEG`] apart about it. Where an outer ball would pass the lowest angle a shot may
+/// have, that side of the fan stops there and the balls share out what is left evenly.
+fn fan_angles(n: usize, aim: f32, min_vertical_frac: f32) -> impl Iterator<Item = f32> {
+    let limit = min_vertical_frac.clamp(0.0, 1.0).acos();
+    let aim = aim.clamp(-limit, limit);
+    let half = 0.5 * FAN_DEG.to_radians() * (n - 1) as f32;
+    let (from, to) = ((aim - half).max(-limit), (aim + half).min(limit));
+    (0..n).map(move |k| from + (to - from) * (k as f32 / (n - 1) as f32))
 }
 
 /// Distance from `p` to segment `a`-`b`.
@@ -806,6 +858,9 @@ pub struct FieldSim {
     grip: Option<Grip>,
     /// Split speeds and angles (seeded from the match seed and the owner).
     rng: Pcg64Mcg,
+    /// The balls of the last release of two or more, and for how much longer they don't fuse
+    /// with each other (empty once that is over).
+    volley: (Vec<BallId>, f32),
 }
 
 /// Lowest handicap, in tenths (0.5).
@@ -846,6 +901,8 @@ impl FieldSim {
             || !self.spawned.is_empty()
             || self.balls.len() > 1024
             || self.bumpers.len() > crate::MAX_FIELD_ROCKS
+            || self.volley.0.len() > 1024
+            || !(0.0..=VOLLEY_SECS).contains(&self.volley.1)
             || !self.asteroids.as_ref().is_some_and(|a| a.valid(self.layout.seed, self.owner, &self.bumpers, &self.t))
             || self.band.history.len() > 1024
             || !self.extras.is_empty()
@@ -868,6 +925,13 @@ impl FieldSim {
                 || !ball.vel.is_finite()
             {
                 return Err("invalid retained ball");
+            }
+        }
+        // Balls held together share one hold clock and one sag.
+        let mut held = self.balls.iter().filter_map(|b| b.caught);
+        if let Some(first) = held.next() {
+            if held.any(|c| c.held_time != first.held_time || c.sag_target != first.sag_target) {
+                return Err("held balls disagree on their charge");
             }
         }
         if self
@@ -954,6 +1018,7 @@ impl FieldSim {
             handicap: HANDICAP_DEFAULT,
             grip: None,
             rng,
+            volley: (Vec::new(), 0.0),
         }
     }
 
@@ -1359,7 +1424,7 @@ impl FieldSim {
     fn drop_band(&mut self) {
         let (a, b) = (self.band.a, self.band.b);
         let mut ev = Vec::new();
-        if let Some(i) = self.held_index() {
+        for i in self.held_row() {
             let id = self.balls[i].id;
             self.release_ball(i, a, b);
             ev.push(FieldEvent::Dropped { id });
@@ -1528,8 +1593,83 @@ impl FieldSim {
         }
     }
 
+    /// The ball held longest. Its sag and hold clock stand for every held ball.
     fn held_index(&self) -> Option<usize> {
-        self.balls.iter().position(|b| b.caught.is_some())
+        let mut best: Option<(usize, f32)> = None;
+        for (i, c) in self.balls.iter().enumerate().filter_map(|(i, b)| Some((i, b.caught?))) {
+            if best.is_none_or(|(_, t)| c.ease_t > t) {
+                best = Some((i, c.ease_t));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    /// Every held ball, left to right along the band.
+    fn held_row(&self) -> Vec<usize> {
+        let mut row: Vec<(f32, BallId, usize)> =
+            self.balls.iter().enumerate().filter_map(|(i, b)| Some((b.caught?.s, b.id, i))).collect();
+        row.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        row.into_iter().map(|(.., i)| i).collect()
+    }
+
+    /// A ball is about to join the ones already held: the charge drops to `(n - 1) / n` for the
+    /// `n` balls there will be, and the hold clock with it. Past full charge the clock runs on
+    /// towards the snap, so it is counted from full. Returns the sag and the clock the new ball
+    /// takes, or `None` if the band holds nothing.
+    fn share_charge(&mut self) -> Option<(f32, f64)> {
+        let c = self.balls[self.held_index()?].caught?;
+        let before = self.balls.iter().filter(|b| b.caught.is_some()).count() as f64;
+        let full = self.t.hold_charge_time.max(0.0) as f64;
+        let held_time = c.held_time.min(full) * before / (before + 1.0);
+        for c in self.balls.iter_mut().filter_map(|b| b.caught.as_mut()) {
+            c.held_time = held_time;
+        }
+        Some((c.sag_target, held_time))
+    }
+
+    /// Slide the held balls in `row` towards their places side by side on the band.
+    fn settle_row(&mut self, row: &[usize], h: f32) {
+        let n = row.len();
+        let (a, b) = (self.band.a, self.band.b);
+        let Some(fr) = frame(a, b).filter(|_| n > 1) else { return };
+        let r = self.t.ball_radius;
+        let (from, to) = span_inside(
+            a,
+            fr.u,
+            Vec2::new(r, f32::NEG_INFINITY),
+            Vec2::new(self.t.field_w - r, f32::INFINITY),
+        );
+        let s_of = |i: usize| self.balls[i].caught.map_or(0.5, |c| c.s);
+        let mean = row.iter().map(|&i| s_of(i)).sum::<f32>() / n as f32 * fr.len;
+        let (first, pitch) =
+            row_places(n, mean, 2.0 * r + ROW_GAP, (from.max(0.0), to.min(fr.len)));
+        let k = h / (h + ROW_EASE);
+        for (j, &i) in row.iter().enumerate() {
+            if let Some(c) = self.balls[i].caught.as_mut() {
+                let place = (first + pitch * j as f32) / fr.len;
+                c.s = (c.s + (place - c.s) * k).clamp(0.0, 1.0);
+            }
+        }
+    }
+
+    /// Where the held balls in `row` (two or more) leave from and how fast, left to right: side
+    /// by side just above the band and inside the walls, fanned out about its normal.
+    fn volley(&self, row: &[usize], fr: &Frame, speed: f32) -> Vec<(Vec2, Vec2)> {
+        let t = &self.t;
+        let r = t.ball_radius;
+        let base = self.band.a + fr.n * (r + CONTACT_EPS);
+        let (lo, hi) = (Vec2::splat(r), Vec2::new(t.field_w - r, self.top() - r));
+        let n = row.len();
+        let mean = row.iter().filter_map(|&i| self.balls[i].caught).map(|c| c.s).sum::<f32>() / n as f32 * fr.len;
+        let (first, pitch) = row_places(n, mean, 2.0 * r + ROW_GAP, span_inside(base, fr.u, lo, hi));
+        fan_angles(n, fr.n.x.atan2(fr.n.y), t.min_vertical_frac)
+            .enumerate()
+            .map(|(k, angle)| {
+                let pos = base + fr.u * (first + pitch * k as f32);
+                let (sin, cos) = angle.sin_cos();
+                (pos.clamp(lo, hi), Vec2::new(sin, cos) * speed)
+            })
+            .collect()
     }
 
     /// Advance the simulation by `dt` seconds of real time, running as many fixed
@@ -1622,6 +1762,12 @@ impl FieldSim {
             });
         }
         self.balls.append(&mut self.spawned);
+        if !self.volley.0.is_empty() {
+            self.volley.1 -= h * (self.handicap as f32 / 10.0);
+            if self.volley.1 <= 0.0 {
+                self.volley = (Vec::new(), 0.0);
+            }
+        }
         if self.arcade.is_none() { self.fuse_balls(ev); }
     }
 
@@ -1668,6 +1814,9 @@ impl FieldSim {
                 for j in (i + 1)..self.balls.len() {
                     let (a, b) = (&self.balls[i], &self.balls[j]);
                     if a.family != b.family || a.caught.is_some() || b.caught.is_some() {
+                        continue;
+                    }
+                    if self.volley.0.contains(&a.id) && self.volley.0.contains(&b.id) {
                         continue;
                     }
                     let d = b.pos - a.pos;
@@ -1792,24 +1941,21 @@ impl FieldSim {
         }
     }
 
-    /// Snap the band: release any held ball at (0, -min_ball_speed), take the band
+    /// Snap the band: release every held ball at (0, -min_ball_speed), take the band
     /// offline for `snap_cooldown` and say why.
     fn snap_band(&mut self, reason: SnapReason, ev: &mut Vec<FieldEvent>) {
         let (a, b) = (self.band.a, self.band.b);
-        let mut ball = None;
-        if let Some(i) = self.held_index() {
+        let ball = self.held_index().map(|i| self.balls[i].id);
+        for i in self.held_row() {
             let id = self.balls[i].id;
             self.release_ball(i, a, b);
-            ball = Some(id);
+            ev.push(FieldEvent::Snapped { id });
         }
         self.band.active = false;
         self.band.widen_rate = 0.0;
         self.band.history.clear();
         self.band.snap_until = self.time + self.t.snap_cooldown as f64;
         self.band.rearm_wait = true;
-        if let Some(id) = ball {
-            ev.push(FieldEvent::Snapped { id });
-        }
         ev.push(FieldEvent::BandSnapped { reason, ball });
     }
 
@@ -1830,55 +1976,79 @@ impl FieldSim {
         if !self.band.active {
             return;
         }
-        let Some(i) = self.held_index() else { return };
+        let row = self.held_row();
+        if row.is_empty() {
+            return;
+        }
         let h = self.t.sim_step;
         let (a, b) = (self.band.a, self.band.b);
         let rate = self.band.widen_rate;
         let width = self.band.width;
-        let id = self.balls[i].id;
-        let mut c = self.balls[i].caught.expect("held ball has catch state");
-        c.held_time += h as f64;
-        c.ease_t += h;
-        self.balls[i].caught = Some(c);
+        let mut held_time = 0.0;
+        for &i in &row {
+            if let Some(c) = self.balls[i].caught.as_mut() {
+                c.held_time += h as f64;
+                c.ease_t += h;
+                held_time = c.held_time;
+            }
+        }
         let warn_start = self.t.near_snap_frac * self.t.snap_rate;
         let level = ((rate - warn_start) / (self.t.snap_rate - warn_start)).clamp(0.0, 1.0);
-        self.near_snap_peak = self.near_snap_peak.max(level).max(self.hold_level(c.held_time));
+        self.near_snap_peak = self.near_snap_peak.max(level).max(self.hold_level(held_time));
 
         if rate > self.t.snap_rate {
             self.snap_band(SnapReason::Rate, ev);
-        } else if c.held_time >= self.t.hold_snap as f64 - 1.0e-6 {
+        } else if held_time >= self.t.hold_snap as f64 - 1.0e-6 {
             self.snap_band(SnapReason::Held, ev);
         } else if width >= self.t.slack_width {
             let Some(fr) = frame(a, b) else { return };
             // Holding charges the shot: the launch speed and its cap both rise by the
             // same factor, so a power shot is still judged by `power_threshold`.
-            let boost = 1.0 + self.t.hold_bonus * self.charge_of(c.held_time);
+            let charge = self.charge_of(held_time);
+            let boost = 1.0 + self.t.hold_bonus * charge;
             let speed = (self.t.fire_base + self.t.fire_per_rate * rate.max(0.0))
                 .min(self.t.max_fire_speed)
                 * boost;
-            let chord = a + fr.u * (fr.len * c.s);
             let owner = self.owner;
             let r = self.t.ball_radius;
-            let vel = enforce_min_vertical(fr.n * speed, self.t.min_vertical_frac, 1.0);
             let power = speed >= self.t.power_threshold;
-            let ball = &mut self.balls[i];
-            ball.caught = None;
-            ball.pos = chord + fr.n * (r + CONTACT_EPS);
-            ball.vel = vel;
-            ball.on_band = true;
-            ball.power = power;
-            ball.last_hitter = Some(owner);
-            ev.push(FieldEvent::Fired { id, power, speed, widen_rate: rate, charge: self.charge_of(c.held_time) });
-        } else {
-            let pos = self.ride_pos(&c);
-            let ball = &mut self.balls[i];
-            ball.vel = (pos - ball.pos) / h;
-            ball.pos = pos;
-            if pos.y < 0.0 {
-                let lh = ball.last_hitter;
-                self.balls.remove(i);
-                ev.push(FieldEvent::GoalConceded { id, last_hitter: lh });
+            let shots = match row[..] {
+                [i] => {
+                    let s = self.balls[i].caught.map_or(0.5, |c| c.s);
+                    let chord = a + fr.u * (fr.len * s);
+                    let vel = enforce_min_vertical(fr.n * speed, self.t.min_vertical_frac, 1.0);
+                    vec![(chord + fr.n * (r + CONTACT_EPS), vel)]
+                }
+                _ => {
+                    self.volley = (row.iter().map(|&i| self.balls[i].id).collect(), VOLLEY_SECS);
+                    self.volley(&row, &fr, speed)
+                }
+            };
+            for (&i, (pos, vel)) in row.iter().zip(shots) {
+                let ball = &mut self.balls[i];
+                ball.caught = None;
+                ball.pos = pos;
+                ball.vel = vel;
+                ball.on_band = true;
+                ball.power = power;
+                ball.last_hitter = Some(owner);
+                ev.push(FieldEvent::Fired { id: ball.id, power, speed, widen_rate: rate, charge });
             }
+        } else {
+            self.settle_row(&row, h);
+            let mut fallen = Vec::new();
+            for &i in &row {
+                let Some(c) = self.balls[i].caught else { continue };
+                let pos = self.ride_pos(&c);
+                let ball = &mut self.balls[i];
+                ball.vel = (pos - ball.pos) / h;
+                ball.pos = pos;
+                if pos.y < 0.0 {
+                    fallen.push(ball.id);
+                    ev.push(FieldEvent::GoalConceded { id: ball.id, last_hitter: ball.last_hitter });
+                }
+            }
+            self.balls.retain(|b| !fallen.contains(&b.id));
         }
     }
 
@@ -2026,13 +2196,14 @@ impl FieldSim {
                 remaining = 0.0;
                 break;
             }
-            if slack && !holding && !overcharged {
+            // A band holding a ball takes in any other that lands on it, whatever its width.
+            if (slack || holding) && !overcharged {
                 let v_rel = ball.vel - band_vel;
                 let v_rel_speed = ball.vel.length();
                 let vn = (-v_rel.dot(fr.n)).max(0.0);
                 let sag = (t.sag_per_speed * vn).min(t.sag_max);
-                ball.caught =
-                    Some(Caught { s: hit.s, ease_t: 0.0, held_time: 0.0, sag_target: sag });
+                let (sag, held_time) = self.share_charge().unwrap_or((sag, 0.0));
+                ball.caught = Some(Caught { s: hit.s, ease_t: 0.0, held_time, sag_target: sag });
                 ball.vel = Vec2::ZERO;
                 ball.power = false;
                 ball.last_hitter = Some(self.owner);
@@ -2383,18 +2554,26 @@ impl FieldSim {
         let (a, b) = if show_ends { (bd.a, bd.b) } else { (Vec2::ZERO, Vec2::ZERO) };
         let mut points = Vec::new();
         if bd.active {
-            let (depth, s) = match caught {
-                Some(c) => (sag, c.s),
+            let depth = match state {
+                BandState::Holding => sag,
                 // An overcharged band never catches: straight, no idle sag.
-                None if state == BandState::Overcharged => (0.0, 0.5),
-                None if bd.width < self.t.catch_width() => {
-                    (self.t.idle_sag * (1.0 - bd.width / self.t.slack_width), 0.5)
+                BandState::Overcharged => 0.0,
+                _ if bd.width < self.t.catch_width() => {
+                    self.t.idle_sag * (1.0 - bd.width / self.t.slack_width)
                 }
-                None => (0.0, 0.5),
+                _ => 0.0,
             };
+            // Level under every held ball; the stretch grows as one that joins settles in.
+            let s = caught.map_or(0.5, |c| c.s);
+            let (mut lo, mut hi) = (s, s);
+            for c in self.balls.iter().filter_map(|b| b.caught) {
+                let reach = s + (c.s - s) * smoothstep(c.ease_t / self.t.sag_ease);
+                lo = lo.min(reach);
+                hi = hi.max(reach);
+            }
             for k in 0..BAND_SAMPLES {
                 let u = k as f32 / (BAND_SAMPLES - 1) as f32;
-                let p = bd.a.lerp(bd.b, u) - Vec2::new(0.0, depth * sag_profile(u, s));
+                let p = bd.a.lerp(bd.b, u) - Vec2::new(0.0, depth * sag_profile(u, lo, hi));
                 points.push(p);
             }
         }

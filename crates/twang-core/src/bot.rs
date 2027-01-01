@@ -626,11 +626,13 @@ impl BotController {
             if self.aim_point.is_none() {
                 self.aim_point = Some(self.choose_aim(sim));
             }
-            let held_pos = view
-                .held_ball
-                .and_then(|id| sim.ball(id))
-                .map(|b| b.pos)
-                .unwrap_or(Vec2::new(self.centre_x, self.p.band_y));
+            // The middle of the balls it holds: a release fans out about the aim from there.
+            let (mut sum, mut n) = (Vec2::ZERO, 0.0);
+            for b in sim.balls().iter().filter(|b| b.is_held()) {
+                sum += b.pos;
+                n += 1.0;
+            }
+            let held_pos = if n > 0.0 { sum / n } else { Vec2::new(self.centre_x, self.p.band_y) };
             if let Some(aim) = self.aim_point {
                 let d = aim - held_pos;
                 tilt_target = d.x.atan2(d.y.max(0.05)).clamp(-self.p.max_tilt, self.p.max_tilt);

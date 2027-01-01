@@ -882,6 +882,10 @@ fn advance<G: Rules>(g: &mut G, dt: f32, first: bool, fraction: f32) {
     let Some(fe) = g.core().begin(dt, first, fraction) else {
         return;
     };
+    let shot: Vec<BallId> = fe.iter().filter_map(|e| match e {
+        FieldEvent::Fired { id, .. } => Some(*id),
+        _ => None,
+    }).collect();
     for ev in fe {
         if let FieldEvent::WallBounce { id, .. }
         | FieldEvent::BandBounce { id, .. }
@@ -942,6 +946,15 @@ fn advance<G: Rules>(g: &mut G, dt: f32, first: bool, fraction: f32) {
                 g.core().disarm(id);
             }
             _ => g.on_field(&ev),
+        }
+    }
+    // Each return may have raised the speed a little more: balls fired together stay level.
+    if shot.len() > 1 {
+        let top = shot.iter().map(|id| g.core().speed_of(*id)).fold(0.0, f32::max);
+        for id in shot {
+            if g.core().speed_of(id) + 1e-3 < top {
+                g.core().raise_speed(id, top);
+            }
         }
     }
     collapsed.sort_unstable();
@@ -1455,6 +1468,38 @@ mod tests {
         assert!(!g.core.finished);
         assert!(g.core.sim.ball(12).unwrap().is_held());
         assert!(g.core.sim.ball(13).is_none());
+    }
+
+    /// Three balls fired together are three returns, all counted at the one speed, even where each
+    /// return raises the pace.
+    #[test]
+    fn balls_fired_together_each_count_and_leave_level() {
+        for returns in [0, 30] {
+            let mut g = Fog::new(1);
+            g.core().first_drop = 0.0;
+            g.core().returns = returns;
+            let hands = |w: f32| {
+                let half = Vec2::new(w * 0.5, 0.0);
+                crate::touches_for_ends(Vec2::new(0.5, 0.5) - half, Vec2::new(0.5, 0.5) + half, &Tunables::default())
+            };
+            g.core().sim.set_touches(&hands(0.18));
+            drive(&mut g, 0.02);
+            for id in 21..=23 {
+                g.core().sim.spawn_ball_at(id, Vec2::new(0.5, 0.56), -Vec2::Y, None);
+                drive(&mut g, 0.1);
+            }
+            assert_eq!(g.core().sim.balls().iter().filter(|b| b.is_held()).count(), 3);
+            assert_eq!(g.core().returns, returns, "a catch is not a return yet");
+            let mut w = 0.18;
+            while g.core().returns == returns && w < 0.4 {
+                w += 0.01;
+                g.core().sim.set_touches(&hands(w));
+                drive(&mut g, 0.01);
+            }
+            assert_eq!(g.core().returns, returns + 3);
+            let v: Vec<f32> = (21..=23).map(|id| g.core().speed_of(id)).collect();
+            assert!(v.iter().all(|s| (s - v[0]).abs() < 2e-3), "{v:?}");
+        }
     }
 
     #[test]
