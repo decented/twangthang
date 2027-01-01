@@ -212,7 +212,7 @@ impl SoloGameScreen {
             Some(sp) => {
                 let (skill, speed) = sp.at_slips(0);
                 let t = climb_tunables(&tunables, sp.lives as u32, speed);
-                // Bosses (Party) keep the host's ceil(alive / 2): one ball for four bots drags.
+                // A level that names no count keeps the host's ceil(alive / 2).
                 (sp.bots as usize, skill, (sp.balls > 0).then_some(sp.balls), t)
             }
             None => (bots, skill, balls, tunables.clone()),

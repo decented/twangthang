@@ -77,7 +77,11 @@ fn fire(sim: &mut FieldSim, mid: Vec2, along: Vec2, rate: f32) -> Vec<Shot> {
             .filter_map(|e| match e {
                 FieldEvent::Fired { id, speed, charge, .. } => {
                     // A long steep row reaches the top edge, where a ball leaves at once.
-                    let b = sim.ball(*id)?;
+                    let Some(b) = sim.ball(*id) else {
+                        let left = |e: &FieldEvent| matches!(e, FieldEvent::BallExited { id: gone, .. } if gone == id);
+                        assert!(ev.iter().any(left), "ball {id} was lost");
+                        return None;
+                    };
                     Some(Shot { id: *id, vel: b.vel, pos: b.pos, speed: *speed, charge: *charge })
                 }
                 FieldEvent::BandSnapped { .. } => panic!("snapped"),
