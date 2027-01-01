@@ -761,10 +761,40 @@ pub fn run(opts: Options) -> Result<(), String> {
 #[test]
 #[ignore = "isolated software GPU only, writes staged physics PNGs under TMPDIR"]
 fn asteroid_break_frames() -> Result<(), String> {
-    use crate::game::{FieldView, GameScene, StyledRoster};
+    use crate::game::{rocks, FieldView, GameScene, StyledRoster};
     use crate::platform::{Insets, Viewport};
-    use crate::render::{Canvas, FrameParams};
+    use crate::render::{color::Rgba, Canvas, FrameParams};
     use twang_core::{FieldEvent, FieldExtras, FieldLayout, FieldSim, Mode, StaticBumper};
+
+    /// Square tiles, `across` to a row, for looking at a whole sequence at once.
+    struct Sheet { tile: u32, across: u32, tiles: Vec<Vec<u8>> }
+    impl Sheet {
+        fn add(&mut self, frame: &[u8], width: u32, mid: Vec2) {
+            let t = self.tile as usize;
+            let (x0, y0) = ((mid.x as usize).saturating_sub(t / 2), (mid.y as usize).saturating_sub(t / 2));
+            let tile = (0..t).flat_map(|y| {
+                let o = ((y0 + y) * width as usize + x0) * 4;
+                frame[o..o + t * 4].iter().copied()
+            }).collect();
+            self.tiles.push(tile);
+        }
+        /// `zoom` repeats pixels, so what is enlarged is what the phone shows.
+        fn write(&self, path: &std::path::Path, zoom: u32) -> Result<(), String> {
+            let (t, z) = (self.tile as usize, zoom as usize);
+            let (w, h) = (t * z * self.across as usize, t * z * self.tiles.len().div_ceil(self.across as usize));
+            let mut out = vec![0u8; w * h * 4];
+            for (y, line) in out.chunks_exact_mut(w * 4).enumerate() {
+                for (x, px) in line.chunks_exact_mut(4).enumerate() {
+                    px[3] = 255;
+                    if let Some(tile) = self.tiles.get(y / (t * z) * self.across as usize + x / (t * z)) {
+                        let o = ((y / z % t) * t + x / z % t) * 4;
+                        px.copy_from_slice(&tile[o..o + 4]);
+                    }
+                }
+            }
+            write_png(path, w as u32, h as u32, &out)
+        }
+    }
 
     // Real field and renderer, without a HUD, tutorial, or controller. Only
     // initial conditions are staged. All damage and trajectories come from step.
@@ -772,81 +802,145 @@ fn asteroid_break_frames() -> Result<(), String> {
     std::fs::create_dir(&root).map_err(|e| e.to_string())?;
     let gpu = Gpu::headless()?;
     let mut renderer = Renderer::new(&gpu.device, SHOT_FORMAT);
+    let mut render = |canvas: &Canvas, screen: Vec2, ppp: f32, time: f32| -> Result<Vec<u8>, String> {
+        let (w, h) = ((screen.x * ppp) as u32, (screen.y * ppp) as u32);
+        let frame = Offscreen::new(&gpu.device, w, h);
+        let params = FrameParams { time, ..FrameParams::default() };
+        let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("asteroid evidence") });
+        renderer.render(&gpu.device, &gpu.queue, &mut enc, &frame.view, (w, h), screen, ppp, canvas, &params);
+        gpu.queue.submit(std::iter::once(enc.finish()));
+        frame.read_rgba(&gpu)
+    };
+
+    // Every shape a rock can have: its five pieces in their places are the rock.
+    let side = Vec2::splat(400.0);
+    let cell = |seed: usize| Vec2::new((seed % 10) as f32 + 0.5, (seed / 10) as f32 + 0.5) * 40.0;
+    let (mut rock, mut pieces) = (Canvas::new(), Canvas::new());
+    let (left, right) = (Rgba::hex(rocks::EMBERS[0]), Rgba::hex(rocks::EMBERS[5]));
+    for seed in 0..97 {
+        let (turn, r) = (seed as f32 * 0.37, 17.0);
+        rock.rock(cell(seed), r, turn, seed as f32, 1.0, 4, left, right);
+        for n in 0..5 {
+            pieces.rock_piece(cell(seed) + rocks::pivot(n, turn) * r, r, turn, seed as f32, 1.0, n, 0.0, left, right);
+        }
+    }
+    let (a, b) = (render(&rock, side, 3.0, 0.0)?, render(&pieces, side, 3.0, 0.0)?);
+    // Only where a crack meets the outline do two soft edges fall on one pixel.
+    let off = a.chunks_exact(4).zip(b.chunks_exact(4))
+        .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 12)).count();
+    eprintln!("rock against its pieces: {off} of {} pixels differ", a.len() / 4);
+    write_png(&root.join("all-rocks.png"), 1200, 1200, &a)?;
+    write_png(&root.join("all-pieces.png"), 1200, 1200, &b)?;
+    assert!(off < 97 * 8, "the break shows");
+
     let roster = StyledRoster::default();
-    let source = Vec2::new(0.34, 1.20);
-    let target = source + Vec2::new(0.345, 0.027);
     let h = 1.0 / 120.0;
+    let source = Vec2::new(0.5, 1.2);
+    let field = |bumpers: Vec<StaticBumper>| {
+        let mut sim = FieldSim::new(FieldLayout::new(Mode::Duel, vec![]), Tunables::default(), 0);
+        sim.enable_local_asteroids(0);
+        sim.set_extras(FieldExtras { no_schedule: true, bumpers, ..Default::default() });
+        sim
+    };
+    let still = |at, look| StaticBumper { look, ..StaticBumper::still(at, 0.05) };
+    // One ball into the first rock: its offset across the rock, its speed and what it does.
+    let strike = |sim: &mut FieldSim, across: f32, speed: f32, points: u8| {
+        let hp = sim.rock_hp(0);
+        let from = source + Vec2::new(across, -(0.0049 - across * across).sqrt() - 0.5 * speed * h);
+        sim.spawn_ball_at(1, from, Vec2::Y * speed, None);
+        let events = sim.step(h);
+        assert_eq!(events.iter().filter(|e| matches!(e, FieldEvent::StaticBumperHit { .. })).count(), 1);
+        assert_eq!(sim.rock_hp(0), hp.saturating_sub(points), "{speed}");
+        sim.remove_ball(1);
+    };
+    // The way one of the flights goes, to put a second rock in front of it.
+    let aim = {
+        let mut sim = field(vec![still(source, 11)]);
+        strike(&mut sim, 0.0, 4.8, 10);
+        let v = sim.chip_views().find(|c| c.index == 1).unwrap().velocity;
+        source + v.normalize() * 0.3
+    };
     for (w, height) in [(320, 480), (390, 844)] {
         let screen = Vec2::new(w as f32, height as f32);
-        let vp = Viewport::new(screen, 1.0, Insets::phone_default(), crate::ui::hud::HUD_H);
-        let frame = Offscreen::new(&gpu.device, w, height);
-        for (points, speed, weakened) in [
-            (5, 2.6, false), (6, 3.2, false), (8, 4.0, false),
-            (10, 4.8, false), (10, 4.8, true),
-        ] {
-            let mut scene = GameScene::new(0);
-            let mut sim = FieldSim::new(FieldLayout::new(Mode::Duel, vec![]), Tunables::default(), 0);
-            sim.enable_local_asteroids(0);
-            sim.set_extras(FieldExtras {
-                no_schedule: true,
-                bumpers: vec![StaticBumper::still(source, 0.05), StaticBumper::still(target, 0.05)],
-                ..Default::default()
-            });
-            if weakened {
-                sim.spawn_ball_at(2, target - Vec2::Y * 0.09, Vec2::Y * 2.0, None);
-                sim.step(h);
-                assert_eq!(sim.rock_hp(1), 2);
-                sim.remove_ball(2);
-            }
-            sim.spawn_ball_at(1, source - Vec2::Y * 0.09, Vec2::Y * speed, None);
-            let incoming = sim.ball(1).unwrap().vel.length();
-            assert_eq!(incoming, speed);
-            let mut downstream = None;
-            let start_hp = sim.rock_hp(1);
-            for tick in 0..=52 {
-                if tick > 0 {
-                    let events = sim.step(h);
-                    let direct = events.iter().filter(|e| matches!(e, FieldEvent::StaticBumperHit { .. })).count();
-                    assert_eq!(direct, usize::from(tick == 1));
+        let ppp = 3.0;
+        let vp = Viewport::new(screen, ppp, Insets::phone_default(), crate::ui::hud::HUD_H);
+        let tile = |units: f32, across| Sheet { tile: (units * vp.scale() * ppp) as u32 / 2 * 2, across, tiles: vec![] };
+        let (mut sheet, mut close) = (tile(0.56, 5), tile(0.19, 6));
+        for look in [11, 1804, 3997] {
+            for story in ["hits", "glancing", "exact", "chunk"] {
+                if story != "hits" && look != 11 { continue; }
+                let mut scene = GameScene::new(0);
+                let chunk = story == "chunk";
+                let mut sim = field(if chunk { vec![still(source, 11), still(aim, 23)] } else { vec![still(source, look)] });
+                // `near`: also in the close-up, or only there.
+                let mut shoot = |scene: &mut GameScene, sim: &FieldSim, name: &str, mid: Vec2, near: Option<bool>| -> Result<(), String> {
+                    let view = FieldView::from_sim(sim, 0.0, vec![]);
+                    let mut canvas = Canvas::new();
+                    scene.draw(&mut canvas, &vp, &view, &roster, &[]);
+                    let full = render(&canvas, screen, ppp, scene.time)?;
+                    let at = vp.to_screen(mid) * ppp;
+                    if near != Some(true) { sheet.add(&full, w * 3, at); }
+                    if near.is_some() { close.add(&full, w * 3, at); }
+                    if look == 11 && near != Some(true) {
+                        write_png(&root.join(format!("{w}x{height}-{story}-{name}.png")), w, height, &render(&canvas, screen, 1.0, scene.time)?)?;
+                    }
+                    eprintln!("{w}x{height} {story} {name}: hp={:?} bursts={:?} flights={:?}", sim.rock_hp(0), view.rock_bursts,
+                        view.fragments.iter().map(|c| (c.index, c.pos, c.velocity, c.age)).collect::<Vec<_>>());
+                    Ok(())
+                };
+                if story == "hits" {
+                    for hp in (1..=5).rev() {
+                        if hp < 5 { strike(&mut sim, 0.0, 1.2, 1); }
+                        assert_eq!(sim.rock_hp(0), hp);
+                        scene.update(0.5, None, &roster);
+                        shoot(&mut scene, &sim, &format!("hp{hp}"), source, Some(false))?;
+                    }
+                }
+                let (watch, mid) = if chunk { (1, aim) } else { (0, source) };
+                match story {
+                    "hits" => strike(&mut sim, 0.0, 1.6, 2),
+                    "glancing" => strike(&mut sim, 0.05, 4.8, 10),
+                    "exact" => strike(&mut sim, 0.0, 2.6, 5),
+                    _ => {
+                        // Weakened by a ball of its own, then left to the chunk.
+                        sim.spawn_ball_at(2, aim - Vec2::Y * 0.078, Vec2::Y * 2.0, None);
+                        sim.step(h);
+                        sim.remove_ball(2);
+                        assert_eq!(sim.rock_hp(1), 2);
+                        strike(&mut sim, 0.0, 4.8, 10);
+                        let mut left = 120;
+                        while sim.rock_hp(1) > 0 {
+                            sim.step(h);
+                            scene.update(h, None, &roster);
+                            left -= 1;
+                            assert!(left > 0, "the chunk missed");
+                        }
+                    }
                 }
                 let view = FieldView::from_sim(&sim, 0.0, vec![]);
-                if tick > 0 { scene.update(h, Some(&view), &roster); }
-                let hp = sim.rock_hp(1);
-                if tick == 1 {
-                    assert_eq!(sim.rock_hp(0), 0);
-                    let count = if points == 5 { 0 } else { 5 };
-                    assert_eq!(view.fragments.len(), count);
-                    assert_eq!(view.rock_bursts[0].1 as usize, count);
-                    for chip in &view.fragments {
-                        assert!((chip.velocity.length() - (2.5 + 0.7 * (points - 5) as f32)).abs() < 1e-4);
+                assert_eq!(view.fragments.iter().filter(|c| c.age == 0.0).count(), if story == "exact" { 0 } else { 5 });
+                assert_eq!(sim.rock_hp(watch), 0);
+                let mut tick = 0;
+                for at in [0, 6, 18, 48, 120] {
+                    while tick < at {
+                        sim.step(h);
+                        let view = FieldView::from_sim(&sim, 0.0, vec![]);
+                        scene.update(h, Some(&view), &roster);
+                        tick += 1;
+                    }
+                    // Go after the slowest once they have left the rock behind.
+                    let slow = sim.chip_views().min_by(|a, b| a.velocity.length().total_cmp(&b.velocity.length()));
+                    let mid = slow.filter(|_| at > 18).map_or(mid, |c| c.pos.clamp(Vec2::splat(0.28), Vec2::new(0.72, 1.72)));
+                    shoot(&mut scene, &sim, &format!("age{:03}", at * 1000 / 120), mid, None)?;
+                    // Beside the last of the whole rock, for the jump.
+                    if story == "hits" && at == 0 {
+                        shoot(&mut scene, &sim, "age000", source, Some(true))?;
                     }
                 }
-                if hp != start_hp && downstream.is_none() {
-                    downstream = Some(tick);
-                    assert_eq!(hp, start_hp.saturating_sub(points - 5));
-                    assert_eq!(view.fragments.len(), if weakened { 9 } else { 4 });
-                    if weakened {
-                        assert_eq!(view.fragments.iter().filter(|chip| (chip.velocity.length() - 4.6).abs() < 1e-4).count(), 5);
-                    }
-                }
-                if tick == 52 {
-                    assert_eq!(downstream.is_some(), points > 5);
-                    assert_eq!(hp, start_hp.saturating_sub(points - 5));
-                    assert!(view.fragments.is_empty() && view.rock_bursts.is_empty());
-                }
-                if !matches!(tick, 0 | 1 | 4 | 16 | 52) && downstream != Some(tick) { continue; }
-                let mut canvas = Canvas::new();
-                scene.draw(&mut canvas, &vp, &view, &roster, &[]);
-                let params = FrameParams { time: sim.time() as f32, ..FrameParams::default() };
-                let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("asteroid evidence") });
-                renderer.render(&gpu.device, &gpu.queue, &mut enc, &frame.view, (w, height), screen, 1.0, &canvas, &params);
-                gpu.queue.submit(std::iter::once(enc.finish()));
-                let path = root.join(format!("{w}x{height}-hit{points}-target{start_hp}-tick{tick:02}.png"));
-                write_png(&path, w, height, &frame.read_rgba(&gpu)?)?;
-                eprintln!("{} tick={tick}/120 incoming={incoming} points={points} hp=[{},{}] bursts={:?} flights(pos,velocity)={:?}",
-                    path.display(), sim.rock_hp(0), hp, view.rock_bursts, view.fragments);
             }
         }
+        sheet.write(&root.join(format!("{w}x{height}-sheet.png")), 1)?;
+        close.write(&root.join(format!("{w}x{height}-close.png")), if w == 320 { 3 } else { 2 })?;
     }
     Ok(())
 }
@@ -876,10 +970,10 @@ fn asteroid_edge_pixels() -> Result<(), String> {
         (Vec2::new(0.3, 2.0), Vec2::Y), (Vec2::new(0.7, 0.0), -Vec2::Y),
     ] {
         edges.rock_bursts.push((p - dir * 0.03, 5, 0.07));
-        for distance in [0.0, 0.08] {
+        for (index, distance) in [(0, 0.0), (3, 0.08)] {
             edges.fragments.push(ChipView {
                 pos: p + dir * distance, velocity: dir * 4.0, age: 0.07, source: RockSource::Ghost(2),
-                placement: 1, index: 0, heading: Some(dir),
+                placement: 1, index, heading: Some(dir),
             });
         }
     }

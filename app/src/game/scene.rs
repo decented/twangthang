@@ -237,6 +237,8 @@ pub struct GameScene {
     ring_hits: Vec<(u8, f32)>,
     /// Rocks a ball has just hit: which, and how long ago (seconds).
     rock_hits: Vec<(u8, f32)>,
+    /// The rocks whose pieces are flying.
+    breaks: rocks::Breaks,
 }
 
 impl GameScene {
@@ -272,6 +274,7 @@ impl GameScene {
             accent: 0x22d3ee,
             ring_hits: Vec::new(),
             rock_hits: Vec::new(),
+            breaks: rocks::Breaks::default(),
         }
     }
 
@@ -782,15 +785,15 @@ impl GameScene {
         }
         self.draw_fixtures(canvas, &fp, v);
         let start = canvas.len();
-        for (bm, &hp) in v.bumpers.iter().zip(&v.ghost_hp) {
+        for ((bm, &hp), &placement) in v.bumpers.iter().zip(&v.ghost_hp).zip(&v.ghost_placement) {
             let c = fp.p(bm.pos);
             let look = roster.style(bm.by);
             let life = (bm.ttl / 1.0).clamp(0.0, 1.0);
             // A two-colour player's rock runs A on the left to B on the right, like their band.
-            let shape = 1 + bm.pos.x.to_bits() % 89;
-            rocks::draw_body(canvas, c, fp.s(v.ghost_radius), shape, look.a_rgba(), look.b_rgba(), self.time, 0.0, life, hp);
+            rocks::draw_body(canvas, c, fp.s(v.ghost_radius), rocks::ghost_look(placement), look.a_rgba(), look.b_rgba(), self.time, 0.0, life, hp);
         }
-        rocks::draw_effects(canvas, v, |p| fp.p(p), fp.s(1.0), 1.0, roster);
+        rocks::draw_effects(canvas, v, |p| fp.p(p), fp.s(1.0), 1.0);
+        rocks::draw_pieces(canvas, v, &mut self.breaks, self.time, |p| fp.p(p), fp.s(1.0), roster);
         canvas.clip_since(start, vp.field.min + fp.off, vp.field.max + fp.off);
         self.draw_incoming(canvas, &fp, v, roster);
         // Sink spirals.

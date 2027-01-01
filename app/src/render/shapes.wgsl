@@ -130,6 +130,8 @@ fn vs_shape(@builtin(vertex_index) vi: u32, inst: Inst) -> VOut {
             hi = inst.a + e;
         }
         case 10u: {
+            // `soft` is not a softness here (see `rock`). One piece reaches 0.92 from its
+            // pivot at most, over every seed.
             let e = r * 1.15 + px;
             lo = inst.a - vec2<f32>(e);
             hi = inst.a + vec2<f32>(e);
@@ -184,6 +186,186 @@ fn sd_hex(p0: vec2<f32>, r: f32) -> f32 {
     q = q - 2.0 * min(dot(k.xy, q), 0.0) * k.xy;
     q = q - vec2<f32>(clamp(q.x, -k.z * r, k.z * r), r);
     return length(q) * sign(q.y);
+}
+
+// ---------------------------------------------------------------- rocks
+
+// Value noise without the smoothing. It creases along its lattice, so what it bends
+// comes out in short straight runs, like broken stone.
+fn crease(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let a = hash2(i);
+    let b = hash2(i + vec2<f32>(1.0, 0.0));
+    let c = hash2(i + vec2<f32>(0.0, 1.0));
+    let d = hash2(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// How much of a pixel `aa` wide a line of half-width `w` covers, `x` from its middle.
+// One thinner than a pixel dims instead of breaking up.
+fn line(x: f32, w: f32, aa: f32) -> f32 {
+    return clamp((w - x) / aa + 0.5, 0.0, 1.0) * min(1.0, 2.0 * w / aa);
+}
+
+fn turned(v: vec2<f32>, by: f32) -> vec2<f32> {
+    return vec2<f32>(v.x * cos(by) - v.y * sin(by), v.x * sin(by) + v.y * cos(by));
+}
+
+const CELL_TURN: f32 = 1.2566371;   // five cells round the rock
+
+// The point of a cell that its piece turns about and flies with. `rocks.rs` works out
+// the same one, so there is no noise in it.
+fn pivot(cell: i32) -> vec2<f32> {
+    let a = f32(cell) * CELL_TURN;
+    return 0.5 * vec2<f32>(cos(a), sin(a));
+}
+
+// The rock is a Voronoi diagram of five of these, one near each pivot.
+fn site(cell: i32, seed: f32) -> vec2<f32> {
+    let k = f32(cell);
+    let a = k * CELL_TURN + (2.0 * hash2(vec2<f32>(k + 2.9, seed + 17.3)) - 1.0) * 0.4538;
+    return (0.38 + 0.24 * hash2(vec2<f32>(k + 5.3, seed + 11.9))) * vec2<f32>(cos(a), sin(a));
+}
+
+// A whole rock, or one of the five pieces it breaks into: the same stone and the same
+// cracks, so together the pieces make the rock. `s` is the point in radii from the
+// centre of the quad and `px` a pixel in radii. `b` is (turn, seed), `params.y` the
+// brightness of the rim. `params.z` says which: 0 to 4 is a whole rock with that many
+// hits on it, and 5 + n + f is piece n, `f` (0..1) of the way from just broken to apart
+// and cooled. Returns the colour and the coverage.
+fn rock(s: vec2<f32>, b: vec2<f32>, params: vec4<f32>, left: vec3<f32>, right: vec3<f32>, px: f32) -> vec4<f32> {
+    let turn = b.x;
+    let seed = b.y;
+    let whole = params.z < 4.5;
+    let piece = clamp(i32(params.z) - 5, 0, 4);
+    let apart = select(fract(params.z), 0.0, whole);
+    let hits = select(4.0, params.z, whole);
+    var q = turned(s, -turn);
+    var lit = s;
+    if (!whole) {
+        q = q + pivot(piece);
+        // Lit as the part of the rock it was, then as a rock of its own.
+        lit = s + turned(pivot(piece), turn) * (1.0 - apart);
+    }
+    // The faceted outline, with an independent outer bound.
+    var d = length(q) - 1.09;
+    for (var i = 0; i < 9; i = i + 1) {
+        let k = f32(i);
+        let ang = (k + 0.5 * hash2(vec2<f32>(k + 1.7, seed + 3.1))) * 0.6981317;
+        let reach = 0.79 + 0.23 * hash2(vec2<f32>(k + 8.3, seed + 0.7));
+        d = max(d, dot(q, vec2<f32>(cos(ang), sin(ang))) - reach);
+    }
+    var cov = fill(d, px);
+    if (cov <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let tint = mix(left, right, smoothstep(-0.5, 0.5, lit.x));
+    let grain = vnoise(q * 9.0 + vec2<f32>(seed + 5.0, 2.0));
+    let light = clamp(0.5 - 0.35 * lit.x - 0.5 * lit.y, 0.0, 1.0);
+    let stone = mix(vec3<f32>(0.035, 0.029, 0.05), tint, 0.13);
+    let rim = smoothstep(-0.09 - 1.4 * px, 0.0, d);
+    var col = stone * (0.42 + light + 0.5 * grain) + tint * rim * 0.76 * params.y;
+    if (hits < 0.5) {
+        return vec4<f32>(col, cov);
+    }
+
+    // Bend the plane, then find the cell and the nearest border of it.
+    let big = q * 2.6 + vec2<f32>(seed, 0.0);
+    let small = q * 8.0 + vec2<f32>(seed, 0.0);
+    let w = q
+        + 0.30 * (vec2<f32>(crease(big + vec2<f32>(3.0, 7.0)), crease(big + vec2<f32>(41.0, 19.0))) - 0.5)
+        + 0.09 * (vec2<f32>(crease(small + vec2<f32>(13.0, 5.0)), crease(small + vec2<f32>(29.0, 23.0))) - 0.5);
+    var cell = piece;
+    if (whole) {
+        var near = 99.0;
+        for (var i = 0; i < 5; i = i + 1) {
+            let v = w - site(i, seed);
+            if (dot(v, v) < near) {
+                near = dot(v, v);
+                cell = i;
+            }
+        }
+    }
+    let home = site(cell, seed);
+    var gap = 9.0;       // into the cell from its border, negative outside it
+    var other = cell;    // the cell across that border
+    var away = vec2<f32>(1.0, 0.0);
+    for (var i = 0; i < 5; i = i + 1) {
+        if (i == cell) {
+            continue;
+        }
+        let o = site(i, seed);
+        let n = normalize(home - o);
+        let g = dot(w - 0.5 * (home + o), n);
+        if (g < gap) {
+            gap = g;
+            other = i;
+            away = n;
+        }
+    }
+    let x = abs(gap);
+    // Everything about a seam is worked out from the pair of cells, whichever side asks.
+    let lo = min(cell, other);
+    let hi = max(cell, other);
+    let wraps = hi - lo == 4;
+    let meets_rim = wraps || hi - lo == 1;
+    let seam = f32(select(lo, 4, wraps));
+    let along = dot(w, vec2<f32>(-away.y, away.x)) * select(-1.0, 1.0, cell == lo);
+    let rough = crease(q * 6.5 + vec2<f32>(seed + 61.0, 31.0));
+
+    // Seams open one after another, each from the rim inwards. The last hit opens the lot.
+    var open = 1.0;
+    if (hits < 3.5) {
+        let order = select(1.5, (seam * 2.0 + seed) % 5.0, meets_rim);
+        let run = select(0.55, 1.0 - length(q), meets_rim) + 0.5 * (rough - 0.5);
+        open = smoothstep(0.0, 0.34, hits * 1.28 + 0.15 - 0.98 * order - 0.95 * run);
+    }
+
+    // Lengths of seam each throw off a side crack, or loosen a sliver.
+    let t = along * 3.4 + 7.3 * seam;
+    let side = select(0.0, 1.0, cell == lo);
+    let pick = hash2(vec2<f32>(floor(t) + 31.7 * side, seed + 5.9 + seam));
+    let u = fract(t);
+    let sliver = pick > 0.62;
+    let crest = 0.34 * min(u, 1.0 - u);
+    let branch = abs(u - 0.28 - 1.5 * x) * 0.26;
+    let off = select(branch, abs(x - crest) * 0.8, sliver);
+    let reach = select(smoothstep(0.1 + 0.28 * pick, 0.04, x), 1.0, sliver) * smoothstep(0.5, 1.0, open);
+
+    let fine = px * 0.9;
+    let wide = max((0.028 + 0.095 * rough * rough) * open, 0.5 * px * open);
+    let thin = (0.008 + 0.010 * rough) * reach;
+    let dark = max(line(x, wide, fine), 0.8 * line(off, thin + 0.3 * px * reach, fine));
+    // Light from the upper left: the crack shows its far wall, and the lip there catches it.
+    let sun = dot(away, turned(vec2<f32>(-0.64, -0.77), -turn));
+    let wall = abs(gap + 0.34 * wide * sun);
+    let power = 0.45 + 0.18 * hits;
+    let ember = 0.15 + 1.35 * vnoise(q * 3.3 + vec2<f32>(seed + 97.0, 71.0));
+    let fire = line(wall, wide * 0.5, fine) * ember;
+    let core = line(wall, wide * 0.2, fine) * ember * ember;
+    let lip = max(-sun, 0.0) * smoothstep(wide + 0.07, wide, x) * open;
+    let spill = exp(-x / 0.09) * open * 0.26 * power * ember;
+    if (sliver && x < crest) {
+        col = col * (1.0 - 0.3 * reach);
+    }
+    col = (col + stone * lip * 1.1 + tint * spill) * (1.0 - 0.95 * dark)
+        + (tint * fire * 1.5 + mix(tint, vec3<f32>(1.0), 0.5) * core * 1.5) * power;
+    if (whole) {
+        return vec4<f32>(col, cov);
+    }
+
+    // A piece keeps to its own cell. Just broken it overlaps its neighbours by half a
+    // pixel, drawn the same there, so no line of background shows between them. Then
+    // the loose stone along the seam goes and the broken edge is left glowing.
+    let cut = 0.055 * apart * (0.4 + 1.2 * rough) - gap;
+    cov = min(cov, fill(cut - 0.5 * px * (1.0 - min(apart * 20.0, 1.0)), px));
+    let ridge = turned(vec2<f32>(1.0, 0.0), seed * 1.7 + 2.1 * f32(piece));
+    let plane = mix(0.5, 1.5, smoothstep(-0.05, 0.05, dot(q - pivot(piece), ridge)));
+    let face = stone * (0.25 + 0.75 * light + 0.5 * grain) * plane;
+    let edge = max(smoothstep(-0.11 - px, 0.0, cut), 0.7 * smoothstep(-0.09 - px, 0.0, d));
+    let hot = mix(mix(tint, vec3<f32>(1.0), 0.15) * 1.7, tint * 0.95, smoothstep(0.1, 0.8, apart));
+    return vec4<f32>(mix(col, face + hot * edge, min(apart * 3.5, 1.0)), cov);
 }
 
 @fragment
@@ -255,26 +437,9 @@ fn fs_shape(in: VOut) -> @location(0) vec4<f32> {
             col = mix(in.color.rgb, in.color_b, 1.0 - smoothstep(-half_blend, half_blend, side));
         }
         case 10u: {
-            // A rock: faceted silhouette with an independent outer bound.
-            let q0 = (in.p - in.a) / max(r, 1e-3);
-            let turn = in.b.x;
-            let seed = in.b.y;
-            let q = vec2<f32>(q0.x * cos(turn) + q0.y * sin(turn), q0.y * cos(turn) - q0.x * sin(turn));
-            var d = length(q0) - 1.09;
-            for (var i = 0; i < 9; i = i + 1) {
-                let k = f32(i);
-                let ang = (k + 0.5 * hash2(vec2<f32>(k + 1.7, seed + 3.1))) * 0.6981317;
-                let reach = 0.79 + 0.23 * hash2(vec2<f32>(k + 8.3, seed + 0.7));
-                d = max(d, dot(q, vec2<f32>(cos(ang), sin(ang))) - reach);
-            }
-            cov = fill(d * r, w);
-            let tint = mix(in.color.rgb, in.color_b, smoothstep(-0.5, 0.5, q0.x));
-            let grain = vnoise(q * 9.0 + vec2<f32>(seed + 5.0, 2.0));
-            let light = clamp(0.5 - 0.35 * q0.x - 0.5 * q0.y, 0.0, 1.0);
-            let stone = mix(vec3<f32>(0.035, 0.029, 0.05), tint, 0.13);
-            let aa = 1.4 * px / max(r, 1e-3);
-            let rim = smoothstep(-0.09 - aa, 0.0, d);
-            col = stone * (0.42 + light + 0.5 * grain) + tint * rim * 0.76 * thick;
+            let c = rock((in.p - in.a) / max(r, 1e-3), in.b, in.params, in.color.rgb, in.color_b, px / max(r, 1e-3));
+            col = c.rgb;
+            cov = c.a;
         }
         case 11u: {
             // Five uneven edges, a lit fracture plane and a dark broken face.

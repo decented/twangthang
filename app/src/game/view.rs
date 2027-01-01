@@ -103,7 +103,10 @@ impl FieldView {
             bumpers: sim.bumpers().to_vec(),
             ghost_hp: sim.bumpers().iter().map(|b| sim.ghost_hp(b.by)).collect(),
             ghost_placement: sim.bumpers().iter().map(|b| sim.ghost_placement(b.by)).collect(),
-            fragments: sim.chip_views().collect(),
+            // Smooth at any fps, like the balls. Chunks do not run on handicap time.
+            fragments: sim.chip_views()
+                .map(|c| twang_core::ChipView { pos: c.pos + c.velocity * lead, age: c.age + lead, ..c })
+                .collect(),
             shard_warnings: sim.shard_warnings().collect(),
             shard_pops: sim.shard_pops().to_vec(),
             rock_bursts: sim.rock_bursts().to_vec(),

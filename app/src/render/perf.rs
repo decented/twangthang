@@ -271,6 +271,10 @@ pub fn shape_mpx(items: &[Instance], ppp: f32) -> f32 {
                 let e = thick + soft + px;
                 (2.0 * (it.b[0] + e), 2.0 * (it.b[1] + e))
             }
+            k if k == Kind::Rock as u32 => {
+                let e = r * 1.15 + px;
+                (2.0 * e, 2.0 * e)
+            }
             _ => {
                 let e = r + thick + soft + px;
                 (2.0 * e, 2.0 * e)
