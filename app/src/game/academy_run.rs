@@ -87,7 +87,6 @@ pub enum Hint {
     TooFast,
     LetGoSooner,
     NotSoWide,
-    Shard,
     PullHarder,
     WiderBand,
     SnapFirst,
@@ -125,7 +124,6 @@ impl Hint {
             Hint::HoldLonger => "Hold a little longer. Let it glow.".into(),
             Hint::TooFast => "Too fast! Ease off a little.".into(),
             Hint::LetGoSooner => "Let go sooner.".into(),
-            Hint::Shard => "Lift both thumbs or hold a pinch before the fragment hits.".into(),
             Hint::NotSoWide => "Not so wide.".into(),
             Hint::PullHarder => "Pull faster, but stop before the red sparks.".into(),
             Hint::WiderBand => "Wider! Stretch the band, but not all the way.".into(),
@@ -236,7 +234,6 @@ fn snap_hint(reason: SnapReason) -> Hint {
         SnapReason::Rate => Hint::TooFast,
         SnapReason::Held => Hint::LetGoSooner,
         SnapReason::Stretched => Hint::NotSoWide,
-        SnapReason::Fragment => Hint::Shard,
     }
 }
 

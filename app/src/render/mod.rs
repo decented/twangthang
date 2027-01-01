@@ -617,3 +617,18 @@ impl Renderer {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// A device only logs a shader it can't build, and then draws nothing at all.
+    #[test]
+    fn the_shaders_are_valid() {
+        use wgpu::naga::{front::wgsl, valid::{Capabilities, ValidationFlags, Validator}};
+        for (name, source) in [("shapes", include_str!("shapes.wgsl")), ("post", include_str!("post.wgsl"))] {
+            let module = wgsl::parse_str(source).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(source)));
+            if let Err(e) = Validator::new(ValidationFlags::all(), Capabilities::empty()).validate(&module) {
+                panic!("{name}: {}", e.emit_to_string(source));
+            }
+        }
+    }
+}

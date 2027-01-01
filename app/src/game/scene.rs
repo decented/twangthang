@@ -63,7 +63,6 @@ pub fn snap_label(reason: SnapReason) -> &'static str {
         SnapReason::Rate => "Too fast",
         SnapReason::Held => "Held too long",
         SnapReason::Stretched => "Overstretched",
-        SnapReason::Fragment => "Rock fragment",
     }
 }
 
@@ -880,11 +879,7 @@ impl GameScene {
                     canvas.glow_line(l.lerp(r, t0), l.lerp(r, t1), 10.0 + 8.0 * pulse, c.intensity(0.22 + 0.35 * pulse));
                     canvas.polyline(&[l.lerp(r, t0), l.lerp(r, t1)], 1.5, c.whiten(0.25).intensity((1.7 + 1.6 * pulse) * shimmer), 1.0);
                 }
-                // Only the receiving lane gives its outward cue over to the
-                // moving inbound arrow. Its strip and neighbours stay unchanged.
-                if v.shard_warnings.iter().any(|(p, _, _)| twang_core::lane_index(p.x, n, 1.0) == i) {
-                    continue;
-                }
+                // A small arrow pointing out.
                 let ay = 2.0 - 0.052;
                 let tip = fp.p(Vec2::new(cx, ay + 0.014));
                 for dx in [-0.016, 0.016] {

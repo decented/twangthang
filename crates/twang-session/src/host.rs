@@ -4061,7 +4061,7 @@ mod tests {
         let fan: Vec<_> = (0..5).map(|index| twang_core::ShardExit {
             epoch: 0, from: 0, to: 1, source: twang_core::RockSource::Ghost(2),
             placement: 6, index, x: 0.4, lane: (0,1), power: 3, secondary: true,
-            velocity: Vec2::Y * (0.5 + 0.8 * f32::from(index)),
+            velocity: Vec2::Y * (0.5 + 0.4 * f32::from(index)),
         }).collect();
         let t = Tunables::default();
         assert!(proto::encode(&ToHost::Shards(fan.clone())).unwrap().len() < proto::MAX_MSG);
@@ -4076,7 +4076,7 @@ mod tests {
             wrong = fan[0];
             wrong.velocity.x = f32::NAN;
             assert!(m.authorize_shards(0,&[wrong],&t).is_none());
-            for speed in [0.1, 4.2] {
+            for speed in [0.1, 2.5] {
                 wrong = fan[1];
                 wrong.velocity = Vec2::Y * speed;
                 assert!(m.authorize_shards(0,&[fan[0],wrong],&t).is_none());
@@ -4154,7 +4154,7 @@ mod tests {
                 latest = latest.max(host.now - placed);
                 crossed += fan.len();
             }
-            assert!(!sender.shard_hazard());
+            assert!(!sender.shards_live());
         }
         assert!(crossed >= 10 && latest > 8_500, "{crossed} {latest}");
 
@@ -4219,7 +4219,7 @@ mod natural_party {
     use crate::{BotPlayer, ClientPhase, ClientSession, LoopClock, LoopbackConfig, LoopbackHub, SessionEvent};
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{atomic::Ordering, Arc, Mutex};
-    use twang_core::{BandState, Difficulty, FieldEvent, RockSource, ShardExit, SnapReason};
+    use twang_core::{BandState, Difficulty, FieldEvent, RockSource, ShardExit};
 
     #[derive(Default)]
     struct Traffic {
@@ -4269,9 +4269,7 @@ mod natural_party {
         departures: usize,
         receipts: usize,
         cues: usize,
-        opportunities: usize,
-        lifts: usize,
-        snaps: usize,
+        pops: usize,
         goals: u32,
         credits: u32,
     }
@@ -4312,7 +4310,6 @@ mod natural_party {
         let mut goals = BTreeSet::new();
         let mut expected = [0u32;3];
         let mut serials = [0u32;3];
-        let mut opportunities = BTreeSet::new();
         let mut latest = [0u32;3];
         let mut finished = false;
         for tick in 1..=180*60u64 {
@@ -4336,32 +4333,13 @@ mod natural_party {
 
             for (i,(s,bot,tap)) in seats.iter_mut().enumerate() {
                 let slot = i as u8;
-                let mut active = false;
-                if let Some(sim) = s.sim() {
-                    active = matches!(sim.band_state(),BandState::Taut | BandState::Slack);
-                    // Count at most one opportunity per received fan. This
-                    // geometric observation never feeds the controller.
-                    if active && latest[i] != 0 && !sim.balls().iter().any(|b| b.vel.y < 0.0) {
-                        let band = sim.band_view();
-                        for (p,d,progress) in sim.shard_warnings() {
-                            let x = p.x + d.x * (p.y-(band.a.y+band.b.y)*0.5) / -d.y;
-                            if (band.a.x..=band.b.x).contains(&x) && opportunities.insert(latest[i]) {
-                                c.opportunities += 1;
-                                eprintln!("seed={seed} t={now} slot={i} opportunity fan={} projected={x} progress={progress}",latest[i]);
-                            }
-                        }
-                    }
-                }
+                let active = s.sim().is_some_and(|f| matches!(f.band_state(),BandState::Taut | BandState::Slack));
                 // Seat 2 has no touches until its real elimination. Only
                 // that seat may play as ghost, using the normal random drop.
                 if (i < 2 && !s.is_ghost()) || (i == 2 && s.is_ghost() && c.eligible) {
                     bot.drive(s,now);
                 }
-                if i<2 && active && s.sim().is_some_and(|f| f.band_state()==BandState::Cooldown) {
-                    assert!(s.sim().unwrap().chip_views().next().is_some());
-                    c.lifts += 1;
-                    eprintln!("seed={seed} t={now} slot={i} lift fan={}",latest[i]);
-                }
+                assert!(i==2 || !active || s.sim().is_none_or(|f| f.band_state()!=BandState::Cooldown),"a bot never lifts");
                 let events = s.update(now);
                 let wire = std::mem::take(&mut *tap.lock().unwrap());
                 for (serial,by) in wire.placements {
@@ -4374,6 +4352,7 @@ mod natural_party {
                     eprintln!("seed={seed} t={now} grant={serial} by={by} field={i}");
                 }
                 if let Some(sim) = s.sim() {
+                    c.pops += sim.shard_pops().iter().filter(|p| p.1 < 0.016).count();
                     if sim.rock_bursts().iter().any(|b| b.1==5 && b.2 < 0.018) && bursts.insert(serials[i]) {
                         c.excess_breaks += 1;
                     }
@@ -4421,10 +4400,6 @@ mod natural_party {
                             let speed = sim.chip_views().filter(|f| f.age < 0.018).map(|f| f.velocity.length()).reduce(f32::max);
                             eprintln!("seed={seed} t={now} field={i} rock={} ball={id} burst={burst:?} fastest={speed:?}",serials[i]);
                         }
-                        SessionEvent::Field(FieldEvent::BandSnapped {reason:SnapReason::Fragment,..}) => {
-                            c.snaps += 1;
-                            eprintln!("seed={seed} t={now} field={i} fragment snap local_rock={} latest_received={}",serials[i],latest[i]);
-                        }
                         SessionEvent::Field(FieldEvent::GoalConceded { id,last_hitter }) => {
                             assert!(goals.insert(id),"duplicate goal report for {id}");
                             if let Some(h) = last_hitter.filter(|h| *h != slot) { expected[h as usize] += 1; }
@@ -4456,14 +4431,11 @@ mod natural_party {
     fn connected_ghost_and_match_bots() {
         let mut eligible = 0;
         let mut exposed = 0;
-        let mut opportunity = 0;
         for seed in 6101..=6112 {
             let c = party(seed);
             eligible += usize::from(c.eligible);
             exposed += usize::from(c.cues>0);
-            opportunity += usize::from(c.opportunities>0);
         }
-        eprintln!("12 natural games eligible={eligible} exposed={exposed} zero_cues={} with_opportunity={opportunity}",12-exposed);
-        if opportunity==0 { eprintln!("natural free-band response unobserved"); }
+        eprintln!("12 natural games eligible={eligible} exposed={exposed} zero_cues={}",12-exposed);
     }
 }

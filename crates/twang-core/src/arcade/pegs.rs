@@ -341,7 +341,7 @@ mod tests {
         g.step(h);
         assert_eq!(g.sim().fragments().count(), 5);
         assert_eq!(g.breakdown(), Some((10, 0)));
-        g.step(0.15);
+        g.step(0.25);
         assert_eq!(g.wave(), 2);
         assert_eq!(g.breakdown(), Some((10, CLEAR_BONUS)));
         let awards: Vec<_> = g.events().iter().filter_map(|e| match e {

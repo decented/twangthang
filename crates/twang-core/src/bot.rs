@@ -297,7 +297,7 @@ mod tests {
                     };
                     let case = format!("{hz} Hz sign={sign} held={held} from={:?}/{:?}", v.a, v.b);
                     let mut legacy = sim.clone();
-                    let old_hands = cold.match_touches(&sim, dt).expect(&case);
+                    let old_hands = cold.update(&sim, dt);
                     let requested = command(&old_hands);
                     legacy.set_touches(&old_hands);
                     let old_events = legacy.step(dt);
@@ -333,7 +333,7 @@ mod tests {
                         assert!(((old.a.x + old.b.x) * 0.5 - x).abs() > p.hand_speed * dt, "{trace}");
                     }
 
-                    let hands = hot.match_touches(&sim, dt).expect(&case);
+                    let hands = hot.update(&sim, dt);
                     let target = command(&hands);
                     sim.set_touches(&hands);
                     let events = sim.step(dt);
@@ -352,7 +352,7 @@ mod tests {
                         assert!(after.hold_charge > v.hold_charge, "{trace}");
                         let mut fired = 0;
                         for frame in 0..hz {
-                            let hands = hot.match_touches(&sim, dt).unwrap();
+                            let hands = hot.update(&sim, dt);
                             sim.set_touches(&hands);
                             for e in sim.step(dt) {
                                 match e {
@@ -540,53 +540,6 @@ impl BotController {
             // Full charge already triggers the ordinary release path.
             self.hold_time = v.hold_charge * sim.tunables().hold_charge_time;
         }
-    }
-
-    /// Match-only input. Advance the normal ball plan and its RNG exactly once,
-    /// even on a frame where the player would lift both thumbs to dodge.
-    pub fn match_touches(&mut self, sim: &FieldSim, dt: f32) -> Option<[Vec2; 2]> {
-        let hands = self.update(sim, dt);
-        if self.lift_for_chunk(sim) { None } else { Some(hands) }
-    }
-
-    fn lift_for_chunk(&self, sim: &FieldSim) -> bool {
-        // Reads only what is drawn: where a chunk is and how it moves, never its
-        // power or whose rock it came from. Prefer collecting a ball to abandoning it.
-        if !matches!(sim.band_state(), BandState::Taut | BandState::Slack)
-            || sim.chip_views().next().is_none()
-            || sim.balls().iter().any(|b| b.vel.y < 0.0)
-        {
-            return false;
-        }
-        let t = sim.tunables();
-        let band = sim.band_view();
-        let lead = crate::asteroids::lead(t);
-        // Use the same reference speed for everyone, including skill values
-        // between the presets.
-        let reaction = self.p.reaction_base + self.p.reaction_per_speed * t.base_ball_speed;
-        // A bot too slow to answer an arrow never dodges, even a chunk that
-        // gives it all the time in the world.
-        if reaction > 0.9 * lead { return false; }
-        let window = reaction.clamp(0.10, 0.20);
-        // One lift must cover the crossing even on custom settings.
-        if t.lift_cooldown <= window + t.sim_step { return false; }
-        let coarse = |x: f32| (x * 16.0).round() / 16.0;
-        let row = (band.a.y + band.b.y) * 0.5;
-        sim.chip_views().any(|c| {
-            // The arrow announced a received chunk before it arrived.
-            let seen = c.age + if c.heading.is_none() { lead } else { 0.0 };
-            // When it crosses comes from the chunk itself: a bin of height is
-            // a long time for a slow one.
-            let drop = row - c.pos.y;
-            if seen < reaction || !(0.0..=window).contains(&(drop / c.velocity.y)) {
-                return false;
-            }
-            // Where it crosses is read in rough bins. No knowledge of a rock
-            // which might intercept it first.
-            let slope = (c.velocity.x / c.velocity.y * 8.0).round() / 8.0;
-            let x = coarse(c.pos.x) + slope * drop;
-            (coarse(band.a.x)..=coarse(band.b.x)).contains(&x)
-        })
     }
 
     /// Where a ball will cross `y`, unfolding side-wall bounces.

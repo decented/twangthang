@@ -357,15 +357,23 @@ fn rock(s: vec2<f32>, b: vec2<f32>, params: vec4<f32>, left: vec3<f32>, right: v
 
     // A piece keeps to its own cell. Just broken it overlaps its neighbours by half a
     // pixel, drawn the same there, so no line of background shows between them. Then
-    // the loose stone along the seam goes and the broken edge is left glowing.
+    // the loose stone along the seam goes and the whole outline is left glowing.
+    let loose = min(apart * 20.0, 1.0);
     let cut = 0.055 * apart * (0.4 + 1.2 * rough) - gap;
-    cov = min(cov, fill(cut - 0.5 * px * (1.0 - min(apart * 20.0, 1.0)), px));
+    cov = min(cov, fill(cut - 0.5 * px * (1.0 - loose), px));
     let ridge = turned(vec2<f32>(1.0, 0.0), seed * 1.7 + 2.1 * f32(piece));
     let plane = mix(0.5, 1.5, smoothstep(-0.05, 0.05, dot(q - pivot(piece), ridge)));
     let face = stone * (0.25 + 0.75 * light + 0.5 * grain) * plane;
-    let edge = max(smoothstep(-0.11 - px, 0.0, cut), 0.7 * smoothstep(-0.09 - px, 0.0, d));
-    let hot = mix(mix(tint, vec3<f32>(1.0), 0.15) * 1.7, tint * 0.95, smoothstep(0.1, 0.8, apart));
-    return vec4<f32>(mix(col, face + hot * edge, min(apart * 3.5, 1.0)), cov);
+    // The same bright rim on the broken sides and on the rock's old outside, from the first
+    // moments to the end of the flight. Only its hue comes from the tint: a dark one burns as
+    // bright as any. It starts hotter and settles.
+    let pure = tint / max(max(tint.r, max(tint.g, tint.b)), 0.02);
+    let hot = mix(pure, vec3<f32>(1.0), 0.1) * mix(2.1, 1.4, smoothstep(0.1, 0.8, apart));
+    let edge = max(cut, d);
+    let burn = smoothstep(-0.1 - 1.2 * px, 0.0, edge);
+    let warmth = 0.22 * exp(min(edge, 0.0) / 0.13);
+    col = mix(col, face, min(apart * 3.5, 1.0));
+    return vec4<f32>(mix(col, hot, burn * loose) + hot * warmth * loose, cov);
 }
 
 @fragment
@@ -442,7 +450,7 @@ fn fs_shape(in: VOut) -> @location(0) vec4<f32> {
             cov = c.a;
         }
         case 11u: {
-            // Five uneven edges, a lit fracture plane and a dark broken face.
+            // Five uneven edges that glow, a lit fracture plane and a dark broken face.
             // Rotation is local to the chip, independent of its trajectory.
             let p = (in.p - in.a) / max(r, 1e-3);
             let axis = vec2<f32>(cos(in.b.x), sin(in.b.x));
@@ -454,7 +462,7 @@ fn fs_shape(in: VOut) -> @location(0) vec4<f32> {
             cov = fill(d * r, w);
             let edge = smoothstep(-0.34, -0.03, d);
             let face = select(0.43, 0.88, q.y < q.x * 0.55 - cut);
-            col = in.color.rgb * (face + 0.58 * edge);
+            col = in.color.rgb * mix(0.4 * face, 1.5, edge);
         }
         default: {
             cov = 0.0;
